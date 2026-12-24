@@ -1,0 +1,33 @@
+# OS generated files
+.DS_Store
+.DS_Store?
+._*
+.Spotlight-V100
+.Trashes
+ehthumbs.db
+Thumbs.db
+desktop.ini
+
+# Editor & IDE directories
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Node / local test artifacts
+node_modules/
+npm-debug.log*
+pnpm-debug.log*
+yarn-error.log*
+coverage/
+tmp/
+temp/
+
+# Local secrets & private test fixtures
+.env
+.env.*
+*.local.json
+*.secret*
+test-chats/
+test-lorebooks/

@@ -1,0 +1,321 @@
+<div id="st_smart_retriever_settings" class="st-sr-root">
+  <div class="inline-drawer">
+    <div class="inline-drawer-toggle inline-drawer-header">
+      <b>ST-SmartRetriever 智能设定检索</b>
+      <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
+    </div>
+
+    <div class="inline-drawer-content st-sr-body">
+      <!-- 1. 基础开关 -->
+      <section class="st-sr-section">
+        <div class="st-sr-section-title">基础开关</div>
+        <label class="checkbox_label st-sr-check-row" for="st_sr_enabled">
+          <input id="st_sr_enabled" type="checkbox" />
+          <span>启用 ST-SmartRetriever（生成前动态检索与浓缩注入）</span>
+        </label>
+        <label class="checkbox_label st-sr-check-row" for="st_sr_reuse_on_swipe">
+          <input id="st_sr_reuse_on_swipe" type="checkbox" />
+          <span>同轮 Swipe / Regenerate 复用检索结果（仅本地重算预算与拼装）</span>
+        </label>
+      </section>
+
+      <!-- 2. 辅助 API 配置 -->
+      <section class="st-sr-section">
+        <div class="st-sr-section-title">辅助 API 配置</div>
+
+        <div class="st-sr-grid-2">
+          <div class="st-sr-field">
+            <label for="st_sr_api_protocol">协议类型</label>
+            <select id="st_sr_api_protocol" class="text_pole">
+              <option value="openai">OpenAI Compatible API</option>
+              <option value="gemini">Gemini Native API</option>
+            </select>
+          </div>
+          <div class="st-sr-field">
+            <label for="st_sr_timeout_sec">总等待上限（秒，默认 8）</label>
+            <input id="st_sr_timeout_sec" type="number" class="text_pole" min="1" max="120" step="1" />
+          </div>
+        </div>
+
+        <div class="st-sr-field">
+          <label for="st_sr_api_base_url">Base URL（修改域名自动清空已保存密钥）</label>
+          <input
+            id="st_sr_api_base_url"
+            type="url"
+            class="text_pole"
+            placeholder="https://api.openai.com/v1 或 https://generativelanguage.googleapis.com/v1beta"
+            autocomplete="off"
+          />
+        </div>
+
+        <div class="st-sr-field">
+          <label for="st_sr_api_key">API Key（仅存本地扩展配置，严禁入日志）</label>
+          <div class="st-sr-input-action">
+            <input
+              id="st_sr_api_key"
+              type="password"
+              class="text_pole"
+              placeholder="输入辅助模型 API Key"
+              autocomplete="new-password"
+            />
+            <button id="st_sr_clear_key_btn" type="button" class="menu_button st-sr-btn">清除密钥</button>
+          </div>
+          <div id="st_sr_key_security_notice" class="st-sr-hint" aria-live="polite"></div>
+        </div>
+
+        <div class="st-sr-field">
+          <label for="st_sr_api_model">辅助模型名称</label>
+          <input
+            id="st_sr_api_model"
+            type="text"
+            class="text_pole"
+            placeholder="如 gpt-4o-mini / gemini-2.5-flash"
+            autocomplete="off"
+          />
+          <div id="st_sr_model_capacity_hint" class="st-sr-hint" aria-live="polite"></div>
+        </div>
+
+        <div class="st-sr-preset-bar">
+          <span class="st-sr-hint">常见模型预填：</span>
+          <button type="button" class="menu_button st-sr-chip" data-ctx="32000" data-res="1024">32K / 1K</button>
+          <button type="button" class="menu_button st-sr-chip" data-ctx="128000" data-res="1024">128K / 1K</button>
+          <button type="button" class="menu_button st-sr-chip" data-ctx="200000" data-res="1536">200K / 1.5K</button>
+          <button type="button" class="menu_button st-sr-chip" data-ctx="1000000" data-res="2048">1M / 2K</button>
+        </div>
+
+        <div class="st-sr-grid-2">
+          <div class="st-sr-field">
+            <label for="st_sr_aux_context_limit">辅助上下文上限 (Tokens)</label>
+            <input id="st_sr_aux_context_limit" type="number" class="text_pole" min="1024" max="2000000" step="1024" />
+          </div>
+          <div class="st-sr-field">
+            <label for="st_sr_aux_output_reserve">辅助输出预留 (Tokens)</label>
+            <input id="st_sr_aux_output_reserve" type="number" class="text_pole" min="128" max="65536" step="128" />
+          </div>
+        </div>
+
+        <div class="st-sr-action-row">
+          <button id="st_sr_test_conn_btn" type="button" class="menu_button st-sr-btn">测试连接（固定最小样例）</button>
+          <span id="st_sr_test_conn_status" class="st-sr-hint" aria-live="polite"></span>
+        </div>
+      </section>
+
+      <!-- 3. 数据源管理（现有世界书 + 独立 Markdown/TXT 文档） -->
+      <section class="st-sr-section">
+        <div class="st-sr-section-title">数据源管理（双模可同时启用）</div>
+
+        <!-- 3A. 世界书多选区 -->
+        <div class="st-sr-subsection">
+          <div class="st-sr-label-bar">
+            <span class="st-sr-debug-subtitle">数据源 1：现有世界书（推荐选择未绑定为原生激活源的独立库）</span>
+            <button id="st_sr_refresh_lorebooks_btn" type="button" class="menu_button st-sr-chip">刷新世界书</button>
+          </div>
+
+          <label class="checkbox_label st-sr-check-row" for="st_sr_non_constant_only">
+            <input id="st_sr_non_constant_only" type="checkbox" />
+            <span>仅读取非蓝灯（非常驻）词条（关闭则读取全部未禁用可用词条）</span>
+          </label>
+
+          <div id="st_sr_overlap_warning" class="st-sr-warning" hidden></div>
+
+          <div id="st_sr_lorebook_list" class="st-sr-checklist" role="group" aria-label="外挂检索世界书多选列表"></div>
+        </div>
+
+        <!-- 3B. Markdown / TXT 上传与粘贴区 -->
+        <div class="st-sr-subsection">
+          <div class="st-sr-label-bar">
+            <span class="st-sr-debug-subtitle">数据源 2：独立 Markdown / TXT 设定文档（按 ## / ### 自动拆分）</span>
+            <label class="menu_button st-sr-chip st-sr-file-btn" for="st_sr_md_file_input">
+              上传 .md / .txt
+            </label>
+            <input
+              id="st_sr_md_file_input"
+              type="file"
+              accept=".md,.txt,text/markdown,text/plain"
+              multiple
+              hidden
+            />
+          </div>
+
+          <details class="st-sr-paste-details">
+            <summary class="st-sr-paste-summary">或点击展开：直接粘贴 Markdown / 纯文本导入</summary>
+            <div class="st-sr-paste-body">
+              <div class="st-sr-field">
+                <label for="st_sr_md_paste_name">文档名称</label>
+                <input
+                  id="st_sr_md_paste_name"
+                  type="text"
+                  class="text_pole"
+                  placeholder="例如：世界观长线设定集.md"
+                  autocomplete="off"
+                />
+              </div>
+              <div class="st-sr-field">
+                <label for="st_sr_md_paste_content">文档内容（支持 ## / ### 标题自动分块，忽略代码块内伪标题）</label>
+                <textarea
+                  id="st_sr_md_paste_content"
+                  class="text_pole st-sr-textarea"
+                  rows="4"
+                  placeholder="在此粘贴设定文本..."
+                ></textarea>
+              </div>
+              <div class="st-sr-action-row">
+                <button id="st_sr_md_paste_btn" type="button" class="menu_button st-sr-btn">拆分并保存文档</button>
+                <span id="st_sr_md_status" class="st-sr-hint" aria-live="polite"></span>
+              </div>
+            </div>
+          </details>
+
+          <ul id="st_sr_md_doc_list" class="st-sr-doc-list"></ul>
+        </div>
+      </section>
+
+      <!-- 4. 检索与注入参数 -->
+      <section class="st-sr-section">
+        <div class="st-sr-section-title">检索与注入参数</div>
+
+        <div class="st-sr-field">
+          <label for="st_sr_strategy">检索策略</label>
+          <select id="st_sr_strategy" class="text_pole">
+            <option value="full_context_a">策略 A：全文直筛（当前可用）</option>
+            <option value="fuzzy_search_b" disabled>策略 B：模糊搜索初筛（开发中）</option>
+            <option value="vector_hybrid_c" disabled>策略 C：向量混合检索（开发中）</option>
+          </select>
+        </div>
+
+        <div class="st-sr-grid-2">
+          <div class="st-sr-field">
+            <label for="st_sr_history_floors">参考历史楼层数 N（默认 3）</label>
+            <input id="st_sr_history_floors" type="number" class="text_pole" min="0" max="50" step="1" />
+          </div>
+          <div class="st-sr-field">
+            <label for="st_sr_max_entries">原文注入条数上限（默认 8）</label>
+            <input id="st_sr_max_entries" type="number" class="text_pole" min="1" max="30" step="1" />
+          </div>
+        </div>
+
+        <div class="st-sr-grid-2">
+          <div class="st-sr-field">
+            <label for="st_sr_main_inject_budget">主注入 Token 上限（默认 3000）</label>
+            <input id="st_sr_main_inject_budget" type="number" class="text_pole" min="100" max="100000" step="100" />
+          </div>
+          <div class="st-sr-field">
+            <label for="st_sr_inject_depth">注入深度 IN_CHAT Depth（默认 1）</label>
+            <input id="st_sr_inject_depth" type="number" class="text_pole" min="0" max="999" step="1" />
+          </div>
+        </div>
+
+        <div class="st-sr-field">
+          <label for="st_sr_inject_role">注入消息角色（强制 scan = false）</label>
+          <select id="st_sr_inject_role" class="text_pole">
+            <option value="system">System（系统角色，推荐）</option>
+            <option value="user">User（用户角色）</option>
+          </select>
+        </div>
+
+        <div class="st-sr-field">
+          <div class="st-sr-label-bar">
+            <label for="st_sr_system_prompt">辅助模型系统提示词（JSON 约束）</label>
+            <button id="st_sr_reset_prompt_btn" type="button" class="menu_button st-sr-chip">恢复默认</button>
+          </div>
+          <textarea id="st_sr_system_prompt" class="text_pole st-sr-textarea" rows="5"></textarea>
+        </div>
+      </section>
+
+      <!-- 5. 脱敏调试预览区（仅存内存、纯文本渲染、按需展开） -->
+      <details class="st-sr-section st-sr-debug-details" open>
+        <summary class="st-sr-debug-summary">
+          <span>脱敏调试预览（仅存内存 · 切聊自动清理）</span>
+          <span id="st_sr_dbg_badge" class="st-sr-badge">待命</span>
+        </summary>
+
+        <div class="st-sr-debug-body">
+          <div class="st-sr-kv-grid">
+            <div class="st-sr-kv-item">
+              <span class="st-sr-kv-label">本轮序号</span>
+              <span id="st_sr_dbg_seq" class="st-sr-kv-val">#0</span>
+            </div>
+            <div class="st-sr-kv-item">
+              <span class="st-sr-kv-label">耗时</span>
+              <span id="st_sr_dbg_latency" class="st-sr-kv-val">0 ms</span>
+            </div>
+            <div class="st-sr-kv-item">
+              <span class="st-sr-kv-label">注入估算</span>
+              <span id="st_sr_dbg_tokens" class="st-sr-kv-val">0 tok</span>
+            </div>
+            <div class="st-sr-kv-item">
+              <span class="st-sr-kv-label">提示键状态</span>
+              <span id="st_sr_dbg_key_state" class="st-sr-kv-val">已释放 (空)</span>
+            </div>
+            <div class="st-sr-kv-item">
+              <span class="st-sr-kv-label">状态原因</span>
+              <span id="st_sr_dbg_reason" class="st-sr-kv-val">ready</span>
+            </div>
+            <div class="st-sr-kv-item">
+              <span class="st-sr-kv-label">条件跳过 / 总请求</span>
+              <span id="st_sr_dbg_req_count" class="st-sr-kv-val">0 / 0</span>
+            </div>
+          </div>
+
+          <div class="st-sr-debug-block">
+            <div class="st-sr-debug-subtitle">命中词条标题列表</div>
+            <ul id="st_sr_dbg_titles" class="st-sr-title-list"></ul>
+          </div>
+
+          <div class="st-sr-debug-block">
+            <div class="st-sr-debug-subtitle">浓缩摘要预览</div>
+            <pre id="st_sr_dbg_summary" class="st-sr-pre">（暂无本轮浓缩摘要）</pre>
+          </div>
+
+          <div class="st-sr-debug-block">
+            <div class="st-sr-label-bar">
+              <span class="st-sr-debug-subtitle">近期脱敏时序日志（不含密钥与聊天正文）</span>
+              <button id="st_sr_dbg_clear_btn" type="button" class="menu_button st-sr-chip">清空预览</button>
+            </div>
+            <ul id="st_sr_dbg_logs" class="st-sr-log-list"></ul>
+          </div>
+        </div>
+      </details>
+
+      <!-- 开发者离线 Mock 故障演练区（默认折叠，供无密钥环境随时验收时序与防串台） -->
+      <details class="st-sr-section st-sr-mock-box st-sr-debug-details">
+        <summary class="st-sr-debug-summary">
+          <span>开发者离线 Mock 闭环与故障演练（可选自检）</span>
+          <span class="st-sr-badge st-sr-badge-accent">Self-Test</span>
+        </summary>
+        <div class="st-sr-debug-body">
+          <label class="checkbox_label st-sr-check-row" for="st_sr_mock_enabled">
+            <input id="st_sr_mock_enabled" type="checkbox" />
+            <span>启用离线固定 Mock 响应（开启后使用内置 4 条测试设定库模拟返回，不请求真实 API）</span>
+          </label>
+
+          <div id="st_sr_mock_controls" class="st-sr-stack" hidden>
+            <div class="st-sr-field">
+              <label for="st_sr_mock_scenario">Mock 演练场景</label>
+              <select id="st_sr_mock_scenario" class="text_pole">
+                <option value="ok">正常命中：浓缩摘要 + 2 条设定原文</option>
+                <option value="delay_slow">慢响应 (3.5s)：测试请求中途切聊 / 停止 / 禁用防串台</option>
+                <option value="timeout">超时演练：挂起直至触发总等待上限按时放行主生成</option>
+                <option value="http_429">故障降级：模拟 HTTP 429 限速静默跳过</option>
+                <option value="invalid_json">故障降级：模拟返回无效 JSON 静默跳过</option>
+                <option value="hallucinated_id">幻觉防护：含未知短 ID E999（舍弃摘要、保留有效原文）</option>
+                <option value="empty">空命中：返回空列表（不注入任何标签）</option>
+              </select>
+            </div>
+
+            <div class="st-sr-grid-2">
+              <div class="st-sr-field">
+                <label for="st_sr_mock_read_delay">模拟读库耗时 (ms)</label>
+                <input id="st_sr_mock_read_delay" type="number" class="text_pole" min="0" max="10000" step="50" />
+              </div>
+              <div class="st-sr-field">
+                <label for="st_sr_mock_delay">模拟请求耗时 (ms)</label>
+                <input id="st_sr_mock_delay" type="number" class="text_pole" min="0" max="30000" step="50" />
+              </div>
+            </div>
+          </div>
+        </div>
+      </details>
+    </div>
+  </div>
+</div>
