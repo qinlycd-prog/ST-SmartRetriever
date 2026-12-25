@@ -13,7 +13,7 @@
  */
 
 import { EXT_FULL_NAME } from './config.js';
-import { FOLLOW_MAIN_KEY_UNAVAILABLE_MESSAGE } from './constants.js';
+import { FOLLOW_MAIN_NOT_CONNECTED_MESSAGE } from './constants.js';
 
 const FALLBACK_PROMPT_TYPES = Object.freeze({
   NONE: -1,
@@ -34,6 +34,21 @@ let cachedPromptEnums = null;
 /** @type {any | null} */
 let cachedWorldInfoModule = null;
 let worldInfoModuleAttempted = false;
+
+/** 防止 follow_main 调用酒馆 generateQuietPrompt 时触发拦截器重入或自取消 */
+let activeFollowMainQuietCalls = 0;
+
+export function beginFollowMainQuietCall() {
+  activeFollowMainQuietCalls += 1;
+}
+
+export function endFollowMainQuietCall() {
+  activeFollowMainQuietCalls = Math.max(0, activeFollowMainQuietCalls - 1);
+}
+
+export function isFollowMainQuietCallActive() {
+  return activeFollowMainQuietCalls > 0;
+}
 
 /**
  * 安全获取宿主上下文
@@ -362,32 +377,70 @@ export function getActiveFilterIdentities(ctx = getHostContext()) {
 }
 
 /**
- * 同步获取提示词注入位置与角色枚举
- * @returns {{ types: typeof FALLBACK_PROMPT_TYPES; roles: typeof FALLBACK_PROMPT_ROLES }}
+ * 从宿主 chatCompletionSettings 中提取当前选中主模型名称（仅用于只读诊断展示与后端透传，绝不读取密钥）
+ * @param {any} ctx
+ * @param {any} cc
+ * @param {string} source
+ * @returns {string}
  */
+function resolveMainActiveModelName(ctx, cc, source) {
+  if (typeof ctx?.getChatCompletionModel === 'function') {
+    try {
+      const m = String(ctx.getChatCompletionModel() || '').trim();
+      if (m) return m;
+    } catch {
+      // ignore
+    }
+  }
+  if (!cc || typeof cc !== 'object') return '';
+
+  /** @type {Record<string, string>} */
+  const sourceModelKeyMap = {
+    vertexai: 'vertexai_model',
+    makersuite: 'google_model',
+    claude: 'claude_model',
+    openai: 'openai_model',
+    deepseek: 'deepseek_model',
+    openrouter: 'openrouter_model',
+    custom: 'custom_model',
+    mistralai: 'mistralai_model',
+    groq: 'groq_model',
+    xai: 'xai_model',
+  };
+  const specificKey = sourceModelKeyMap[source];
+  if (specificKey && typeof cc[specificKey] === 'string' && cc[specificKey].trim()) {
+    return cc[specificKey].trim();
+  }
+  return (
+    (typeof cc.temp_openai_model === 'string' && cc.temp_openai_model.trim()) ||
+    (typeof cc.openai_model === 'string' && cc.openai_model.trim()) ||
+    ''
+  );
+}
+
 /**
- * 解析当前宿主的主对话 API 配置快照（供 v1.3 #9「跟随主 API」模式动态复用）
+ * 解析当前宿主内置静默生成通道（v1.5 §2.3「跟随主 API」）
  *
- * 支持两种复用通道：
- * 1. 宿主同源后端转发通道（TauriTavern / SillyTavern 标准 `/api/backends/chat-completions/generate`）：
- *    由宿主后端自动挂载已保存的主对话密钥，无需前端暴露明文密钥。
- * 2. 上下文直读通道（测试环境、本地免密端点或显式暴露了 apiKey 的宿主上下文）。
- * 若当前环境处于不支持的文本补全模式、未连接主 API 或受限沙箱无法读取/转发，返回明确降级提示。
+ * 严格安全约束：
+ * - 严禁读取主 API 密钥或由插件前端自行拼接外部 fetch 请求！
+ * - 优先透传调用酒馆内置 `generateQuietPrompt`，次选透传酒馆同源后端 `/api/backends/chat-completions/generate`，
+ *   从而无痛兼容 Google Vertex AI (Service Account)、反向代理及各类特殊鉴权渠道。
  *
  * @param {any} [ctx]
  * @returns {(
  *   | {
  *       available: true;
- *       mode: 'host_backend' | 'direct_exposed';
+ *       canUseQuietPrompt: boolean;
+ *       canUseHostBackend: boolean;
  *       source: string;
  *       activeModel: string;
+ *       vertexAuthMode: string;
+ *       vertexRegion: string;
+ *       vertexExpressProjectId: string;
  *       customUrl: string;
  *       customApiFormat: string;
  *       reverseProxy: string;
  *       proxyPassword: string;
- *       directProtocol?: 'openai' | 'gemini' | 'anthropic';
- *       directBaseUrl?: string;
- *       directApiKey?: string;
  *       headers: Record<string, string>;
  *     }
  *   | {
@@ -401,39 +454,28 @@ export function resolveFollowMainConnection(ctx = getHostContext()) {
   if (!ctx) {
     return {
       available: false,
-      reason: 'follow_main_context_unavailable',
-      userMessage: FOLLOW_MAIN_KEY_UNAVAILABLE_MESSAGE,
+      reason: 'follow_main_not_connected',
+      userMessage: FOLLOW_MAIN_NOT_CONNECTED_MESSAGE,
     };
   }
 
-  // 若宿主明确处于非 Chat Completion 主 API（例如旧版 Text Completion 且无 chatCompletionSettings）
-  if (ctx.mainApi && ctx.mainApi !== 'openai' && !ctx.chatCompletionSettings) {
+  const g = /** @type {any} */ (globalThis);
+  const onlineStatus = ctx.onlineStatus ?? g.online_status;
+  if (onlineStatus === 'no_connection' || onlineStatus === false) {
     return {
       available: false,
-      reason: 'follow_main_unsupported_main_api',
-      userMessage: FOLLOW_MAIN_KEY_UNAVAILABLE_MESSAGE,
+      reason: 'follow_main_not_connected',
+      userMessage: FOLLOW_MAIN_NOT_CONNECTED_MESSAGE,
     };
   }
 
-  const cc = ctx.chatCompletionSettings;
-  if (!cc || typeof cc !== 'object') {
-    return {
-      available: false,
-      reason: 'follow_main_key_unavailable',
-      userMessage: FOLLOW_MAIN_KEY_UNAVAILABLE_MESSAGE,
-    };
-  }
+  const cc = ctx.chatCompletionSettings && typeof ctx.chatCompletionSettings === 'object'
+    ? ctx.chatCompletionSettings
+    : null;
+  const source = typeof cc?.chat_completion_source === 'string' ? cc.chat_completion_source.trim() : '';
+  const activeModel = resolveMainActiveModelName(ctx, cc, source);
 
-  const source = typeof cc.chat_completion_source === 'string' ? cc.chat_completion_source.trim() : '';
-  const activeModel =
-    (typeof ctx.getChatCompletionModel === 'function' ? String(ctx.getChatCompletionModel() || '').trim() : '') ||
-    (typeof cc.temp_openai_model === 'string' ? cc.temp_openai_model.trim() : '') ||
-    (typeof cc.openai_model === 'string' ? cc.openai_model.trim() : '');
-
-  const customUrl = typeof cc.custom_url === 'string' ? cc.custom_url.trim() : '';
-  const customApiFormat = typeof cc.custom_api_format === 'string' ? cc.custom_api_format.trim() : '';
-  const reverseProxy = typeof cc.reverse_proxy === 'string' ? cc.reverse_proxy.trim() : '';
-  const proxyPassword = typeof cc.proxy_password === 'string' ? cc.proxy_password : '';
+  const canUseQuietPrompt = typeof ctx.generateQuietPrompt === 'function';
 
   let headers = { 'Content-Type': 'application/json' };
   let hasHostBackendBridge = false;
@@ -451,72 +493,39 @@ export function resolveFollowMainConnection(ctx = getHostContext()) {
     hasHostBackendBridge = true;
   }
 
-  // 检查上下文是否显式暴露了直连密钥或本地免密 custom_url（兼容受限无后端环境或单测注入）
-  const exposedKey =
-    typeof cc.apiKey === 'string' && cc.apiKey.trim()
-      ? cc.apiKey.trim()
-      : typeof cc.api_key === 'string' && cc.api_key.trim()
-        ? cc.api_key.trim()
-        : '';
+  const canUseHostBackend = Boolean(hasHostBackendBridge && source);
 
-  if (!hasHostBackendBridge) {
-    if (exposedKey || (source === 'custom' && /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?/i.test(customUrl))) {
-      /** @type {'openai' | 'gemini' | 'anthropic'} */
-      const directProtocol =
-        source === 'makersuite'
-          ? 'gemini'
-          : source === 'claude'
-            ? 'anthropic'
-            : 'openai';
-      const directBaseUrl =
-        customUrl ||
-        reverseProxy ||
-        (directProtocol === 'gemini'
-          ? 'https://generativelanguage.googleapis.com/v1beta'
-          : directProtocol === 'anthropic'
-            ? 'https://api.anthropic.com/v1'
-            : 'https://api.openai.com/v1');
-
-      return {
-        available: true,
-        mode: 'direct_exposed',
-        source: source || 'openai',
-        activeModel,
-        customUrl,
-        customApiFormat,
-        reverseProxy,
-        proxyPassword,
-        directProtocol,
-        directBaseUrl,
-        directApiKey: exposedKey,
-        headers,
-      };
-    }
-
+  if (!canUseQuietPrompt && !canUseHostBackend) {
     return {
       available: false,
-      reason: 'follow_main_key_unavailable',
-      userMessage: FOLLOW_MAIN_KEY_UNAVAILABLE_MESSAGE,
+      reason: 'follow_main_not_connected',
+      userMessage: FOLLOW_MAIN_NOT_CONNECTED_MESSAGE,
     };
   }
 
-  if (!source) {
+  // 若宿主处于 Chat Completion 模式但未选择任何后端来源且在线状态未确认，也提示主 API 未连接
+  if (ctx.mainApi === 'openai' && !source && !onlineStatus) {
     return {
       available: false,
-      reason: 'follow_main_not_configured',
-      userMessage: FOLLOW_MAIN_KEY_UNAVAILABLE_MESSAGE,
+      reason: 'follow_main_not_connected',
+      userMessage: FOLLOW_MAIN_NOT_CONNECTED_MESSAGE,
     };
   }
 
   return {
     available: true,
-    mode: 'host_backend',
-    source,
+    canUseQuietPrompt,
+    canUseHostBackend,
+    source: source || String(ctx.mainApi || 'main'),
     activeModel,
-    customUrl,
-    customApiFormat,
-    reverseProxy,
-    proxyPassword,
+    vertexAuthMode: typeof cc?.vertexai_auth_mode === 'string' ? cc.vertexai_auth_mode.trim() : '',
+    vertexRegion: typeof cc?.vertexai_region === 'string' ? cc.vertexai_region.trim() : '',
+    vertexExpressProjectId:
+      typeof cc?.vertexai_express_project_id === 'string' ? cc.vertexai_express_project_id.trim() : '',
+    customUrl: typeof cc?.custom_url === 'string' ? cc.custom_url.trim() : '',
+    customApiFormat: typeof cc?.custom_api_format === 'string' ? cc.custom_api_format.trim() : '',
+    reverseProxy: typeof cc?.reverse_proxy === 'string' ? cc.reverse_proxy.trim() : '',
+    proxyPassword: typeof cc?.proxy_password === 'string' ? cc.proxy_password : '',
     headers,
   };
 }

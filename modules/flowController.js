@@ -17,6 +17,7 @@
  *    - 提示词组装完成事件（非 dryRun）触发后立即释放提示键，杜绝后续 dry run 预览残留旧块。
  */
 
+import { DEFAULT_TOTAL_TIMEOUT_MS } from './constants.js';
 import {
   EXT_PROMPT_KEY,
   getActiveProfile,
@@ -33,6 +34,7 @@ import {
   getSessionIdentity,
   inspectAndExtractTurn,
   isExtensionDisabledInHost,
+  isFollowMainQuietCallActive,
   verifyLiveTurnStillCurrent,
 } from './hostAdapter.js';
 import { computeCandidateManifestFingerprint, loadCandidateEntries } from './dataSources.js';
@@ -103,8 +105,11 @@ function createInitialDebugState() {
     httpStatus: null,
     finishReason: null,
     rawPreview: '',
+    provider: '',
+    model: '',
     attemptInfo: '',
     latencyMs: 0,
+    elapsedMs: 0,
     estimatedTokens: 0,
     skippedRestrictedCount: 0,
     matchedTitles: Object.freeze([]),
@@ -181,12 +186,17 @@ function writeHostExtensionPromptSync(value, depth = 1, roleName = 'system') {
 }
 
 /**
- * 记录一条完全脱敏的运行状态（严禁传入 API Key、原始响应体或用户聊天正文）
+ * 记录一条完全脱敏的运行状态（严禁传入 API Key、私钥或用户聊天正文）
  * @param {{
  *   seq: number;
  *   status: typeof memoryDebugState.status;
  *   reason: string;
  *   httpStatus?: number | null;
+ *   finishReason?: string | null;
+ *   rawPreview?: string;
+ *   provider?: string;
+ *   model?: string;
+ *   attemptInfo?: string;
  *   latencyMs: number;
  *   estimatedTokens?: number;
  *   skippedRestrictedCount?: number;
@@ -202,7 +212,10 @@ function commitSanitizedDebugStateSync(update) {
   const skippedRestricted = Math.max(0, Number(update.skippedRestrictedCount) || 0);
   const finishReason = update.finishReason ?? null;
   const rawPreview = typeof update.rawPreview === 'string' ? update.rawPreview : '';
+  const provider = typeof update.provider === 'string' ? update.provider : '';
+  const model = typeof update.model === 'string' ? update.model : '';
   const attemptInfo = typeof update.attemptInfo === 'string' ? update.attemptInfo : '';
+  const elapsedMs = Math.max(0, Math.round(update.latencyMs));
 
   const logEntry = Object.freeze({
     seq: update.seq,
@@ -211,9 +224,12 @@ function commitSanitizedDebugStateSync(update) {
     httpStatus: update.httpStatus ?? null,
     finishReason,
     rawPreview,
+    provider,
+    model,
     attemptInfo,
     skippedRestrictedCount: skippedRestricted,
-    latencyMs: Math.max(0, Math.round(update.latencyMs)),
+    latencyMs: elapsedMs,
+    elapsedMs,
     timestamp: `${hh}:${mm}:${ss}`,
   });
 
@@ -227,8 +243,11 @@ function commitSanitizedDebugStateSync(update) {
     httpStatus: update.httpStatus ?? null,
     finishReason,
     rawPreview,
+    provider,
+    model,
     attemptInfo,
-    latencyMs: Math.max(0, Math.round(update.latencyMs)),
+    latencyMs: elapsedMs,
+    elapsedMs,
     estimatedTokens: update.estimatedTokens ?? 0,
     skippedRestrictedCount: skippedRestricted,
     matchedTitles: Object.freeze([...(update.matchedTitles || [])]),
@@ -237,6 +256,31 @@ function commitSanitizedDebugStateSync(update) {
   };
 
   notifyDebugListeners();
+}
+
+/**
+ * 记录「测试连接失败」的脱敏诊断摘要（v1.5 §2.6 #3，严禁包含任何密钥或聊天正文）
+ * @param {{
+ *   reason?: string;
+ *   httpStatus?: number | null;
+ *   elapsedMs?: number;
+ *   diagnostics?: import('./strategies/baseStrategy.js').RetrievalDiagnostics;
+ * }} testResult
+ */
+export function recordTestConnectionDiagnostic(testResult) {
+  const diag = testResult?.diagnostics;
+  commitSanitizedDebugStateSync({
+    seq: memoryDebugState.seq,
+    status: 'error',
+    reason: testResult?.reason || 'test_connection_failed',
+    httpStatus: diag?.httpStatus ?? testResult?.httpStatus ?? null,
+    finishReason: diag?.finishReason ?? null,
+    rawPreview: diag?.rawPreview ?? '',
+    provider: diag?.provider ?? '',
+    model: diag?.model ?? '',
+    attemptInfo: diag?.attemptInfo ?? '',
+    latencyMs: Number(diag?.elapsedMs ?? testResult?.elapsedMs) || 0,
+  });
 }
 
 /**
@@ -251,8 +295,11 @@ export function clearMemoryDebugPreview(options = {}) {
     httpStatus: null,
     finishReason: null,
     rawPreview: '',
+    provider: '',
+    model: '',
     attemptInfo: '',
     latencyMs: 0,
+    elapsedMs: 0,
     estimatedTokens: 0,
     skippedRestrictedCount: 0,
     matchedTitles: Object.freeze([]),
@@ -418,7 +465,7 @@ const strategyC = createVectorHybridStrategyC();
  * @param {string} strategyId
  * @param {Record<string, any>} configSnapshot
  * @param {ExecutionGuard} guard
- * @param {(status: number | null) => void} onHttpStatus
+ * @param {(status: number | null, diag?: import('./strategies/baseStrategy.js').RetrievalDiagnostics | null) => void} onHttpStatus
  * @returns {import('./strategies/baseStrategy.js').Strategy}
  */
 function resolveStrategyForTurn(strategyId, configSnapshot, guard, onHttpStatus) {
@@ -553,6 +600,11 @@ export function bindFlowLifecycleHandlers() {
  * @returns {Promise<void>}
  */
 export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbort_NEVER_CALL, type) {
+  // 若正处于本扩展「跟随主 API」透传调用 generateQuietPrompt 的内部上下文，立即放行，绝不破坏当前主生成任务！
+  if (isFollowMainQuietCallActive()) {
+    return;
+  }
+
   // 确保宿主事件钩子已绑定（兼容延迟就绪场景）
   bindFlowLifecycleHandlers();
 
@@ -605,8 +657,15 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
     return;
   }
 
-  // ================= 3. 构建独立取消控制器与总等待上限竞争 (§4.4) =================
-  const timeoutMs = Math.max(1000, (Number(configSnapshot.api?.timeoutSec) || 8) * 1000);
+  // ================= 3. 构建独立取消控制器与总等待上限竞争 (v1.5 默认 20000ms) =================
+  const timeoutMs = Math.max(
+    2000,
+    Number(
+      configSnapshot.advanced?.totalTimeoutMs ??
+        configSnapshot.api?.totalTimeoutMs ??
+        (Number(configSnapshot.api?.timeoutSec) ? Number(configSnapshot.api.timeoutSec) * 1000 : DEFAULT_TOTAL_TIMEOUT_MS),
+    ) || DEFAULT_TOTAL_TIMEOUT_MS,
+  );
   const deadlineMs = startedAt + timeoutMs;
   const controller = new AbortController();
   activeAbortController = controller;
@@ -661,6 +720,8 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
           httpStatus: lastHttpStatus,
           finishReason: lastDiagnostics?.finishReason ?? null,
           rawPreview: lastDiagnostics?.rawPreview ?? '',
+          provider: lastDiagnostics?.provider ?? configSnapshot.activeProvider ?? '',
+          model: lastDiagnostics?.model ?? '',
           attemptInfo: lastDiagnostics?.attemptInfo ?? '',
           latencyMs: performance.now() - startedAt,
         });
@@ -744,7 +805,7 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
       }
 
       const activeProfile = getActiveProfile(configSnapshot);
-      const auxContextLimit = Number(configSnapshot.api?.auxContextLimit) || 0;
+      const auxContextLimit = Number(configSnapshot.advanced?.auxContextLimit ?? configSnapshot.api?.auxContextLimit) || 0;
       const auxOutputReserve = Number(activeProfile.maxOutputTokens || configSnapshot.api?.auxOutputReserve) || 0;
       const auxTokenBudget = Math.max(0, auxContextLimit - auxOutputReserve);
 
@@ -797,6 +858,8 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
           httpStatus: diag?.httpStatus ?? lastHttpStatus,
           finishReason: diag?.finishReason ?? null,
           rawPreview: diag?.rawPreview ?? '',
+          provider: diag?.provider ?? configSnapshot.activeProvider ?? '',
+          model: diag?.model ?? '',
           attemptInfo: diag?.attemptInfo ?? '',
           skippedRestrictedCount,
           latencyMs: performance.now() - startedAt,
@@ -860,6 +923,8 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
         httpStatus: fromCache ? null : lastHttpStatus,
         finishReason: fromCache ? null : lastDiagnostics?.finishReason ?? null,
         rawPreview: '',
+        provider: fromCache ? '' : lastDiagnostics?.provider ?? configSnapshot.activeProvider ?? '',
+        model: fromCache ? '' : lastDiagnostics?.model ?? '',
         attemptInfo: fromCache ? 'cache_reuse' : lastDiagnostics?.attemptInfo ?? '',
         latencyMs: performance.now() - startedAt,
         estimatedTokens: built.estimatedTokens,
@@ -875,6 +940,8 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
         reason: fromCache ? 'budget_skipped_on_cached_result' : 'main_inject_over_budget',
         httpStatus: fromCache ? null : lastHttpStatus,
         finishReason: fromCache ? null : lastDiagnostics?.finishReason ?? null,
+        provider: fromCache ? '' : lastDiagnostics?.provider ?? configSnapshot.activeProvider ?? '',
+        model: fromCache ? '' : lastDiagnostics?.model ?? '',
         attemptInfo: fromCache ? 'cache_reuse' : lastDiagnostics?.attemptInfo ?? '',
         skippedRestrictedCount,
         latencyMs: performance.now() - startedAt,
@@ -889,6 +956,8 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
         httpStatus: fromCache ? null : lastHttpStatus,
         finishReason: fromCache ? null : lastDiagnostics?.finishReason ?? null,
         rawPreview: fromCache ? '' : lastDiagnostics?.rawPreview ?? '',
+        provider: fromCache ? '' : lastDiagnostics?.provider ?? configSnapshot.activeProvider ?? '',
+        model: fromCache ? '' : lastDiagnostics?.model ?? '',
         attemptInfo: fromCache ? 'cache_reuse' : lastDiagnostics?.attemptInfo ?? '',
         skippedRestrictedCount,
         latencyMs: performance.now() - startedAt,

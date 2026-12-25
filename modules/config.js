@@ -1,25 +1,36 @@
 // @ts-check
 /**
- * ST-SmartRetriever v1.3 配置管理、多 Profile 槽位、版本迁移与凭证安全封装 (config.js)
- * 仅负责配置读写与纯数据派生，不直接触发网络请求或写入宿主提示词。
+ * ST-SmartRetriever v1.5 配置管理、按渠道状态记忆、版本迁移与凭证安全封装 (config.js)
+ *
+ * 核心特性：
+ * 1. 按渠道独立记忆 channelStates[providerId] = { apiKey, apiKeyOrigin, baseUrl, model, savedAt, vertexConfig }
+ * 2. 切换预设渠道绝不清空其他渠道密钥；仅在自定义渠道修改不同域名(origin)且已有密钥时清空当前自定义渠道密钥
+ * 3. 无条件支持 failover.enabled 持久化开关（绝不因主渠道为 follow_main / vertex_ai 或无明文 apiKey 而拦截）
+ * 4. 完整向后兼容迁移 v1.1 / v1.2 单配置与 v1.3 多 Profile 配置
  */
 
 import {
+  CHANNEL_PRESETS,
   DEFAULT_AUX_CONTEXT_LIMIT,
   DEFAULT_MAX_OUTPUT_TOKENS,
   DEFAULT_MAX_RETRIES,
   DEFAULT_TIMEOUT_SEC,
-  PROVIDER_PRESETS,
-  getDefaultBaseUrlForProtocol,
+  DEFAULT_TOTAL_TIMEOUT_MS,
+  DEFAULT_VERTEX_REGION,
+  FAILOVER_COOLDOWN_MS,
+  FAILOVER_MAX_BACKUP_ATTEMPTS,
+  FAILOVER_MIN_SWITCH_INTERVAL_MS,
+  getChannelPreset,
   inferProviderKeyFromLegacy,
-  isBlankOrBuiltinPresetUrl,
+  isCustomChannel,
+  mapLegacyProviderId,
 } from './constants.js';
 
 export const EXT_FOLDER_NAME = 'ST-SmartRetriever';
 export const EXT_FULL_NAME = `third-party/${EXT_FOLDER_NAME}`;
 export const SETTINGS_KEY = 'st_smart_retriever';
 export const EXT_PROMPT_KEY = 'st_smart_retriever_context';
-export const CONFIG_SCHEMA_VERSION = 3;
+export const CONFIG_SCHEMA_VERSION = 5;
 
 export const DEFAULT_SYSTEM_PROMPT = [
   '你是角色扮演设定检索与局势浓缩助手。',
@@ -31,16 +42,36 @@ export const DEFAULT_SYSTEM_PROMPT = [
 ].join('\n');
 
 /**
- * @typedef {Object} RetrieverApiProfile
+ * @typedef {Object} VertexChannelConfig
+ * @property {string} serviceAccountJson
+ * @property {string} clientEmail
+ * @property {string} projectId
+ * @property {string} region
+ * @property {boolean} validated
+ */
+
+/**
+ * @typedef {Object} ChannelStateItem
+ * @property {string} apiKey
+ * @property {string} apiKeyOrigin
+ * @property {string} baseUrl
+ * @property {string} model
+ * @property {number} savedAt
+ * @property {VertexChannelConfig} vertexConfig
+ */
+
+/**
+ * @typedef {Object} ResolvedChannelProfile
  * @property {string} id
- * @property {string} name
  * @property {string} provider
- * @property {'gemini' | 'openai' | 'anthropic' | 'auto'} protocol
+ * @property {import('./constants.js').RetrieverProtocol} protocol
+ * @property {import('./constants.js').ChannelAuthMode} authMode
  * @property {string} baseUrl
  * @property {string} apiKey
  * @property {string} apiKeyOrigin
  * @property {string} model
- * @property {string} fallbackModel
+ * @property {number} savedAt
+ * @property {VertexChannelConfig} vertexConfig
  * @property {number} maxOutputTokens
  * @property {number | null} thinkingBudget
  * @property {boolean} forceJsonMode
@@ -98,43 +129,150 @@ function clampInt(val, min, max, fallback) {
 }
 
 /**
- * 生成唯一的 Profile 槽位 ID
+ * 脱敏展示 Google Service Account client_email 前缀（严禁泄露完整敏感标识或私钥）
+ * @param {string} email
  * @returns {string}
  */
-export function generateProfileId() {
-  const rand = Math.random().toString(36).slice(2, 8).replace(/[^A-Za-z0-9]/g, 'p');
-  return `prof_${Date.now()}_${rand}`;
+export function maskClientEmail(email) {
+  const clean = typeof email === 'string' ? email.trim() : '';
+  if (!clean) return '';
+  const atIdx = clean.indexOf('@');
+  if (atIdx <= 0) {
+    return `${clean.slice(0, 3)}***`;
+  }
+  const local = clean.slice(0, atIdx);
+  const domain = clean.slice(atIdx + 1);
+  const prefix = local.length <= 4 ? local.slice(0, Math.max(1, local.length - 1)) : local.slice(0, 4);
+  const domainHint = domain.length > 24 ? `${domain.slice(0, 12)}...` : domain;
+  return `${prefix}***@${domainHint}`;
 }
 
 /**
- * 创建标准化的单个 API Profile 槽位
- * @param {Partial<RetrieverApiProfile>} [partial]
- * @returns {RetrieverApiProfile}
+ * 校验 Google Vertex AI Service Account JSON 内容（仅返回必要结构化字段，错误信息绝不包含私钥）
+ * @param {string} rawJsonStr
+ * @returns {(
+ *   | {
+ *       valid: true;
+ *       projectId: string;
+ *       clientEmail: string;
+ *       maskedEmail: string;
+ *       privateKey: string;
+ *       tokenUri: string;
+ *     }
+ *   | { valid: false; error: string }
+ * )}
  */
-export function createApiProfile(partial = {}) {
-  const providerKey =
-    typeof partial.provider === 'string' && PROVIDER_PRESETS[partial.provider]
-      ? partial.provider
-      : 'openai';
-  const preset = PROVIDER_PRESETS[providerKey];
+export function parseAndValidateVertexServiceAccount(rawJsonStr) {
+  const text = typeof rawJsonStr === 'string' ? rawJsonStr.trim() : '';
+  if (!text) {
+    return { valid: false, error: '请先粘贴或导入 Google Service Account JSON 内容。' };
+  }
 
-  /** @type {'gemini' | 'openai' | 'anthropic' | 'auto'} */
-  const protocol =
-    partial.protocol === 'gemini' ||
-    partial.protocol === 'openai' ||
-    partial.protocol === 'anthropic' ||
-    partial.protocol === 'auto'
-      ? partial.protocol
-      : preset.protocol;
+  /** @type {any} */
+  let parsed = null;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return { valid: false, error: '服务账号 JSON 格式无效，请确认粘贴了完整的 JSON 对象。' };
+  }
 
-  const baseUrl =
-    typeof partial.baseUrl === 'string' ? partial.baseUrl.trim() : preset.baseUrl;
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return { valid: false, error: '服务账号 JSON 必须为合法的对象结构。' };
+  }
+
+  if (parsed.type && parsed.type !== 'service_account') {
+    return { valid: false, error: 'JSON 中的 type 字段不是 "service_account"。' };
+  }
+
+  const projectId = typeof parsed.project_id === 'string' ? parsed.project_id.trim() : '';
+  const clientEmail = typeof parsed.client_email === 'string' ? parsed.client_email.trim() : '';
+  const privateKey = typeof parsed.private_key === 'string' ? parsed.private_key.trim() : '';
+  const tokenUri =
+    typeof parsed.token_uri === 'string' && parsed.token_uri.trim().startsWith('https://')
+      ? parsed.token_uri.trim()
+      : 'https://oauth2.googleapis.com/token';
+
+  if (!projectId) {
+    return { valid: false, error: '服务账号 JSON 缺少 project_id 字段。' };
+  }
+  if (!clientEmail || !clientEmail.includes('@')) {
+    return { valid: false, error: '服务账号 JSON 缺少合法的 client_email 字段。' };
+  }
+  if (
+    !privateKey ||
+    !/-----BEGIN (?:RSA )?PRIVATE KEY-----[\s\S]+-----END (?:RSA )?PRIVATE KEY-----/.test(privateKey)
+  ) {
+    return { valid: false, error: '服务账号 JSON 缺少合法的 PEM private_key 私钥块。' };
+  }
+
+  return {
+    valid: true,
+    projectId,
+    clientEmail,
+    maskedEmail: maskClientEmail(clientEmail),
+    privateKey,
+    tokenUri,
+  };
+}
+
+/**
+ * 创建标准化的 Vertex 配置子对象
+ * @param {any} [rawVertex]
+ * @returns {VertexChannelConfig}
+ */
+export function createVertexConfig(rawVertex) {
+  const src = rawVertex && typeof rawVertex === 'object' ? rawVertex : {};
+  const region =
+    typeof src.region === 'string' && src.region.trim()
+      ? src.region.trim()
+      : DEFAULT_VERTEX_REGION;
+  const rawJson = typeof src.serviceAccountJson === 'string' ? src.serviceAccountJson.trim() : '';
+
+  if (rawJson) {
+    const check = parseAndValidateVertexServiceAccount(rawJson);
+    if (check.valid) {
+      return {
+        serviceAccountJson: rawJson,
+        clientEmail: check.clientEmail,
+        projectId: check.projectId,
+        region,
+        validated: true,
+      };
+    }
+  }
+
+  return {
+    serviceAccountJson: '',
+    clientEmail: '',
+    projectId: '',
+    region,
+    validated: false,
+  };
+}
+
+/**
+ * 创建标准化的单渠道记忆状态
+ * @param {string} providerId
+ * @param {any} [rawState]
+ * @returns {ChannelStateItem}
+ */
+export function createChannelState(providerId, rawState = {}) {
+  const preset = getChannelPreset(providerId);
+  const src = rawState && typeof rawState === 'object' ? rawState : {};
+  const isCustom = Boolean(preset.isCustom);
+
+  // 非自定义官方渠道始终使用内置官方地址；仅自定义渠道保留用户填写的 baseUrl
+  const baseUrl = isCustom
+    ? typeof src.baseUrl === 'string'
+      ? src.baseUrl.trim()
+      : ''
+    : preset.baseUrl;
+
   const currentOrigin = extractNormalizedOrigin(baseUrl);
+  let apiKey = typeof src.apiKey === 'string' ? src.apiKey.trim() : '';
+  let apiKeyOrigin = typeof src.apiKeyOrigin === 'string' ? src.apiKeyOrigin.trim() : '';
 
-  let apiKey = typeof partial.apiKey === 'string' ? partial.apiKey.trim() : '';
-  let apiKeyOrigin = typeof partial.apiKeyOrigin === 'string' ? partial.apiKeyOrigin.trim() : '';
-
-  if (providerKey !== 'follow_main') {
+  if (isCustom) {
     if (apiKey) {
       if (!currentOrigin || (apiKeyOrigin && apiKeyOrigin !== currentOrigin)) {
         apiKey = '';
@@ -145,78 +283,97 @@ export function createApiProfile(partial = {}) {
     } else {
       apiKeyOrigin = currentOrigin;
     }
+  } else {
+    apiKeyOrigin = currentOrigin;
   }
 
-  let thinkingBudget = null;
-  if (
-    partial.thinkingBudget !== null &&
-    partial.thinkingBudget !== undefined &&
-    /** @type {any} */ (partial.thinkingBudget) !== '' &&
-    Number.isFinite(Number(partial.thinkingBudget))
-  ) {
-    thinkingBudget = clampInt(partial.thinkingBudget, 0, 65536, 0);
-  }
+  const vertexConfig =
+    providerId === 'vertex_ai'
+      ? createVertexConfig(src.vertexConfig)
+      : createVertexConfig({ region: DEFAULT_VERTEX_REGION });
 
-  const forceJsonMode =
-    typeof partial.forceJsonMode === 'boolean'
-      ? partial.forceJsonMode
-      : Boolean(preset.supportsResponseFormat);
+  const hasSavedSecret =
+    providerId === 'vertex_ai' ? Boolean(vertexConfig.validated) : Boolean(apiKey);
+  const savedAt =
+    hasSavedSecret && Number.isFinite(Number(src.savedAt)) && Number(src.savedAt) > 0
+      ? Math.round(Number(src.savedAt))
+      : hasSavedSecret
+        ? Date.now()
+        : 0;
+
+  const model =
+    typeof src.model === 'string'
+      ? src.model.trim()
+      : preset.defaultModel || '';
 
   return {
-    id: typeof partial.id === 'string' && partial.id.trim() ? partial.id.trim() : 'profile_default',
-    name: typeof partial.name === 'string' && partial.name.trim() ? partial.name.trim() : '默认配置',
-    provider: providerKey,
-    protocol: providerKey === 'follow_main' ? 'auto' : protocol === 'auto' ? preset.protocol : protocol,
-    baseUrl,
-    apiKey,
+    apiKey: providerId === 'follow_main' || providerId === 'vertex_ai' ? '' : apiKey,
     apiKeyOrigin,
-    model:
-      typeof partial.model === 'string'
-        ? partial.model.trim()
-        : preset.defaultModel || '',
-    fallbackModel:
-      typeof partial.fallbackModel === 'string' ? partial.fallbackModel.trim() : '',
-    maxOutputTokens: clampInt(
-      partial.maxOutputTokens,
-      128,
-      65536,
-      DEFAULT_MAX_OUTPUT_TOKENS,
-    ),
-    thinkingBudget,
-    forceJsonMode,
+    baseUrl,
+    model,
+    savedAt,
+    vertexConfig,
   };
 }
 
 /**
- * 生成默认配置副本 (v1.3)
+ * 构建包含所有预设渠道的完整 channelStates 映射
+ * @param {Record<string, any>} [rawMap]
+ * @returns {Record<string, ChannelStateItem>}
+ */
+function buildNormalizedChannelStates(rawMap) {
+  const srcMap = rawMap && typeof rawMap === 'object' ? rawMap : {};
+  /** @type {Record<string, ChannelStateItem>} */
+  const out = {};
+  for (const providerId of Object.keys(CHANNEL_PRESETS)) {
+    out[providerId] = createChannelState(providerId, srcMap[providerId]);
+  }
+  return out;
+}
+
+/**
+ * 生成默认配置副本 (v1.5)
  * @returns {Record<string, any>}
  */
 export function createDefaultConfig() {
-  const defaultProfile = createApiProfile({
-    id: 'profile_default',
-    name: '默认配置 (OpenAI)',
-    provider: 'openai',
-    protocol: 'openai',
-    baseUrl: PROVIDER_PRESETS.openai.baseUrl,
-    model: 'gpt-4o-mini',
-    maxOutputTokens: DEFAULT_MAX_OUTPUT_TOKENS,
-  });
+  const activeProvider = 'deepseek';
+  const channelStates = buildNormalizedChannelStates();
+  const activeState = channelStates[activeProvider];
+  const activePreset = getChannelPreset(activeProvider);
 
   return {
     schemaVersion: CONFIG_SCHEMA_VERSION,
     enabled: true,
     reuseOnSwipe: true,
     strategy: 'full_context_a',
-    activeProfileId: defaultProfile.id,
-    profiles: [defaultProfile],
-    api: {
-      protocol: defaultProfile.protocol,
-      baseUrl: defaultProfile.baseUrl,
-      apiKey: defaultProfile.apiKey,
-      apiKeyOrigin: defaultProfile.apiKeyOrigin,
-      model: defaultProfile.model,
+    activeProvider,
+    channelStates,
+    advanced: {
+      maxOutputTokens: DEFAULT_MAX_OUTPUT_TOKENS,
+      totalTimeoutMs: DEFAULT_TOTAL_TIMEOUT_MS,
       auxContextLimit: DEFAULT_AUX_CONTEXT_LIMIT,
-      auxOutputReserve: defaultProfile.maxOutputTokens,
+      maxRetries: DEFAULT_MAX_RETRIES,
+      thinkingBudget: null,
+      forceJsonMode: true,
+    },
+    failover: {
+      enabled: false,
+      backupProviders: [],
+      minSwitchIntervalMs: FAILOVER_MIN_SWITCH_INTERVAL_MS,
+      cooldownMs: FAILOVER_COOLDOWN_MS,
+      maxBackupAttempts: FAILOVER_MAX_BACKUP_ATTEMPTS,
+    },
+    // 兼容投影字段，供依赖 config.api.* 的旧路径平滑读取
+    api: {
+      provider: activeProvider,
+      protocol: activePreset.protocol,
+      baseUrl: activeState.baseUrl,
+      apiKey: activeState.apiKey,
+      apiKeyOrigin: activeState.apiKeyOrigin,
+      model: activeState.model,
+      auxContextLimit: DEFAULT_AUX_CONTEXT_LIMIT,
+      auxOutputReserve: DEFAULT_MAX_OUTPUT_TOKENS,
+      totalTimeoutMs: DEFAULT_TOTAL_TIMEOUT_MS,
       timeoutSec: DEFAULT_TIMEOUT_SEC,
       maxRetries: DEFAULT_MAX_RETRIES,
     },
@@ -251,85 +408,130 @@ export function createDefaultConfig() {
 }
 
 /**
- * 获取配置对象中当前激活的 Profile（始终保证返回合法对象）
+ * 读取指定渠道的独立状态对象（保证返回合法结构）
  * @param {Record<string, any>} cfg
- * @returns {RetrieverApiProfile}
+ * @param {string} providerId
+ * @returns {ChannelStateItem}
+ */
+export function getChannelState(cfg, providerId) {
+  const safeId = CHANNEL_PRESETS[providerId] ? providerId : 'deepseek';
+  const existing = cfg?.channelStates?.[safeId];
+  return existing ? createChannelState(safeId, existing) : createChannelState(safeId);
+}
+
+/**
+ * 构建指定渠道的可执行配置视图（用于主请求或备用故障转移渠道请求）
+ * @param {Record<string, any>} cfg
+ * @param {string} [providerId]
+ * @returns {ResolvedChannelProfile}
+ */
+export function resolveChannelProfile(cfg, providerId) {
+  const targetId =
+    providerId && CHANNEL_PRESETS[providerId]
+      ? providerId
+      : cfg?.activeProvider && CHANNEL_PRESETS[cfg.activeProvider]
+        ? cfg.activeProvider
+        : 'deepseek';
+  const preset = getChannelPreset(targetId);
+  const state = getChannelState(cfg, targetId);
+  const adv = cfg?.advanced && typeof cfg.advanced === 'object' ? cfg.advanced : {};
+
+  const maxOutputTokens = clampInt(
+    adv.maxOutputTokens ?? cfg?.api?.auxOutputReserve,
+    128,
+    65536,
+    DEFAULT_MAX_OUTPUT_TOKENS,
+  );
+
+  let thinkingBudget = null;
+  if (
+    adv.thinkingBudget !== null &&
+    adv.thinkingBudget !== undefined &&
+    adv.thinkingBudget !== '' &&
+    Number.isFinite(Number(adv.thinkingBudget))
+  ) {
+    thinkingBudget = clampInt(adv.thinkingBudget, 0, 65536, 0);
+  }
+
+  const forceJsonMode =
+    typeof adv.forceJsonMode === 'boolean'
+      ? adv.forceJsonMode
+      : Boolean(preset.supportsResponseFormat);
+
+  return {
+    id: targetId,
+    provider: targetId,
+    protocol: preset.protocol,
+    authMode: preset.authMode,
+    baseUrl: preset.isCustom ? state.baseUrl : preset.baseUrl,
+    apiKey: state.apiKey,
+    apiKeyOrigin: state.apiKeyOrigin,
+    model: state.model,
+    savedAt: state.savedAt,
+    vertexConfig: state.vertexConfig,
+    maxOutputTokens,
+    thinkingBudget,
+    forceJsonMode,
+  };
+}
+
+/**
+ * 获取当前激活渠道的执行视图（向后兼容旧名 getActiveProfile）
+ * @param {Record<string, any>} cfg
+ * @returns {ResolvedChannelProfile}
  */
 export function getActiveProfile(cfg) {
-  const list = Array.isArray(cfg?.profiles) ? cfg.profiles : [];
-  if (list.length === 0) {
-    return createApiProfile();
-  }
-  const found = list.find((p) => p && p.id === cfg.activeProfileId);
-  return found || list[0];
+  return resolveChannelProfile(cfg, cfg?.activeProvider);
 }
 
 /**
- * 在配置草稿上对某个 Profile 应用渠道预设切换联动 (§2.1)
- * - 自动联动 protocol 与 forceJsonMode
- * - 仅在当前 baseUrl 为空或属于其他内置预设默认地址时自动覆盖 baseUrl（保护自定义反代地址）
- * @param {RetrieverApiProfile} profile
- * @param {string} nextProviderKey
+ * 检查某个渠道当前凭证是否已就绪（用于 UI 状态标签与故障转移筛选）
+ * 注意：绝不用于阻断 failover.enabled 开关本身！
+ * @param {Record<string, any>} cfg
+ * @param {string} providerId
+ * @returns {{ ready: boolean; label: string }}
  */
-export function applyProviderPresetToProfileDraft(profile, nextProviderKey) {
-  const preset = PROVIDER_PRESETS[nextProviderKey];
-  if (!preset) return;
-
-  const prevPreset = PROVIDER_PRESETS[profile.provider];
-  profile.provider = nextProviderKey;
-  profile.protocol = preset.protocol;
-  profile.forceJsonMode = Boolean(preset.supportsResponseFormat);
-
-  if (nextProviderKey === 'follow_main') {
-    return;
+export function getChannelReadiness(cfg, providerId) {
+  const preset = CHANNEL_PRESETS[providerId];
+  if (!preset) {
+    return { ready: false, label: '未知渠道' };
   }
+  const state = getChannelState(cfg, providerId);
 
-  if (isBlankOrBuiltinPresetUrl(profile.baseUrl)) {
-    profile.baseUrl = preset.baseUrl;
+  if (providerId === 'follow_main') {
+    return { ready: true, label: '酒馆主通道' };
   }
-
-  // 若原模型为空或恰好等于旧预设的默认示例模型，联动预填新预设的常见模型名
-  if (!profile.model || (prevPreset?.defaultModel && profile.model === prevPreset.defaultModel)) {
-    if (preset.defaultModel) {
-      profile.model = preset.defaultModel;
+  if (providerId === 'vertex_ai') {
+    if (state.vertexConfig?.validated && state.vertexConfig.serviceAccountJson) {
+      return { ready: true, label: `SA 就绪 (${maskClientEmail(state.vertexConfig.clientEmail)})` };
     }
+    return { ready: false, label: '未配置 SA JSON' };
   }
+  if (preset.isCustom) {
+    const hasUrl = Boolean(extractNormalizedOrigin(state.baseUrl));
+    const hasKey = Boolean(state.apiKey);
+    if (hasUrl && hasKey) return { ready: true, label: '已配置 URL 与密钥' };
+    if (!hasUrl) return { ready: false, label: '未配置 Base URL' };
+    return { ready: false, label: '未配置密钥' };
+  }
+  if (state.apiKey) {
+    return { ready: true, label: '密钥已保存' };
+  }
+  return { ready: false, label: '未配置密钥' };
 }
 
 /**
- * 在配置草稿上手动切换协议类型联动 (§2.1 #1)
- * @param {RetrieverApiProfile} profile
- * @param {'openai' | 'gemini' | 'anthropic'} nextProtocol
- */
-export function applyProtocolSwitchToProfileDraft(profile, nextProtocol) {
-  if (!['openai', 'gemini', 'anthropic'].includes(nextProtocol)) {
-    return;
-  }
-  const oldUrl = profile.baseUrl || '';
-  profile.protocol = nextProtocol;
-
-  if (profile.provider === 'follow_main' || isBlankOrBuiltinPresetUrl(oldUrl)) {
-    profile.baseUrl = getDefaultBaseUrlForProtocol(nextProtocol, oldUrl);
-  }
-
-  // 同步校准 provider 标签，避免“选着 DeepSeek 渠道却切成 Gemini 原生协议”的认知混淆
-  const inferred = inferProviderKeyFromLegacy(nextProtocol, profile.baseUrl);
-  profile.provider = inferred;
-  profile.forceJsonMode = Boolean(PROVIDER_PRESETS[inferred]?.supportsResponseFormat);
-}
-
-/**
- * 识别常见辅助模型默认上下文容量，对未知模型给出核对提示 (§4.4)
+ * 识别常见辅助模型默认上下文容量，对未知模型给出核对提示
  * @param {string} modelName
  * @param {string} [provider]
  * @returns {{ known: boolean; suggestedContext: number | null; message: string }}
  */
 export function inferModelCapacityHint(modelName, provider = '') {
-  if (provider === 'follow_main' && !String(modelName || '').trim()) {
+  if (provider === 'follow_main') {
     return {
       known: true,
       suggestedContext: null,
-      message: '跟随主 API 模式：模型留空时将自动复用酒馆当前选中的主对话模型。',
+      message: '已绑定酒馆主通道：自动复用酒馆当前主模型与鉴权方式。',
     };
   }
   const m = String(modelName || '').trim().toLowerCase().replace(/^models\//, '');
@@ -337,41 +539,41 @@ export function inferModelCapacityHint(modelName, provider = '') {
     return {
       known: false,
       suggestedContext: null,
-      message: '提示：可点击「拉取模型」选择或手动填写模型 ID，并核对下方辅助上下文上限。',
+      message: '提示：可点击「刷新列表」选择模型，或直接手动输入模型 ID。',
     };
   }
   if (/gemini-(1\.5|2\.0|2\.5|3)/.test(m)) {
     return {
       known: true,
       suggestedContext: 1000000,
-      message: '已识别 Gemini 系列模型（常见容量 1,000,000 Tokens，可按实际渠道调整）。',
+      message: '已识别 Gemini 系列模型（参考容量 1,000,000 Tokens）。',
     };
   }
   if (/gpt-4\.1/.test(m)) {
     return {
       known: true,
       suggestedContext: 1000000,
-      message: '已识别 GPT-4.1 系列模型（常见容量 1,000,000 Tokens，可按实际渠道调整）。',
+      message: '已识别 GPT-4.1 系列模型（参考容量 1,000,000 Tokens）。',
     };
   }
   if (/claude-3|claude-4|claude-sonnet|claude-haiku|claude-opus/.test(m)) {
     return {
       known: true,
       suggestedContext: 200000,
-      message: '已识别 Claude 系列模型（常见容量 200,000 Tokens，可按实际渠道调整）。',
+      message: '已识别 Claude 系列模型（参考容量 200,000 Tokens）。',
     };
   }
   if (/gpt-4o|o1|o3|o4|deepseek|qwen|glm-4|kimi|moonshot|grok|mistral|llama-3\.3|minimax/.test(m)) {
     return {
       known: true,
       suggestedContext: 128000,
-      message: '已识别常见 128K 级模型（参考容量 128,000 Tokens，可按实际渠道调整）。',
+      message: '已识别常见 128K 级模型（参考容量 128,000 Tokens）。',
     };
   }
   return {
     known: false,
     suggestedContext: null,
-    message: '提示：未在内置列表识别该模型容量，请确认下方「辅助上下文上限」符合服务端实际限制。',
+    message: '提示：未在内置列表识别该模型容量，可在「高级参数」中核对辅助上下文上限。',
   };
 }
 
@@ -400,7 +602,7 @@ export function subscribeConfig(listener) {
 }
 
 /**
- * 规范化并迁移旧配置（兼容 v1.1/v1.2 单配置平滑升级至 v1.3 多 Profile 结构）
+ * 规范化并迁移旧配置（兼容 v1.1 / v1.2 单配置 与 v1.3 多 Profile 平滑升级至 v1.5）
  * @param {any} raw
  * @returns {Record<string, any>}
  */
@@ -410,64 +612,190 @@ export function migrateAndNormalizeConfig(raw) {
     return defaults;
   }
 
+  const rawSchemaVersion = Number(raw.schemaVersion) || 0;
   const apiRaw = raw.api && typeof raw.api === 'object' ? raw.api : {};
+  const advRaw = raw.advanced && typeof raw.advanced === 'object' ? raw.advanced : {};
+  const failoverRaw = raw.failover && typeof raw.failover === 'object' ? raw.failover : {};
   const embRaw = raw.embeddingConfig && typeof raw.embeddingConfig === 'object' ? raw.embeddingConfig : {};
   const dsRaw = raw.dataSources && typeof raw.dataSources === 'object' ? raw.dataSources : {};
   const retRaw = raw.retrieval && typeof raw.retrieval === 'object' ? raw.retrieval : {};
   const mockRaw = raw.stage1Mock && typeof raw.stage1Mock === 'object' ? raw.stage1Mock : {};
 
-  // 1. 解析或从旧版单 api 字段迁移 profiles[]
-  /** @type {RetrieverApiProfile[]} */
-  let profiles = [];
+  // 1. 构建按渠道记忆状态表 channelStates[providerId]
+  /** @type {Record<string, any>} */
+  const seedChannelMap =
+    raw.channelStates && typeof raw.channelStates === 'object'
+      ? { ...raw.channelStates }
+      : {};
 
-  if (Array.isArray(raw.profiles) && raw.profiles.length > 0) {
-    const seenIds = new Set();
-    for (const item of raw.profiles) {
-      if (!item || typeof item !== 'object') continue;
-      const normalizedProf = createApiProfile(item);
-      if (seenIds.has(normalizedProf.id)) {
-        normalizedProf.id = generateProfileId();
+  let activeProvider =
+    typeof raw.activeProvider === 'string' && CHANNEL_PRESETS[raw.activeProvider]
+      ? raw.activeProvider
+      : '';
+
+  let migratedMaxOutputTokens = advRaw.maxOutputTokens;
+  let migratedThinkingBudget = advRaw.thinkingBudget;
+  let migratedForceJsonMode = advRaw.forceJsonMode;
+
+  // 1A. 若存在 v1.3 profiles[] 且尚未写入 v1.5 channelStates，将所有旧槽位密钥完整迁移到对应渠道
+  if (rawSchemaVersion < 5 && Array.isArray(raw.profiles) && raw.profiles.length > 0) {
+    const activeLegacyId = raw.activeProfileId;
+    const sortedProfiles = [...raw.profiles].sort((a, b) => {
+      // 确保激活槽位最后写入，优先胜出
+      const aActive = a?.id === activeLegacyId ? 1 : 0;
+      const bActive = b?.id === activeLegacyId ? 1 : 0;
+      return aActive - bActive;
+    });
+
+    for (const prof of sortedProfiles) {
+      if (!prof || typeof prof !== 'object') continue;
+      const mappedId = mapLegacyProviderId(prof.provider, prof.protocol, prof.baseUrl);
+      const prevExisting = seedChannelMap[mappedId];
+      const isCurrentActive = prof.id === activeLegacyId;
+
+      if (!prevExisting || isCurrentActive || (prof.apiKey && !prevExisting.apiKey)) {
+        seedChannelMap[mappedId] = {
+          apiKey: typeof prof.apiKey === 'string' ? prof.apiKey : '',
+          apiKeyOrigin: typeof prof.apiKeyOrigin === 'string' ? prof.apiKeyOrigin : '',
+          baseUrl: typeof prof.baseUrl === 'string' ? prof.baseUrl : '',
+          model: typeof prof.model === 'string' ? prof.model : '',
+          savedAt: prof.apiKey ? Date.now() : 0,
+          vertexConfig: prevExisting?.vertexConfig,
+        };
       }
-      seenIds.add(normalizedProf.id);
-      profiles.push(normalizedProf);
+
+      if (isCurrentActive) {
+        activeProvider = mappedId;
+        if (migratedMaxOutputTokens === undefined && Number.isFinite(Number(prof.maxOutputTokens))) {
+          migratedMaxOutputTokens = Number(prof.maxOutputTokens);
+        }
+        if (migratedThinkingBudget === undefined && prof.thinkingBudget !== undefined) {
+          migratedThinkingBudget = prof.thinkingBudget;
+        }
+        if (migratedForceJsonMode === undefined && typeof prof.forceJsonMode === 'boolean') {
+          migratedForceJsonMode = prof.forceJsonMode;
+        }
+      }
+    }
+
+    if (!activeProvider && sortedProfiles.length > 0) {
+      const lastProf = sortedProfiles[sortedProfiles.length - 1];
+      activeProvider = mapLegacyProviderId(lastProf.provider, lastProf.protocol, lastProf.baseUrl);
     }
   }
 
-  if (profiles.length === 0) {
-    // 从 v1.2 旧版单配置迁移
-    const legacyProtocol =
-      apiRaw.protocol === 'gemini' || apiRaw.protocol === 'anthropic' ? apiRaw.protocol : 'openai';
-    const legacyBaseUrl =
-      typeof apiRaw.baseUrl === 'string' ? apiRaw.baseUrl.trim() : defaults.api.baseUrl;
-    const inferredProvider = inferProviderKeyFromLegacy(legacyProtocol, legacyBaseUrl);
-
-    // v1.2 默认 auxOutputReserve 为 1024 或过高值；升级至 v1.3 时若未显式升级则提升为推荐默认值 4096
-    const legacyMaxOut =
-      Number(raw.schemaVersion) >= 3 && Number.isFinite(Number(apiRaw.auxOutputReserve))
-        ? Number(apiRaw.auxOutputReserve)
-        : DEFAULT_MAX_OUTPUT_TOKENS;
-
-    profiles.push(
-      createApiProfile({
-        id: 'profile_default',
-        name: PROVIDER_PRESETS[inferredProvider]?.label || '默认配置',
-        provider: inferredProvider,
-        protocol: legacyProtocol,
-        baseUrl: legacyBaseUrl,
+  // 1B. 若为 v1.1 / v1.2 旧版单一 api 配置（无 channelStates 且无 profiles）
+  if (
+    rawSchemaVersion < 5 &&
+    !activeProvider &&
+    (apiRaw.baseUrl || apiRaw.apiKey || apiRaw.model || apiRaw.protocol)
+  ) {
+    const inferred = inferProviderKeyFromLegacy(apiRaw.protocol || 'openai', apiRaw.baseUrl || '');
+    activeProvider = inferred;
+    if (!seedChannelMap[inferred]) {
+      seedChannelMap[inferred] = {
         apiKey: typeof apiRaw.apiKey === 'string' ? apiRaw.apiKey : '',
         apiKeyOrigin: typeof apiRaw.apiKeyOrigin === 'string' ? apiRaw.apiKeyOrigin : '',
+        baseUrl: typeof apiRaw.baseUrl === 'string' ? apiRaw.baseUrl : '',
         model: typeof apiRaw.model === 'string' ? apiRaw.model : '',
-        maxOutputTokens: legacyMaxOut,
-      }),
-    );
+        savedAt: apiRaw.apiKey ? Date.now() : 0,
+      };
+    }
   }
 
-  const activeProfileId = profiles.some((p) => p.id === raw.activeProfileId)
-    ? raw.activeProfileId
-    : profiles[0].id;
-  const activeProf = profiles.find((p) => p.id === activeProfileId) || profiles[0];
+  if (!activeProvider || !CHANNEL_PRESETS[activeProvider]) {
+    activeProvider = defaults.activeProvider;
+  }
 
-  // 2. Embedding 预留配置校验
+  const channelStates = buildNormalizedChannelStates(seedChannelMap);
+  const activeState = channelStates[activeProvider];
+  const activePreset = getChannelPreset(activeProvider);
+
+  // 2. 高级参数归一化（v1.5 §2.1 #4：maxOutputTokens 默认下调为 4096，totalTimeoutMs 默认 20000）
+  let rawMaxOut = migratedMaxOutputTokens ?? apiRaw.auxOutputReserve;
+  if (rawSchemaVersion < 5 && Number(rawMaxOut) >= 65536) {
+    // 旧版 65536 易引发服务端重计算排队，升级至 v1.5 自动下调为 4096
+    rawMaxOut = DEFAULT_MAX_OUTPUT_TOKENS;
+  }
+  const maxOutputTokens = clampInt(rawMaxOut, 128, 65536, DEFAULT_MAX_OUTPUT_TOKENS);
+
+  let rawTotalTimeoutMs = advRaw.totalTimeoutMs ?? apiRaw.totalTimeoutMs;
+  if (rawTotalTimeoutMs === undefined || rawTotalTimeoutMs === null) {
+    if (Number.isFinite(Number(apiRaw.timeoutSec)) && Number(apiRaw.timeoutSec) > 0) {
+      const legacySec = Number(apiRaw.timeoutSec);
+      // 旧版默认值 8 秒平滑升级为 v1.5 默认 20000ms；用户自定义值保持兼容
+      rawTotalTimeoutMs =
+        rawSchemaVersion < 5 && legacySec === 8 ? DEFAULT_TOTAL_TIMEOUT_MS : legacySec * 1000;
+    } else {
+      rawTotalTimeoutMs = DEFAULT_TOTAL_TIMEOUT_MS;
+    }
+  }
+  const totalTimeoutMs = clampInt(rawTotalTimeoutMs, 2000, 120000, DEFAULT_TOTAL_TIMEOUT_MS);
+  const timeoutSec = Math.max(1, Math.round(totalTimeoutMs / 1000));
+
+  let thinkingBudget = null;
+  if (
+    migratedThinkingBudget !== null &&
+    migratedThinkingBudget !== undefined &&
+    migratedThinkingBudget !== '' &&
+    Number.isFinite(Number(migratedThinkingBudget))
+  ) {
+    thinkingBudget = clampInt(migratedThinkingBudget, 0, 65536, 0);
+  }
+
+  const auxContextLimit = clampInt(
+    advRaw.auxContextLimit ?? apiRaw.auxContextLimit,
+    1024,
+    2000000,
+    DEFAULT_AUX_CONTEXT_LIMIT,
+  );
+  const maxRetries = clampInt(
+    advRaw.maxRetries ?? apiRaw.maxRetries,
+    0,
+    3,
+    DEFAULT_MAX_RETRIES,
+  );
+  const forceJsonMode =
+    typeof migratedForceJsonMode === 'boolean' ? migratedForceJsonMode : true;
+
+  // 3. 故障转移配置归一化（v1.5 §2.4：failover.enabled 无条件保留布尔值，绝不因主渠道或密钥状态强行改回 false！）
+  const rawBackups = Array.isArray(failoverRaw.backupProviders) ? failoverRaw.backupProviders : [];
+  /** @type {string[]} */
+  const backupProviders = [];
+  const seenBackups = new Set();
+  for (const item of rawBackups) {
+    if (typeof item !== 'string') continue;
+    const mapped = mapLegacyProviderId(item);
+    if (CHANNEL_PRESETS[mapped] && !seenBackups.has(mapped)) {
+      seenBackups.add(mapped);
+      backupProviders.push(mapped);
+    }
+  }
+
+  const failover = {
+    enabled: Boolean(failoverRaw.enabled),
+    backupProviders,
+    minSwitchIntervalMs: clampInt(
+      failoverRaw.minSwitchIntervalMs,
+      500,
+      15000,
+      FAILOVER_MIN_SWITCH_INTERVAL_MS,
+    ),
+    cooldownMs: clampInt(
+      failoverRaw.cooldownMs,
+      30000,
+      3600000,
+      FAILOVER_COOLDOWN_MS,
+    ),
+    maxBackupAttempts: clampInt(
+      failoverRaw.maxBackupAttempts,
+      1,
+      5,
+      FAILOVER_MAX_BACKUP_ATTEMPTS,
+    ),
+  };
+
+  // 4. Embedding 预留配置校验
   const embBaseUrl = typeof embRaw.baseUrl === 'string' ? embRaw.baseUrl.trim() : '';
   const embOrigin = extractNormalizedOrigin(embBaseUrl);
   let embKey = typeof embRaw.apiKey === 'string' ? embRaw.apiKey : '';
@@ -484,24 +812,30 @@ export function migrateAndNormalizeConfig(raw) {
     strategy: ['full_context_a', 'fuzzy_search_b', 'vector_hybrid_c'].includes(raw.strategy)
       ? raw.strategy
       : 'full_context_a',
-    activeProfileId,
-    profiles,
-    // 同步投影当前激活槽位的关键字段到 config.api，保持与旧读取路径完全兼容
+    activeProvider,
+    channelStates,
+    advanced: {
+      maxOutputTokens,
+      totalTimeoutMs,
+      auxContextLimit,
+      maxRetries,
+      thinkingBudget,
+      forceJsonMode,
+    },
+    failover,
+    // 兼容投影字段，保证外部读取 config.api.* 始终与 activeProvider 同步
     api: {
-      protocol: activeProf.protocol,
-      baseUrl: activeProf.baseUrl,
-      apiKey: activeProf.apiKey,
-      apiKeyOrigin: activeProf.apiKeyOrigin,
-      model: activeProf.model,
-      auxContextLimit: clampInt(
-        apiRaw.auxContextLimit,
-        1024,
-        2000000,
-        DEFAULT_AUX_CONTEXT_LIMIT,
-      ),
-      auxOutputReserve: activeProf.maxOutputTokens,
-      timeoutSec: clampInt(apiRaw.timeoutSec, 1, 120, DEFAULT_TIMEOUT_SEC),
-      maxRetries: clampInt(apiRaw.maxRetries, 0, 3, DEFAULT_MAX_RETRIES),
+      provider: activeProvider,
+      protocol: activePreset.protocol,
+      baseUrl: activeState.baseUrl,
+      apiKey: activeState.apiKey,
+      apiKeyOrigin: activeState.apiKeyOrigin,
+      model: activeState.model,
+      auxContextLimit,
+      auxOutputReserve: maxOutputTokens,
+      totalTimeoutMs,
+      timeoutSec,
+      maxRetries,
     },
     embeddingConfig: {
       protocol: embRaw.protocol === 'gemini' ? 'gemini' : 'openai',
@@ -531,7 +865,7 @@ export function migrateAndNormalizeConfig(raw) {
     },
     stage1Mock: {
       enabled:
-        Number(raw.schemaVersion) >= 2 && typeof mockRaw.enabled === 'boolean'
+        rawSchemaVersion >= 2 && typeof mockRaw.enabled === 'boolean'
           ? mockRaw.enabled
           : false,
       scenario: [
@@ -569,79 +903,76 @@ export function getConfig(getContextFn) {
 }
 
 /**
- * 更新配置并持久化（支持多 Profile 槽位级 Base URL 域名变更自动清旧 Key 保护，同时兼容直接写 draft.api.* 的旧调用）
+ * 更新配置并立即持久化（调用 saveSettingsDebounced()）
+ *
+ * 严格遵循 v1.5 §2.1 #3 密钥保护规则：
+ * - 切换预设渠道绝不清空其他任何渠道已保存的密钥；
+ * - 仅当用户在自定义渠道（custom_openai / custom_gemini / custom_claude）下修改了不同域名(origin)且已有密钥时，
+ *   才清空当前自定义渠道密钥并返回 keyClearedDueToOriginChange: true。
+ *
  * @param {() => any} getContextFn
- * @param {(draft: Record<string, any>, activeProfileDraft: RetrieverApiProfile) => void} mutator
+ * @param {(draft: Record<string, any>, activeChannelState: ChannelStateItem) => void} mutator
  * @param {{ reason?: string; bumpVersion?: boolean }} [options]
  * @returns {{ config: Record<string, any>; keyClearedDueToOriginChange: boolean }}
  */
 export function mutateConfig(getContextFn, mutator, options = {}) {
   const current = getConfig(getContextFn);
-
-  /** @type {Map<string, RetrieverApiProfile>} */
-  const prevProfilesById = new Map();
-  for (const p of current.profiles || []) {
-    if (p && p.id) prevProfilesById.set(p.id, p);
-  }
-  const prevActive = getActiveProfile(current);
-
   const draft = JSON.parse(JSON.stringify(current));
-  const draftActiveBefore = getActiveProfile(draft);
-  const snapshotApiBefore = JSON.stringify(draft.api);
 
-  mutator(draft, draftActiveBefore);
-
-  // 兼容：若调用方直接修改了 draft.api.{protocol,baseUrl,apiKey,model,auxOutputReserve} 而未改 activeProfile，自动同步进当前激活槽位
-  if (JSON.stringify(draft.api) !== snapshotApiBefore) {
-    const activeNow = getActiveProfile(draft);
-    if (draft.api.protocol !== current.api.protocol && activeNow.protocol === prevActive.protocol) {
-      activeNow.protocol = draft.api.protocol;
-    }
-    if (draft.api.baseUrl !== current.api.baseUrl && activeNow.baseUrl === prevActive.baseUrl) {
-      activeNow.baseUrl = draft.api.baseUrl;
-    }
-    if (draft.api.apiKey !== current.api.apiKey && activeNow.apiKey === prevActive.apiKey) {
-      activeNow.apiKey = draft.api.apiKey;
-    }
-    if (draft.api.model !== current.api.model && activeNow.model === prevActive.model) {
-      activeNow.model = draft.api.model;
-    }
-    if (
-      draft.api.auxOutputReserve !== current.api.auxOutputReserve &&
-      activeNow.maxOutputTokens === prevActive.maxOutputTokens
-    ) {
-      activeNow.maxOutputTokens = draft.api.auxOutputReserve;
-    }
+  const prevStates = current.channelStates || {};
+  const draftActiveId = CHANNEL_PRESETS[draft.activeProvider] ? draft.activeProvider : 'deepseek';
+  if (!draft.channelStates[draftActiveId]) {
+    draft.channelStates[draftActiveId] = createChannelState(draftActiveId);
   }
+  const activeChannelBefore = draft.channelStates[draftActiveId];
+
+  mutator(draft, activeChannelBefore);
 
   let keyClearedDueToOriginChange = false;
 
-  // 逐个槽位核对自身 Base URL 域名是否发生跨源变更（切换 activeProfileId 绝不误清其他槽位密钥；同域名切协议保留密钥）
-  if (Array.isArray(draft.profiles)) {
-    for (const prof of draft.profiles) {
-      if (!prof || typeof prof !== 'object') continue;
-      if (prof.provider === 'follow_main') {
-        continue;
-      }
-      const prevProf = prevProfilesById.get(prof.id);
-      const nextOrigin = extractNormalizedOrigin(prof.baseUrl || '');
+  // 仅检查自定义渠道的跨域名(origin)修改保护；官方预设渠道互切绝不清空密钥！
+  for (const providerId of Object.keys(CHANNEL_PRESETS)) {
+    const nextState = draft.channelStates?.[providerId];
+    const prevState = prevStates[providerId];
+    if (!nextState || typeof nextState !== 'object') continue;
 
-      if (prevProf) {
-        const prevOrigin = extractNormalizedOrigin(prevProf.baseUrl || '');
-        const hadKey = Boolean(prevProf.apiKey);
+    if (isCustomChannel(providerId)) {
+      const nextOrigin = extractNormalizedOrigin(nextState.baseUrl || '');
+      const prevOrigin = extractNormalizedOrigin(prevState?.baseUrl || '');
+      const hadKey = Boolean(prevState?.apiKey);
 
-        if (prof.baseUrl !== prevProf.baseUrl && prevOrigin !== nextOrigin) {
-          // 仅当域名实际发生变化，且当前槽位仍残留着旧密钥时，才清空并给出醒目提示
-          if (hadKey && prof.apiKey === prevProf.apiKey) {
-            prof.apiKey = '';
-            keyClearedDueToOriginChange = true;
-          }
-          prof.apiKeyOrigin = nextOrigin;
-        } else if (prof.apiKey && prof.apiKey !== prevProf.apiKey) {
-          prof.apiKeyOrigin = nextOrigin;
+      if (
+        prevState &&
+        nextState.baseUrl !== prevState.baseUrl &&
+        prevOrigin &&
+        nextOrigin !== prevOrigin
+      ) {
+        if (hadKey && nextState.apiKey === prevState.apiKey) {
+          nextState.apiKey = '';
+          nextState.savedAt = 0;
+          keyClearedDueToOriginChange = true;
         }
-      } else {
-        prof.apiKeyOrigin = nextOrigin;
+        nextState.apiKeyOrigin = nextOrigin;
+      } else if (nextState.apiKey && nextState.apiKey !== prevState?.apiKey) {
+        nextState.apiKeyOrigin = nextOrigin;
+        nextState.savedAt = Date.now();
+      } else if (!nextState.apiKey) {
+        nextState.apiKeyOrigin = nextOrigin;
+        nextState.savedAt = 0;
+      }
+    } else if (providerId === 'vertex_ai') {
+      const prevJson = prevState?.vertexConfig?.serviceAccountJson || '';
+      const nextJson = nextState.vertexConfig?.serviceAccountJson || '';
+      if (nextJson && nextJson !== prevJson) {
+        nextState.savedAt = Date.now();
+      } else if (!nextJson) {
+        nextState.savedAt = 0;
+      }
+    } else if (providerId !== 'follow_main') {
+      if (nextState.apiKey && nextState.apiKey !== prevState?.apiKey) {
+        nextState.savedAt = Date.now();
+      } else if (!nextState.apiKey) {
+        nextState.savedAt = 0;
       }
     }
   }
@@ -673,19 +1004,46 @@ export function mutateConfig(getContextFn, mutator, options = {}) {
 }
 
 /**
- * 清除当前激活 Profile 已保存的 API Key
+ * 切换当前激活模型来源（保留所有渠道独立状态，绝不清空其他渠道密钥）
  * @param {() => any} getContextFn
+ * @param {string} nextProviderId
  * @returns {Record<string, any>}
  */
-export function clearSavedApiKey(getContextFn) {
+export function selectActiveProvider(getContextFn, nextProviderId) {
+  if (!CHANNEL_PRESETS[nextProviderId]) {
+    return getConfig(getContextFn);
+  }
   const { config } = mutateConfig(
     getContextFn,
-    (draft, activeProf) => {
-      activeProf.apiKey = '';
-      activeProf.apiKeyOrigin = extractNormalizedOrigin(activeProf.baseUrl || '');
-      draft.api.apiKey = '';
-      draft.embeddingConfig.apiKey = '';
-      draft.embeddingConfig.apiKeyOrigin = extractNormalizedOrigin(draft.embeddingConfig.baseUrl || '');
+    (draft) => {
+      draft.activeProvider = nextProviderId;
+    },
+    { reason: 'switch_active_provider', bumpVersion: true },
+  );
+  return config;
+}
+
+/**
+ * 清除当前激活渠道已保存的 API 密钥或 Vertex 服务账号凭证
+ * @param {() => any} getContextFn
+ * @param {string} [targetProviderId]
+ * @returns {Record<string, any>}
+ */
+export function clearSavedApiKey(getContextFn, targetProviderId) {
+  const { config } = mutateConfig(
+    getContextFn,
+    (draft) => {
+      const pid = targetProviderId && CHANNEL_PRESETS[targetProviderId]
+        ? targetProviderId
+        : draft.activeProvider;
+      const state = draft.channelStates[pid];
+      if (!state) return;
+      state.apiKey = '';
+      state.savedAt = 0;
+      state.apiKeyOrigin = extractNormalizedOrigin(state.baseUrl || '');
+      if (pid === 'vertex_ai') {
+        state.vertexConfig = createVertexConfig({ region: state.vertexConfig?.region || DEFAULT_VERTEX_REGION });
+      }
     },
     { reason: 'api_key_cleared', bumpVersion: true },
   );
@@ -693,99 +1051,27 @@ export function clearSavedApiKey(getContextFn) {
 }
 
 /**
- * 新增一个 API Profile 槽位并立即切换为激活状态
+ * 无条件切换并持久化故障转移开关 (v1.5 §2.4 #1)
+ * 严禁因主渠道类型或 API Key 为空而拦截开关或将其弹回 false！
  * @param {() => any} getContextFn
- * @param {{ name?: string; provider?: string }} [init]
- * @returns {{ config: Record<string, any>; createdProfile: RetrieverApiProfile }}
- */
-export function addAndActivateProfile(getContextFn, init = {}) {
-  const current = getConfig(getContextFn);
-  const providerKey = init.provider && PROVIDER_PRESETS[init.provider] ? init.provider : 'openai';
-  const nextIndex = (current.profiles?.length || 1) + 1;
-  const created = createApiProfile({
-    id: generateProfileId(),
-    name: init.name?.trim() || `配置槽位 ${nextIndex}`,
-    provider: providerKey,
-  });
-
-  const { config } = mutateConfig(
-    getContextFn,
-    (draft) => {
-      draft.profiles.push(created);
-      draft.activeProfileId = created.id;
-    },
-    { reason: 'profile_added', bumpVersion: true },
-  );
-
-  return { config, createdProfile: getActiveProfile(config) };
-}
-
-/**
- * 切换当前激活的 API Profile 槽位
- * @param {() => any} getContextFn
- * @param {string} profileId
+ * @param {boolean} enabled
  * @returns {Record<string, any>}
  */
-export function selectActiveProfile(getContextFn, profileId) {
+export function setFailoverEnabled(getContextFn, enabled) {
   const { config } = mutateConfig(
     getContextFn,
     (draft) => {
-      if (draft.profiles.some((/** @type {any} */ p) => p.id === profileId)) {
-        draft.activeProfileId = profileId;
-      }
+      draft.failover.enabled = Boolean(enabled);
     },
-    { reason: 'profile_switched', bumpVersion: true },
+    { reason: 'toggle_failover_enabled', bumpVersion: false },
   );
   return config;
-}
-
-/**
- * 重命名当前激活的 API Profile 槽位
- * @param {() => any} getContextFn
- * @param {string} newName
- * @returns {Record<string, any>}
- */
-export function renameActiveProfile(getContextFn, newName) {
-  const trimmed = String(newName || '').trim();
-  if (!trimmed) return getConfig(getContextFn);
-
-  const { config } = mutateConfig(
-    getContextFn,
-    (_draft, activeProf) => {
-      activeProf.name = trimmed;
-    },
-    { reason: 'profile_renamed', bumpVersion: false },
-  );
-  return config;
-}
-
-/**
- * 删除当前激活的 API Profile 槽位（至少保留 1 个槽位）
- * @param {() => any} getContextFn
- * @returns {{ config: Record<string, any>; deleted: boolean }}
- */
-export function deleteActiveProfile(getContextFn) {
-  const current = getConfig(getContextFn);
-  if (!Array.isArray(current.profiles) || current.profiles.length <= 1) {
-    return { config: current, deleted: false };
-  }
-
-  const targetId = current.activeProfileId;
-  const { config } = mutateConfig(
-    getContextFn,
-    (draft) => {
-      draft.profiles = draft.profiles.filter((/** @type {any} */ p) => p.id !== targetId);
-      draft.activeProfileId = draft.profiles[0].id;
-    },
-    { reason: 'profile_deleted', bumpVersion: true },
-  );
-  return { config, deleted: true };
 }
 
 /**
  * 计算影响“辅助模型检索结果”的配置指纹。
  * 注意：故意不包含 mainInjectBudget / injectDepth / injectRole，
- * 以支持 §4.3“仅调整主注入预算/深度/角色时复用同轮检索缓存并在本地重拼”。
+ * 以支持仅调整主注入预算/深度/角色时复用同轮检索缓存并在本地重拼。
  * @param {Record<string, any>} cfg
  * @returns {string}
  */
@@ -793,16 +1079,15 @@ export function getRetrievalConfigFingerprint(cfg) {
   const activeProf = getActiveProfile(cfg);
   const payload = JSON.stringify({
     strategy: cfg.strategy,
-    profileId: activeProf.id,
     provider: activeProf.provider,
     protocol: activeProf.protocol,
     baseUrl: activeProf.baseUrl,
     model: activeProf.model,
-    fallbackModel: activeProf.fallbackModel,
+    vertexRegion: activeProf.provider === 'vertex_ai' ? activeProf.vertexConfig?.region : '',
     maxOutputTokens: activeProf.maxOutputTokens,
     thinkingBudget: activeProf.thinkingBudget,
     forceJsonMode: activeProf.forceJsonMode,
-    auxContextLimit: cfg.api?.auxContextLimit,
+    auxContextLimit: cfg.advanced?.auxContextLimit ?? cfg.api?.auxContextLimit,
     historyFloors: cfg.retrieval?.historyFloors,
     maxEntries: cfg.retrieval?.maxEntries,
     systemPrompt: cfg.retrieval?.systemPrompt,

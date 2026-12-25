@@ -1,7 +1,7 @@
 <div id="st_smart_retriever_settings" class="st-sr-root">
   <div class="inline-drawer">
     <div class="inline-drawer-toggle inline-drawer-header">
-      <b>ST-SmartRetriever 智能设定检索 (v1.3)</b>
+      <b>ST-SmartRetriever 智能设定检索 (v1.5)</b>
       <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
     </div>
 
@@ -19,206 +19,213 @@
         </label>
       </section>
 
-      <!-- 2. 辅助 API 配置（多 Profile 槽位 + 分组全渠道预设 + 自动拉取模型） -->
+      <!-- 2. 极简酒馆风格辅助模型配置（三段式 + 按渠道独立记忆 + 故障转移 + 折叠高级参数） -->
       <section class="st-sr-section">
         <div class="st-sr-section-header">
-          <span class="st-sr-section-title">辅助 API 配置</span>
-          <span class="st-sr-hint">支持多密钥槽位切换与跟随主 API</span>
+          <span class="st-sr-section-title">辅助模型连接</span>
+          <span class="st-sr-hint">按渠道独立记忆密钥与模型</span>
         </div>
 
-        <!-- 2A. 多 API Profile 槽位管理 -->
-        <div class="st-sr-subsection">
-          <div class="st-sr-field">
-            <label for="st_sr_profile_select">配置槽位 (Profile)</label>
-            <div class="st-sr-input-action">
-              <select id="st_sr_profile_select" class="text_pole"></select>
-              <button id="st_sr_profile_add_btn" type="button" class="menu_button st-sr-chip">新增</button>
-              <button id="st_sr_profile_rename_btn" type="button" class="menu_button st-sr-chip">重命名</button>
-              <button id="st_sr_profile_del_btn" type="button" class="menu_button st-sr-chip">删除</button>
-            </div>
+        <!-- 2A. 三段式第 1 段：模型来源 -->
+        <div class="st-sr-field">
+          <label for="st_sr_provider">模型来源</label>
+          <select id="st_sr_provider" class="text_pole"></select>
+        </div>
+
+        <!-- 跟随酒馆主 API 提示横幅（隐藏 URL / 密钥 / 模型输入） -->
+        <div id="st_sr_follow_main_banner" class="st-sr-info-banner" hidden>
+          <strong>已绑定酒馆主通道</strong>：将直接透传调用酒馆内置静默生成通道（优先 <code>generateQuietPrompt</code>，次选酒馆后端），无痛兼容 <b>Google Vertex AI (Service Account)</b>、反向代理及各类主 API，无需填写密钥或模型。
+        </div>
+
+        <!-- 仅自定义渠道（custom_openai / custom_gemini / custom_claude）展开的 Base URL -->
+        <div id="st_sr_base_url_box" class="st-sr-field" hidden>
+          <label for="st_sr_api_base_url">自定义 Base URL（修改不同域名将自动清空当前自定义密钥）</label>
+          <input
+            id="st_sr_api_base_url"
+            type="url"
+            class="text_pole"
+            placeholder="https://your-proxy.example.com/v1"
+            autocomplete="off"
+          />
+        </div>
+
+        <!-- 2B. 三段式第 2 段：{渠道简称} API 密钥（内置官方与自定义渠道显示） -->
+        <div id="st_sr_api_key_box" class="st-sr-field">
+          <div class="st-sr-label-bar">
+            <label id="st_sr_api_key_label" for="st_sr_api_key">DeepSeek API 密钥</label>
+            <span id="st_sr_key_saved_badge" class="st-sr-status-pill" hidden>密钥已保存</span>
+          </div>
+          <div class="st-sr-input-action">
+            <input
+              id="st_sr_api_key"
+              type="password"
+              class="text_pole"
+              placeholder="输入当前渠道 API 密钥（切换其他渠道不会清空）"
+              autocomplete="new-password"
+            />
+            <button id="st_sr_clear_key_btn" type="button" class="menu_button st-sr-chip">清除密钥</button>
+          </div>
+          <div id="st_sr_key_security_notice" class="st-sr-key-alert" role="alert" aria-live="assertive" hidden></div>
+        </div>
+
+        <!-- Google Vertex AI Service Account 专用认证区（仅 vertex_ai 渠道显示） -->
+        <div id="st_sr_vertex_box" class="st-sr-subsection" hidden>
+          <div class="st-sr-label-bar">
+            <span class="st-sr-debug-subtitle">Vertex AI Service Account 凭证</span>
+            <span id="st_sr_vertex_status" class="st-sr-status-pill">未配置</span>
           </div>
 
-          <div id="st_sr_profile_rename_bar" class="st-sr-input-action" hidden>
+          <div class="st-sr-field">
+            <label for="st_sr_vertex_sa_json">粘贴 Google 服务账号 JSON（仅存本地配置，校验保存后立即清空输入框，绝不入日志）</label>
+            <textarea
+              id="st_sr_vertex_sa_json"
+              class="text_pole st-sr-textarea"
+              rows="3"
+              placeholder='粘贴完整的 {"type": "service_account", "project_id": "...", "client_email": "...", "private_key": "..."}'
+              autocomplete="off"
+            ></textarea>
+          </div>
+
+          <div class="st-sr-action-row">
+            <button id="st_sr_vertex_save_btn" type="button" class="menu_button st-sr-chip">校验并保存 JSON</button>
+            <label class="menu_button st-sr-chip st-sr-file-btn" for="st_sr_vertex_file_input">导入 .json 文件</label>
+            <input id="st_sr_vertex_file_input" type="file" accept=".json,application/json" hidden />
+            <button id="st_sr_vertex_clear_btn" type="button" class="menu_button st-sr-chip">清除凭证</button>
+          </div>
+          <div id="st_sr_vertex_feedback" class="st-sr-hint" aria-live="polite"></div>
+
+          <div class="st-sr-field">
+            <label for="st_sr_vertex_region">Vertex AI 区域 (Region，默认 global)</label>
             <input
-              id="st_sr_profile_rename_input"
+              id="st_sr_vertex_region"
               type="text"
               class="text_pole"
-              placeholder="输入新的槽位名称（如：DeepSeek 主力 / Gemini 备用 Key）"
+              list="st_sr_vertex_regions"
+              placeholder="global"
               autocomplete="off"
             />
-            <button id="st_sr_profile_rename_save_btn" type="button" class="menu_button st-sr-chip">确认</button>
-            <button id="st_sr_profile_rename_cancel_btn" type="button" class="menu_button st-sr-chip">取消</button>
+            <datalist id="st_sr_vertex_regions">
+              <option value="global"></option>
+              <option value="us-central1"></option>
+              <option value="us-east4"></option>
+              <option value="us-west1"></option>
+              <option value="europe-west4"></option>
+              <option value="asia-northeast1"></option>
+            </datalist>
           </div>
         </div>
 
-        <!-- 2B. 渠道预设与协议联动 -->
-        <div class="st-sr-grid-2">
-          <div class="st-sr-field">
-            <label for="st_sr_provider">渠道预设</label>
-            <select id="st_sr_provider" class="text_pole"></select>
-          </div>
-          <div class="st-sr-field">
-            <label for="st_sr_api_protocol">协议类型（随渠道自动联动）</label>
-            <select id="st_sr_api_protocol" class="text_pole">
-              <option value="openai">OpenAI Compatible API</option>
-              <option value="gemini">Gemini Native API</option>
-              <option value="anthropic">Anthropic (Claude) Native API</option>
-              <option value="auto" disabled>自动（跟随酒馆主 API）</option>
-            </select>
-          </div>
-        </div>
-
-        <!-- 跟随主 API 说明卡片 -->
-        <div id="st_sr_follow_main_banner" class="st-sr-info-banner" hidden>
-          当前处于「跟随主 API」模式：发送前自动复用酒馆当前主对话渠道、端点与后端密钥，无需在此重复填入 API Key。下方模型留空即复用当前主对话模型，也可指定同渠道下的轻量模型。
-        </div>
-
-        <!-- 独立渠道 Base URL 与 API Key 区域 -->
-        <div id="st_sr_standalone_cred_box" class="st-sr-stack">
+        <!-- 2C. 三段式第 3 段：{渠道简称} 模型（下拉选择 + 刷新列表 + 手动输入回退） -->
+        <div id="st_sr_model_box" class="st-sr-stack">
           <div class="st-sr-field">
             <div class="st-sr-label-bar">
-              <label for="st_sr_api_base_url">Base URL（修改域名自动清空当前槽位密钥）</label>
-              <button id="st_sr_reset_url_btn" type="button" class="menu_button st-sr-chip">重置默认 URL</button>
+              <label id="st_sr_model_label" for="st_sr_model_select">DeepSeek 模型</label>
+              <button id="st_sr_fetch_models_btn" type="button" class="menu_button st-sr-chip">刷新列表</button>
             </div>
+            <select id="st_sr_model_select" class="text_pole"></select>
+          </div>
+
+          <div class="st-sr-field">
             <input
-              id="st_sr_api_base_url"
-              type="url"
-              class="text_pole"
-              placeholder="https://api.openai.com/v1"
-              autocomplete="off"
-            />
-          </div>
-
-          <div class="st-sr-field">
-            <label for="st_sr_api_key">API Key（仅存当前槽位本地配置，严禁入日志）</label>
-            <div class="st-sr-input-action">
-              <input
-                id="st_sr_api_key"
-                type="password"
-                class="text_pole"
-                placeholder="输入当前槽位 API Key（Ollama / LM Studio 本地可留空）"
-                autocomplete="new-password"
-              />
-              <button id="st_sr_clear_key_btn" type="button" class="menu_button st-sr-btn">清除密钥</button>
-            </div>
-            <div id="st_sr_key_security_notice" class="st-sr-key-alert" role="alert" aria-live="assertive" hidden></div>
-          </div>
-        </div>
-
-        <!-- 2C. 模型拉取、可搜索选择与主备模型回退 -->
-        <div class="st-sr-subsection">
-          <div class="st-sr-field">
-            <label for="st_sr_api_model">主辅助模型 ID（支持自动拉取或直接手填）</label>
-            <div class="st-sr-input-action">
-              <input
-                id="st_sr_api_model"
-                type="text"
-                class="text_pole"
-                list="st_sr_fetched_models_datalist"
-                placeholder="如 deepseek-chat / gemini-2.5-flash / claude-3-5-haiku-latest"
-                autocomplete="off"
-              />
-              <button id="st_sr_fetch_models_btn" type="button" class="menu_button st-sr-btn">拉取模型</button>
-            </div>
-            <datalist id="st_sr_fetched_models_datalist"></datalist>
-            <div id="st_sr_model_fetch_status" class="st-sr-hint" aria-live="polite"></div>
-          </div>
-
-          <!-- 拉取成功后展开的可搜索模型选择框（兼容桌面与移动端 WebView） -->
-          <div id="st_sr_model_picker_box" class="st-sr-stack" hidden>
-            <div class="st-sr-grid-2">
-              <div class="st-sr-field">
-                <label for="st_sr_model_search">搜索筛选已拉取模型</label>
-                <input
-                  id="st_sr_model_search"
-                  type="text"
-                  class="text_pole"
-                  placeholder="输入关键词过滤（如 flash / mini / v3）"
-                  autocomplete="off"
-                />
-              </div>
-              <div class="st-sr-field">
-                <label for="st_sr_model_select">从列表中选用模型</label>
-                <div class="st-sr-input-action">
-                  <select id="st_sr_model_select" class="text_pole"></select>
-                  <button id="st_sr_set_fallback_btn" type="button" class="menu_button st-sr-chip" title="将当前列表选中项填入备用模型">设为备用</button>
-                </div>
-              </div>
-            </div>
-          </div>
-
-          <div class="st-sr-field">
-            <label for="st_sr_fallback_model">备用模型 Fallback Model（可选：主模型 503/429/超时失败且剩余时间充足时自动切换尝试 1 次）</label>
-            <input
-              id="st_sr_fallback_model"
+              id="st_sr_api_model"
               type="text"
               class="text_pole"
               list="st_sr_fetched_models_datalist"
-              placeholder="留空则不启用备用回退（例：gemini-2.0-flash 或 gpt-4o-mini）"
+              placeholder="手动输入或微调模型 ID（未开放 /models 接口时直接手填）"
               autocomplete="off"
             />
-          </div>
-
-          <div id="st_sr_model_capacity_hint" class="st-sr-hint" aria-live="polite"></div>
-        </div>
-
-        <!-- 2D. 预算、重试与协议高级参数 -->
-        <div class="st-sr-preset-bar">
-          <span class="st-sr-hint">常见容量预填：</span>
-          <button type="button" class="menu_button st-sr-chip" data-ctx="32000" data-res="4096">32K / 4K</button>
-          <button type="button" class="menu_button st-sr-chip" data-ctx="128000" data-res="4096">128K / 4K</button>
-          <button type="button" class="menu_button st-sr-chip" data-ctx="200000" data-res="4096">200K / 4K</button>
-          <button type="button" class="menu_button st-sr-chip" data-ctx="1000000" data-res="4096">1M / 4K</button>
-          <button type="button" class="menu_button st-sr-chip" data-ctx="1000000" data-res="8192">1M / 8K(思考)</button>
-        </div>
-
-        <div class="st-sr-grid-2">
-          <div class="st-sr-field">
-            <label for="st_sr_aux_context_limit">辅助上下文上限 (Tokens)</label>
-            <input id="st_sr_aux_context_limit" type="number" class="text_pole" min="1024" max="2000000" step="1024" />
-          </div>
-          <div class="st-sr-field">
-            <label for="st_sr_aux_output_reserve">最大输出 Tokens（默认 4096）</label>
-            <input id="st_sr_aux_output_reserve" type="number" class="text_pole" min="128" max="65536" step="256" />
+            <datalist id="st_sr_fetched_models_datalist"></datalist>
+            <div id="st_sr_model_fetch_status" class="st-sr-hint" aria-live="polite"></div>
+            <div id="st_sr_model_capacity_hint" class="st-sr-hint" aria-live="polite"></div>
           </div>
         </div>
 
-        <div class="st-sr-grid-2">
-          <div class="st-sr-field">
-            <label for="st_sr_timeout_sec">总等待上限（秒，默认 8）</label>
-            <input id="st_sr_timeout_sec" type="number" class="text_pole" min="1" max="120" step="1" />
-          </div>
-          <div class="st-sr-field">
-            <label for="st_sr_max_retries">瞬态错误最大重试次数（0~3，默认 2）</label>
-            <input id="st_sr_max_retries" type="number" class="text_pole" min="0" max="3" step="1" />
-          </div>
-        </div>
-
-        <div class="st-sr-grid-2">
-          <div id="st_sr_gemini_thinking_field" class="st-sr-field">
-            <label for="st_sr_thinking_budget">Gemini 思考预算 thinkingBudget（填 0 关闭思考，留空默认）</label>
-            <input
-              id="st_sr_thinking_budget"
-              type="number"
-              class="text_pole"
-              min="0"
-              max="65536"
-              step="256"
-              placeholder="留空使用服务端默认"
-            />
-          </div>
-          <div class="st-sr-field st-sr-align-end">
-            <label class="checkbox_label st-sr-check-row" for="st_sr_force_json_mode">
-              <input id="st_sr_force_json_mode" type="checkbox" />
-              <span>附加原生 JSON 格式约束（中转站报 400 时可取消勾选）</span>
-            </label>
-          </div>
-        </div>
-
+        <!-- 测试连接 -->
         <div class="st-sr-action-row">
-          <button id="st_sr_test_conn_btn" type="button" class="menu_button st-sr-btn">测试连接（固定最小样例）</button>
+          <button id="st_sr_test_conn_btn" type="button" class="menu_button st-sr-btn">测试连接</button>
           <span id="st_sr_test_conn_status" class="st-sr-hint" aria-live="polite"></span>
         </div>
+
+        <!-- 2D. 备用故障转移与低频防风控轮询（Failover） -->
+        <div class="st-sr-subsection">
+          <div class="st-sr-label-bar">
+            <label class="checkbox_label st-sr-check-row" for="st_sr_failover_enabled">
+              <input id="st_sr_failover_enabled" type="checkbox" />
+              <span><strong>启用备用渠道故障转移</strong>（VPN 波动 / 503 / 429 / 502 / 504 / 超时自动切国内直连）</span>
+            </label>
+          </div>
+
+          <div id="st_sr_failover_controls" class="st-sr-stack" hidden>
+            <div class="st-sr-hint">
+              勾选并排序备用渠道（先在上方切换各渠道填好密钥即可自动记忆）。策略：最小切换间隔 1.5s · 失败冷却 5 分钟 · 单轮最多顺延 2 个备用渠道 · 全失败优雅降级 0 tok 放行。
+            </div>
+
+            <div id="st_sr_failover_channel_list" class="st-sr-failover-list" role="group" aria-label="备用故障转移渠道排序列表"></div>
+
+            <div class="st-sr-action-row">
+              <button id="st_sr_reset_cooldown_btn" type="button" class="menu_button st-sr-chip">重置渠道冷却状态</button>
+              <span id="st_sr_cooldown_summary" class="st-sr-hint" aria-live="polite">当前无冷却中渠道</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- 2E. 高级参数（默认折叠，不干扰主界面） -->
+        <details id="st_sr_advanced_details" class="st-sr-paste-details">
+          <summary class="st-sr-paste-summary">高级参数（输出预留 / 总等待上限 / 上下文容量 / 思考预算）</summary>
+          <div class="st-sr-paste-body">
+            <div class="st-sr-grid-2">
+              <div class="st-sr-field">
+                <label for="st_sr_max_output_tokens">辅助输出预留 (maxOutputTokens，默认 4096)</label>
+                <input id="st_sr_max_output_tokens" type="number" class="text_pole" min="128" max="65536" step="256" />
+              </div>
+              <div class="st-sr-field">
+                <label for="st_sr_total_timeout_ms">总等待上限 (totalTimeoutMs，默认 20000)</label>
+                <input id="st_sr_total_timeout_ms" type="number" class="text_pole" min="2000" max="120000" step="1000" />
+              </div>
+            </div>
+
+            <div class="st-sr-preset-bar">
+              <span class="st-sr-hint">常见容量预填：</span>
+              <button type="button" class="menu_button st-sr-chip" data-ctx="32000" data-res="4096">32K / 4K</button>
+              <button type="button" class="menu_button st-sr-chip" data-ctx="128000" data-res="4096">128K / 4K</button>
+              <button type="button" class="menu_button st-sr-chip" data-ctx="200000" data-res="4096">200K / 4K</button>
+              <button type="button" class="menu_button st-sr-chip" data-ctx="1000000" data-res="4096">1M / 4K</button>
+              <button type="button" class="menu_button st-sr-chip" data-ctx="1000000" data-res="8192">1M / 8K</button>
+            </div>
+
+            <div class="st-sr-grid-2">
+              <div class="st-sr-field">
+                <label for="st_sr_aux_context_limit">辅助上下文上限 (Tokens)</label>
+                <input id="st_sr_aux_context_limit" type="number" class="text_pole" min="1024" max="2000000" step="1024" />
+              </div>
+              <div class="st-sr-field">
+                <label for="st_sr_max_retries">单渠道瞬态重试次数（0~3，默认 2）</label>
+                <input id="st_sr_max_retries" type="number" class="text_pole" min="0" max="3" step="1" />
+              </div>
+            </div>
+
+            <div class="st-sr-grid-2">
+              <div id="st_sr_gemini_thinking_field" class="st-sr-field">
+                <label for="st_sr_thinking_budget">Gemini / Vertex 思考预算 thinkingBudget（填 0 关闭思考）</label>
+                <input
+                  id="st_sr_thinking_budget"
+                  type="number"
+                  class="text_pole"
+                  min="0"
+                  max="65536"
+                  step="256"
+                  placeholder="留空使用服务端默认"
+                />
+              </div>
+              <div class="st-sr-field st-sr-align-end">
+                <label class="checkbox_label st-sr-check-row" for="st_sr_force_json_mode">
+                  <input id="st_sr_force_json_mode" type="checkbox" />
+                  <span>OpenAI 兼容渠道附加 JSON 格式约束（中转站报 400 可取消）</span>
+                </label>
+              </div>
+            </div>
+          </div>
+        </details>
       </section>
 
       <!-- 3. 数据源管理（现有世界书 + 独立 Markdown/TXT 文档） -->
@@ -343,7 +350,7 @@
         </div>
       </section>
 
-      <!-- 5. 脱敏调试预览区（仅存内存、纯文本渲染、含 finishReason / attemptInfo / 120字 rawPreview） -->
+      <!-- 5. 脱敏调试预览区（含 provider / model / elapsedMs / finishReason / attemptInfo / httpStatus / 120字 rawPreview） -->
       <details class="st-sr-section st-sr-debug-details" open>
         <summary class="st-sr-debug-summary">
           <span>脱敏调试预览（仅存内存 · 切聊自动清理）</span>
@@ -357,7 +364,7 @@
               <span id="st_sr_dbg_seq" class="st-sr-kv-val">#0</span>
             </div>
             <div class="st-sr-kv-item">
-              <span class="st-sr-kv-label">耗时</span>
+              <span class="st-sr-kv-label">耗时 (elapsedMs)</span>
               <span id="st_sr_dbg_latency" class="st-sr-kv-val">0 ms</span>
             </div>
             <div class="st-sr-kv-item">
@@ -367,6 +374,10 @@
             <div class="st-sr-kv-item">
               <span class="st-sr-kv-label">提示键状态</span>
               <span id="st_sr_dbg_key_state" class="st-sr-kv-val">已释放 (空)</span>
+            </div>
+            <div class="st-sr-kv-item">
+              <span class="st-sr-kv-label">渠道 / 模型</span>
+              <span id="st_sr_dbg_provider_model" class="st-sr-kv-val">-</span>
             </div>
             <div class="st-sr-kv-item">
               <span class="st-sr-kv-label">状态原因</span>
@@ -381,7 +392,7 @@
               <span id="st_sr_dbg_req_count" class="st-sr-kv-val">0 / 0</span>
             </div>
             <div class="st-sr-kv-item">
-              <span class="st-sr-kv-label">调度链路</span>
+              <span class="st-sr-kv-label">调度链路 (attemptInfo)</span>
               <span id="st_sr_dbg_attempt_info" class="st-sr-kv-val">-</span>
             </div>
           </div>
@@ -403,7 +414,7 @@
 
           <div class="st-sr-debug-block">
             <div class="st-sr-label-bar">
-              <span class="st-sr-debug-subtitle">近期脱敏时序日志（不含密钥与聊天正文）</span>
+              <span class="st-sr-debug-subtitle">近期脱敏时序日志（不含密钥、私钥与聊天正文）</span>
               <button id="st_sr_dbg_clear_btn" type="button" class="menu_button st-sr-chip">清空预览</button>
             </div>
             <ul id="st_sr_dbg_logs" class="st-sr-log-list"></ul>
@@ -411,7 +422,7 @@
         </div>
       </details>
 
-      <!-- 开发者离线 Mock 故障演练区（默认折叠，供无密钥环境随时验收时序与防串台） -->
+      <!-- 开发者离线 Mock 故障演练区（默认折叠） -->
       <details class="st-sr-section st-sr-mock-box st-sr-debug-details">
         <summary class="st-sr-debug-summary">
           <span>开发者离线 Mock 闭环与故障演练（可选自检）</span>

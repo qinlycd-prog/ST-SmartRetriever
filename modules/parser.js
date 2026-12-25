@@ -1,12 +1,12 @@
 // @ts-check
 /**
- * ST-SmartRetriever v1.3 宽容 JSON 提取器与脱敏响应诊断工具 (parser.js)
+ * ST-SmartRetriever v1.5 宽容 JSON 提取器与脱敏响应诊断工具 (parser.js)
  *
- * 严格遵循 v1.3 §5.2 与 §5.3：
- * 1. 剥离可能前置的 <think>...</think> 思考块与 Markdown ```json ... ``` 代码块围栏
- * 2. 先直接 JSON.parse()；失败后截取首尾花括号 `{ ... }` 再次尝试 JSON.parse()
- * 3. 容错标准化：summary 转为字符串并截断至最多 400 字；top_ids 非数组时容错为空数组 []
- * 4. 提取各协议 finishReason 与前 120 字符脱敏 rawPreview（自动掩码疑似密钥串）
+ * 严格遵循 v1.5 §2.6：
+ * 1. 去除首尾空白，剥离 <think>...</think> 思考块与 Markdown ```json ... ``` / ``` ... ``` 代码块围栏
+ * 2. 先直接 JSON.parse()；失败后定位首个 `{` 到最后一个 `}` 再次尝试解析
+ * 3. 容错标准化：summary 转为字符串并截断至最多 400 字；top_ids 非数组时置为 []
+ * 4. 脱敏 rawPreview（前 120 字符）：严禁泄露 API Key、Google OAuth Token、Service Account 私钥或完整聊天正文
  */
 
 export const MAX_SUMMARY_CHARS = 400;
@@ -28,22 +28,32 @@ export function truncateUnicodeChars(text, maxChars) {
 }
 
 /**
- * 生成最多前 120 字符的脱敏原始响应摘要（用于 empty_response / invalid_json 排障，严防泄露意外回显的密钥）
+ * 生成最多前 120 字符的脱敏原始响应摘要（用于 empty_response / invalid_json / 测试连接失败排障）
+ * 严格掩码 API Key、Bearer Token、Google OAuth Token 与 PEM 私钥片段。
+ *
  * @param {any} rawInput
  * @param {number} [maxChars]
  * @returns {string}
  */
 export function buildSanitizedRawPreview(rawInput, maxChars = RAW_PREVIEW_MAX_CHARS) {
   if (rawInput === null || rawInput === undefined) return '';
-  const text = typeof rawInput === 'string' ? rawInput : JSON.stringify(rawInput);
+  let text = '';
+  try {
+    text = typeof rawInput === 'string' ? rawInput : JSON.stringify(rawInput);
+  } catch {
+    return '';
+  }
   if (!text) return '';
 
-  // 折叠空白并掩码任何形似 API Key / Bearer Token 的片段
   const scrubbed = text
+    .replace(/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/gi, '[REDACTED_PRIVATE_KEY]')
+    .replace(/"private_key"\s*:\s*"[^"]*"/gi, '"private_key":"[REDACTED]"')
     .replace(/\s+/g, ' ')
     .replace(/\b(sk-[A-Za-z0-9_-]{8,})\b/g, '[REDACTED_KEY]')
     .replace(/\b(AIza[0-9A-Za-z_-]{12,})\b/g, '[REDACTED_KEY]')
-    .replace(/\b(Bearer\s+[A-Za-z0-9._-]{10,})\b/gi, 'Bearer [REDACTED]')
+    .replace(/\b(ya29\.[0-9A-Za-z._-]{10,})\b/g, '[REDACTED_TOKEN]')
+    .replace(/\b(Bearer\s+[A-Za-z0-9._-]{8,})\b/gi, 'Bearer [REDACTED]')
+    .replace(/([?&]key=)[^&\s"']+/gi, '$1[REDACTED]')
     .trim();
 
   if (!scrubbed) return '';
@@ -52,7 +62,7 @@ export function buildSanitizedRawPreview(rawInput, maxChars = RAW_PREVIEW_MAX_CH
 }
 
 /**
- * 宽容 JSON 提取器 (§5.2 extractJsonPayload)
+ * 宽容 JSON 提取器 (v1.5 §2.6 extractJsonPayload)
  *
  * @param {string} rawText
  * @returns {(
@@ -83,7 +93,7 @@ export function extractJsonPayload(rawText) {
     cleaned = fenceMatch[1].trim();
   }
 
-  // 3. 尝试直接 JSON.parse()；若失败，定位第一个 `{` 与最后一个 `}` 之间的子串再次解析
+  // 3. 尝试直接 JSON.parse()；若失败，定位首个 `{` 到最后一个 `}` 之间的子串再次解析
   /** @type {any} */
   let parsed = null;
   try {
@@ -107,8 +117,8 @@ export function extractJsonPayload(rawText) {
     return { ok: false, reason: 'invalid_json', rawPreview };
   }
 
-  // 4. 校验与容错归一化必要字段：
-  //    - summary：转为字符串，超过 400 字自动截断至 400 字
+  // 4. 容错归一化必要字段：
+  //    - summary：转为字符串并截断至最多 400 字
   //    - top_ids：非数组时容错为空数组 []
   const rawSummary =
     typeof parsed.summary === 'string'
@@ -137,10 +147,10 @@ export function extractJsonPayload(rawText) {
 }
 
 /**
- * 从各协议响应 JSON 对象中统一提取文本与 finishReason (§5.3)
- * 兼容 OpenAI Chat Completions、Gemini Native、Anthropic Messages 以及酒馆主 API 归一化响应。
+ * 从各协议响应 JSON 对象中统一提取文本与 finishReason
+ * 兼容 OpenAI Chat Completions、Gemini / Vertex Native、Anthropic Claude Messages 以及酒馆主 API 归一化响应。
  *
- * @param {'openai' | 'gemini' | 'anthropic' | 'auto'} protocol
+ * @param {'openai' | 'gemini' | 'claude' | 'anthropic' | 'vertex' | 'auto'} protocol
  * @param {any} body
  * @returns {{ text: string; finishReason: string | null; safetyBlocked: boolean }}
  */
@@ -149,8 +159,14 @@ export function extractTextAndFinishReason(protocol, body) {
     return { text: '', finishReason: null, safetyBlocked: false };
   }
 
-  // 1. Gemini 原生响应结构（或酒馆 Makersuite 透传结构）
-  if (protocol === 'gemini' || Array.isArray(body.candidates) || body.promptFeedback) {
+  const isGeminiLike =
+    protocol === 'gemini' ||
+    protocol === 'vertex' ||
+    Array.isArray(body.candidates) ||
+    Boolean(body.promptFeedback);
+
+  // 1. Gemini / Vertex 原生响应结构
+  if (isGeminiLike) {
     const blockReason = body?.promptFeedback?.blockReason;
     const candidate = Array.isArray(body?.candidates) ? body.candidates[0] : null;
     const finishReason = candidate?.finishReason
@@ -169,13 +185,20 @@ export function extractTextAndFinishReason(protocol, body) {
       : '';
 
     const safetyBlocked = Boolean(
-      blockReason || finishReason === 'SAFETY' || finishReason === 'PROHIBITED_CONTENT' || finishReason === 'BLOCKLIST',
+      blockReason ||
+        finishReason === 'SAFETY' ||
+        finishReason === 'PROHIBITED_CONTENT' ||
+        finishReason === 'BLOCKLIST',
     );
     return { text, finishReason, safetyBlocked };
   }
 
   // 2. Anthropic (Claude) 原生 Messages 响应结构
-  if (protocol === 'anthropic' || (Array.isArray(body.content) && !Array.isArray(body.choices))) {
+  if (
+    protocol === 'claude' ||
+    protocol === 'anthropic' ||
+    (Array.isArray(body.content) && !Array.isArray(body.choices))
+  ) {
     const finishReason = body?.stop_reason ? String(body.stop_reason) : null;
     const text = Array.isArray(body?.content)
       ? body.content

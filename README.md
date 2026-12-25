@@ -1,19 +1,19 @@
-# ST-SmartRetriever (v1.3)
+# ST-SmartRetriever (v1.5)
 
 轻量、模块化、严防串台的 **TauriTavern / SillyTavern** 智能设定检索与局势浓缩前端扩展。
 
-在主模型生成回复前，通过独立的**辅助模型接口（Auxiliary API）**（或直接**跟随主 API**）对近期干净对话上下文与外挂设定库进行语义筛选与局势浓缩，并将结果按严格顺序以 `IN_CHAT @ Depth 1 (scan = false)` 动态注入主提示词末尾，从而**最大化保留主模型的公共前缀缓存（Prompt Cache）**并精准召回长线世界观设定。
+在主模型生成回复前，通过独立的**辅助模型接口（Auxiliary API）**（或直接**跟随酒馆主 API 静默通道**）对近期干净对话上下文与外挂设定库进行语义筛选与局势浓缩，并将结果按严格顺序以 `IN_CHAT @ Depth 1 (scan = false)` 动态注入主提示词末尾，从而**最大化保留主模型的公共前缀缓存（Prompt Cache）**并精准召回长线世界观设定。
 
 ---
 
-## v1.3 新增与优化亮点
+## v1.5 核心重构与修复亮点
 
-1. **全渠道分组预设与协议联动**：内置 **22 个分组渠道预设**（跟随主 API、Google AI Studio 原生/兼容、OpenAI、Anthropic Claude 原生、xAI、Mistral、Groq、DeepSeek、智谱 GLM、Kimi、通义千问、火山方舟、MiniMax、硅基流动、OpenRouter、Together AI、Ollama、LM Studio 及三协议自定义反代），切换渠道自动联动协议与默认 Base URL，同域名切协议保留密钥。
-2. **多 API Profile 槽位管理**：支持保存、重命名、删除并一键切换多套渠道与 API Key 槽位（密钥仅存本地配置，绝不入日志）。
-3. **「跟随主 API」零密钥复用**：支持直接复用酒馆当前主对话渠道配置与后端已保存密钥，无需重复填写。
-4. **三协议模型自动拉取与可搜索选择**：支持 OpenAI 兼容、Gemini 原生与 Anthropic 原生一键拉取 `/models` 列表（带会话缓存、搜索过滤与手动输入回退）。
-5. **指数退避重试与备用模型自动回退**：针对 `503` / `429` / 网络抖动支持受总等待上限与 `3000ms` 剩余预算保护的退避重试（默认 `maxOutputTokens` 优化为 `4096`，支持原生 Gemini `thinkingBudget` 调节），主模型失败时可自动切换 `Fallback Model` 兜底。
-6. **宽容 JSON 提取与增强脱敏诊断**：兼容思考块与 ```` ```json ```` 代码块包裹、超长摘要自动 400 字截断；当遇到 `empty_response` 或解析失败时，调试面板直接展示 `finishReason`、`attemptInfo` 及前 120 字符脱敏 `rawPreview`。
+1. **极简酒馆风格三段式 UI**：默认主面板仅保留「模型来源 / `{渠道简称}` API 密钥 / `{渠道简称}` 模型（下拉 + 刷新列表 + 手填回退）」，内置官方渠道隐藏 Base URL，仅在「自定义（兼容 OpenAI / Gemini / Claude）」时动态展开 Base URL；高级参数（`maxOutputTokens` 默认 `4096`、`totalTimeoutMs` 默认 `20000`）默认折叠不干扰主界面。
+2. **按渠道独立记忆密钥与模型**：通过 `channelStates[providerId]` 独立保存各渠道的密钥、模型与 Vertex 配置，切换预设渠道绝不清空其他渠道密钥；仅在自定义渠道修改不同域名（`origin`）时清空当前自定义密钥并弹出 Toast + 高亮提示。
+3. **内置主流渠道预设表（`CHANNEL_PRESETS`）与 Vertex AI Service Account**：覆盖「跟随酒馆主 API」、Google AI Studio、Google Vertex AI（Service Account JSON 粘贴/导入校验、脱敏显示 `client_email` 前缀与就绪状态、`region` 默认 `global`）、国内直连主流（DeepSeek、硅基流动、智谱 GLM、Moonshot Kimi、通义千问）、海外官方与聚合（OpenAI、Claude、OpenRouter）及三协议自定义渠道。
+4. **修复「跟随主 API」在 Vertex AI 等渠道下报错**：彻底移除前端读取主 API 密钥直连行为，改为优先透传酒馆内置 `generateQuietPrompt`（次选酒馆后端 `/api/backends/chat-completions/generate`），无痛兼容 Vertex AI (Service Account)、反向代理与各类特殊鉴权渠道。
+5. **修复备用开关 + 低频防风控跨渠道故障转移（Failover）**：`failover.enabled` 无条件允许开启并立即持久化；支持多备用渠道勾选与排序，仅在 VPN 波动/网络断开/超时、`503`/`429`/`502`/`504` 时触发转移，具备 `1500ms` 最小切换间隔、`5 分钟 (300000ms)` 失败冷却熔断、单轮最多顺延 `2` 个备用渠道与一键「重置渠道冷却状态」。
+6. **三协议 `/models` 自动拉取与宽容 JSON + 全字段脱敏诊断**：支持 OpenAI / Gemini（过滤 `generateContent`）/ Claude 模型自动拉取并按 `{protocol}::{baseUrl}` 缓存；原生 Gemini/Vertex 显式设置 `responseMimeType: "application/json"`；异常与测试连接失败时记录脱敏的 `finishReason`、`rawPreview`（前 120 字符）、`provider`、`model`、`attemptInfo`、`httpStatus`、`elapsedMs`。
 
 ---
 
@@ -25,7 +25,7 @@
    ```text
    https://github.com/qinlycd-prog/ST-SmartRetriever.git
    ```
-3. 已安装旧版的用户：在 **扩展 → 管理扩展（Manage extensions）** 中找到 **ST-SmartRetriever**，点击 **更新（Update）** 并重载页面即可平滑升级至 v1.3（原有单配置会自动迁移为首个 Profile 槽位）。
+3. 已安装旧版（v1.2 / v1.3）的用户：在 **扩展 → 管理扩展（Manage extensions）** 中更新并重载页面即可平滑迁移至 v1.5（原有单配置与多 Profile 密钥均会自动保留至对应渠道记忆中）。
 
 ### 2. 桌面便携版本地手动放置
 - **TauriTavern 便携版 / 标准 SillyTavern**：`data/default-user/extensions/ST-SmartRetriever/`
@@ -42,7 +42,8 @@
 | `empty / no_relevant_entries` | 辅助模型判定本轮无需额外设定（或无候选词条），不注入任何空标签 |
 | `skipped / tool_continuation` | 当前为工具续轮，0 请求、0 注入，直接放行 |
 | `skipped / source_unavailable` | 已勾选的某本世界书或持久化文档读取失败，为防残缺筛选已整轮安全跳过 |
-| `aux_over_budget` | 本地估算的辅助模型输入超出“辅助上下文上限 - 最大输出预留”，跳过请求 |
+| `aux_over_budget` | 本地估算的辅助模型输入超出“辅助上下文上限 - 辅助输出预留”，跳过请求 |
 | `budget_skipped` | 主模型注入 Token 上限不足以容纳任何一条完整命中词条，整块放弃注入 |
-| `timeout / deadline_exceeded` | 达到总等待上限（默认 8 秒），已中止辅助请求并按时放行主模型生成 |
-| `error / http_503`、`http_429`、`empty_response`、`invalid_json` | 辅助接口在重试/备用回退后仍失败，已静默降级放行主生成，可在调试面板查看 `finishReason` 与 120 字脱敏 `rawPreview` |
+| `timeout / deadline_exceeded` | 达到总等待上限（默认 20000ms），已中止辅助请求并按时放行主模型生成 |
+| `error / all_channels_in_cooldown` | 主渠道及已配置备用渠道均处于 5 分钟冷却期，0 tok 优雅降级放行（可一键重置冷却） |
+| `error / http_503`、`http_429`、`empty_response`、`invalid_json` | 辅助接口在重试/故障转移后仍失败，已静默降级放行主生成，可在调试面板查看脱敏诊断信息 |

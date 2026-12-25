@@ -1,256 +1,371 @@
 // @ts-check
 /**
- * ST-SmartRetriever v1.3 全渠道预设表与全局默认常量 (constants.js)
- * 覆盖快捷复用、海外官方、国内主流、聚合与推理、本地部署及自定义反代共 22 个预设。
+ * ST-SmartRetriever v1.5 渠道预设表与全局默认常量 (constants.js)
+ * 覆盖快捷复用、Google 系列（含 Vertex AI Service Account）、国内直连主流、海外官方与聚合及自定义反代。
  */
 
 export const DEFAULT_MAX_OUTPUT_TOKENS = 4096;
+export const DEFAULT_TOTAL_TIMEOUT_MS = 20000;
+export const DEFAULT_TIMEOUT_SEC = Math.round(DEFAULT_TOTAL_TIMEOUT_MS / 1000);
 export const DEFAULT_AUX_CONTEXT_LIMIT = 128000;
-export const DEFAULT_TIMEOUT_SEC = 8;
 export const DEFAULT_MAX_RETRIES = 2;
 export const MIN_RETRY_REMAINING_MS = 3000;
 export const RETRY_BACKOFF_MS = Object.freeze([1000, 2000, 3000]);
 
-export const DOMAIN_CHANGED_KEY_CLEARED_MESSAGE =
-  '检测到 Base URL 域名已变更，为防止密钥泄露，已自动清空当前 API Key，请重新填写或切换至其他配置槽位。';
+// 低频防风控故障转移默认常量 (v1.5 §2.4)
+export const FAILOVER_MIN_SWITCH_INTERVAL_MS = 1500;
+export const FAILOVER_COOLDOWN_MS = 300000; // 5 分钟冷却熔断
+export const FAILOVER_MAX_BACKUP_ATTEMPTS = 2; // 单轮最多顺延尝试 2 个备用渠道
 
-export const FOLLOW_MAIN_KEY_UNAVAILABLE_MESSAGE =
-  '当前环境无法自动读取主 API 密钥，请切换为独立渠道模式';
+export const DEFAULT_VERTEX_REGION = 'global';
+export const VERTEX_COMMON_MODELS = Object.freeze([
+  'gemini-2.5-flash',
+  'gemini-2.5-pro',
+  'gemini-2.0-flash',
+  'gemini-2.0-flash-lite',
+  'gemini-1.5-pro',
+  'gemini-1.5-flash',
+]);
+
+export const DOMAIN_CHANGED_KEY_CLEARED_MESSAGE =
+  '检测到自定义渠道 Base URL 域名已变更，为防止密钥泄露，已自动清空当前自定义渠道 API 密钥，请重新填写。';
+
+export const FOLLOW_MAIN_NOT_CONNECTED_MESSAGE =
+  '酒馆主 API 当前未建立连接，请先连接主 API 或启用备用故障转移渠道';
+
+// 保留旧常量名以兼容既有引用
+export const FOLLOW_MAIN_KEY_UNAVAILABLE_MESSAGE = FOLLOW_MAIN_NOT_CONNECTED_MESSAGE;
 
 /**
- * @typedef {'gemini' | 'openai' | 'anthropic' | 'auto'} RetrieverProtocol
+ * @typedef {'openai' | 'gemini' | 'claude' | 'vertex' | 'auto'} RetrieverProtocol
  */
 
 /**
- * @typedef {Object} ProviderPresetItem
+ * @typedef {'follow_main' | 'api_key' | 'vertex_service_account'} ChannelAuthMode
+ */
+
+/**
+ * @typedef {Object} ChannelPresetItem
+ * @property {string} id
  * @property {string} group
+ * @property {string} shortName
  * @property {string} label
  * @property {RetrieverProtocol} protocol
+ * @property {ChannelAuthMode} authMode
  * @property {string} baseUrl
+ * @property {boolean} showBaseUrl
+ * @property {boolean} isCustom
  * @property {boolean} requiresKey
  * @property {boolean} supportsResponseFormat
- * @property {string} [defaultModel]
+ * @property {string} defaultModel
+ * @property {string} [defaultRegion]
  */
 
-/** @type {Readonly<Record<string, Readonly<ProviderPresetItem>>>} */
-export const PROVIDER_PRESETS = Object.freeze({
+/** @type {Readonly<Record<string, Readonly<ChannelPresetItem>>>} */
+export const CHANNEL_PRESETS = Object.freeze({
   // === 快捷复用 ===
   follow_main: Object.freeze({
+    id: 'follow_main',
     group: '快捷复用',
-    label: '跟随主 API（复用酒馆当前配置）',
+    shortName: '主 API',
+    label: '跟随酒馆主 API（透传内置静默通道）',
     protocol: 'auto',
+    authMode: 'follow_main',
     baseUrl: '',
+    showBaseUrl: false,
+    isCustom: false,
     requiresKey: false,
     supportsResponseFormat: false,
     defaultModel: '',
   }),
 
-  // === 海外主流官方 ===
-  gemini_native: Object.freeze({
-    group: '海外官方',
+  // === Google 系列 ===
+  gemini_aistudio: Object.freeze({
+    id: 'gemini_aistudio',
+    group: 'Google 系列',
+    shortName: 'Google AI Studio',
     label: 'Google AI Studio (Gemini 原生)',
     protocol: 'gemini',
+    authMode: 'api_key',
     baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+    showBaseUrl: false,
+    isCustom: false,
     requiresKey: true,
     supportsResponseFormat: true,
     defaultModel: 'gemini-2.5-flash',
   }),
-  gemini_openai: Object.freeze({
-    group: '海外官方',
-    label: 'Google AI Studio (OpenAI 兼容)',
-    protocol: 'openai',
-    baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai',
-    requiresKey: true,
+  vertex_ai: Object.freeze({
+    id: 'vertex_ai',
+    group: 'Google 系列',
+    shortName: 'Vertex AI',
+    label: 'Google Vertex AI (Service Account)',
+    protocol: 'vertex',
+    authMode: 'vertex_service_account',
+    baseUrl: '',
+    showBaseUrl: false,
+    isCustom: false,
+    requiresKey: false,
     supportsResponseFormat: true,
     defaultModel: 'gemini-2.5-flash',
-  }),
-  openai: Object.freeze({
-    group: '海外官方',
-    label: 'OpenAI',
-    protocol: 'openai',
-    baseUrl: 'https://api.openai.com/v1',
-    requiresKey: true,
-    supportsResponseFormat: true,
-    defaultModel: 'gpt-4o-mini',
-  }),
-  anthropic: Object.freeze({
-    group: '海外官方',
-    label: 'Anthropic (Claude 原生)',
-    protocol: 'anthropic',
-    baseUrl: 'https://api.anthropic.com/v1',
-    requiresKey: true,
-    supportsResponseFormat: false,
-    defaultModel: 'claude-3-5-haiku-latest',
-  }),
-  xai: Object.freeze({
-    group: '海外官方',
-    label: 'xAI (Grok)',
-    protocol: 'openai',
-    baseUrl: 'https://api.x.ai/v1',
-    requiresKey: true,
-    supportsResponseFormat: true,
-    defaultModel: 'grok-3-mini',
-  }),
-  mistral: Object.freeze({
-    group: '海外官方',
-    label: 'Mistral AI',
-    protocol: 'openai',
-    baseUrl: 'https://api.mistral.ai/v1',
-    requiresKey: true,
-    supportsResponseFormat: true,
-    defaultModel: 'mistral-small-latest',
-  }),
-  groq: Object.freeze({
-    group: '海外官方',
-    label: 'Groq (超高速推理)',
-    protocol: 'openai',
-    baseUrl: 'https://api.groq.com/openai/v1',
-    requiresKey: true,
-    supportsResponseFormat: true,
-    defaultModel: 'llama-3.3-70b-versatile',
+    defaultRegion: DEFAULT_VERTEX_REGION,
   }),
 
-  // === 国内主流大模型 ===
+  // === 国内直连主流（VPN 波动核心兜底） ===
   deepseek: Object.freeze({
-    group: '国内主流',
+    id: 'deepseek',
+    group: '国内直连主流',
+    shortName: 'DeepSeek',
     label: 'DeepSeek (深度求索)',
     protocol: 'openai',
+    authMode: 'api_key',
     baseUrl: 'https://api.deepseek.com/v1',
+    showBaseUrl: false,
+    isCustom: false,
     requiresKey: true,
     supportsResponseFormat: true,
     defaultModel: 'deepseek-chat',
   }),
+  siliconflow: Object.freeze({
+    id: 'siliconflow',
+    group: '国内直连主流',
+    shortName: '硅基流动',
+    label: '硅基流动 (SiliconFlow)',
+    protocol: 'openai',
+    authMode: 'api_key',
+    baseUrl: 'https://api.siliconflow.cn/v1',
+    showBaseUrl: false,
+    isCustom: false,
+    requiresKey: true,
+    supportsResponseFormat: true,
+    defaultModel: 'deepseek-ai/DeepSeek-V3',
+  }),
   zhipu: Object.freeze({
-    group: '国内主流',
+    id: 'zhipu',
+    group: '国内直连主流',
+    shortName: '智谱 GLM',
     label: '智谱清言 (GLM)',
     protocol: 'openai',
+    authMode: 'api_key',
     baseUrl: 'https://open.bigmodel.cn/api/paas/v4',
+    showBaseUrl: false,
+    isCustom: false,
     requiresKey: true,
     supportsResponseFormat: true,
     defaultModel: 'glm-4-flash',
   }),
   moonshot: Object.freeze({
-    group: '国内主流',
+    id: 'moonshot',
+    group: '国内直连主流',
+    shortName: 'Moonshot Kimi',
     label: 'Moonshot (Kimi)',
     protocol: 'openai',
+    authMode: 'api_key',
     baseUrl: 'https://api.moonshot.cn/v1',
+    showBaseUrl: false,
+    isCustom: false,
     requiresKey: true,
     supportsResponseFormat: true,
     defaultModel: 'moonshot-v1-128k',
   }),
-  dashscope: Object.freeze({
-    group: '国内主流',
-    label: '通义千问 (阿里云百炼 / Qwen)',
+  qwen: Object.freeze({
+    id: 'qwen',
+    group: '国内直连主流',
+    shortName: '通义千问',
+    label: '通义千问 (Qwen / 阿里云百炼)',
     protocol: 'openai',
+    authMode: 'api_key',
     baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
+    showBaseUrl: false,
+    isCustom: false,
     requiresKey: true,
     supportsResponseFormat: true,
     defaultModel: 'qwen-plus',
   }),
-  volcengine: Object.freeze({
-    group: '国内主流',
-    label: '字节火山方舟 (豆包 / DeepSeek)',
+
+  // === 海外官方与聚合 ===
+  openai: Object.freeze({
+    id: 'openai',
+    group: '海外官方与聚合',
+    shortName: 'OpenAI',
+    label: 'OpenAI',
     protocol: 'openai',
-    baseUrl: 'https://ark.cn-beijing.volces.com/api/v3',
+    authMode: 'api_key',
+    baseUrl: 'https://api.openai.com/v1',
+    showBaseUrl: false,
+    isCustom: false,
     requiresKey: true,
     supportsResponseFormat: true,
-    defaultModel: '',
+    defaultModel: 'gpt-4o-mini',
   }),
-  minimax: Object.freeze({
-    group: '国内主流',
-    label: 'MiniMax (海螺)',
-    protocol: 'openai',
-    baseUrl: 'https://api.minimax.chat/v1',
+  claude: Object.freeze({
+    id: 'claude',
+    group: '海外官方与聚合',
+    shortName: 'Claude',
+    label: 'Anthropic (Claude)',
+    protocol: 'claude',
+    authMode: 'api_key',
+    baseUrl: 'https://api.anthropic.com/v1',
+    showBaseUrl: false,
+    isCustom: false,
     requiresKey: true,
     supportsResponseFormat: false,
-    defaultModel: 'MiniMax-Text-01',
-  }),
-
-  // === 聚合与推理 ===
-  siliconflow: Object.freeze({
-    group: '聚合与推理',
-    label: 'SiliconFlow (硅基流动)',
-    protocol: 'openai',
-    baseUrl: 'https://api.siliconflow.cn/v1',
-    requiresKey: true,
-    supportsResponseFormat: true,
-    defaultModel: 'deepseek-ai/DeepSeek-V3',
+    defaultModel: 'claude-3-5-haiku-latest',
   }),
   openrouter: Object.freeze({
-    group: '聚合与推理',
+    id: 'openrouter',
+    group: '海外官方与聚合',
+    shortName: 'OpenRouter',
     label: 'OpenRouter',
     protocol: 'openai',
+    authMode: 'api_key',
     baseUrl: 'https://openrouter.ai/api/v1',
+    showBaseUrl: false,
+    isCustom: false,
     requiresKey: true,
     supportsResponseFormat: true,
     defaultModel: 'google/gemini-2.5-flash',
   }),
-  together: Object.freeze({
-    group: '聚合与推理',
-    label: 'Together AI',
-    protocol: 'openai',
-    baseUrl: 'https://api.together.xyz/v1',
-    requiresKey: true,
-    supportsResponseFormat: true,
-    defaultModel: '',
-  }),
 
-  // === 本地部署 ===
-  ollama: Object.freeze({
-    group: '本地部署',
-    label: 'Ollama (本地)',
-    protocol: 'openai',
-    baseUrl: 'http://127.0.0.1:11434/v1',
-    requiresKey: false,
-    supportsResponseFormat: true,
-    defaultModel: '',
-  }),
-  lmstudio: Object.freeze({
-    group: '本地部署',
-    label: 'LM Studio (本地)',
-    protocol: 'openai',
-    baseUrl: 'http://127.0.0.1:1234/v1',
-    requiresKey: false,
-    supportsResponseFormat: false,
-    defaultModel: '',
-  }),
-
-  // === 自定义 ===
+  // === 自定义（仅此类显示 Base URL） ===
   custom_openai: Object.freeze({
+    id: 'custom_openai',
     group: '自定义',
-    label: '自定义 (OpenAI 兼容 / OneAPI / NewAPI)',
+    shortName: '自定义 OpenAI',
+    label: '自定义（兼容 OpenAI）',
     protocol: 'openai',
+    authMode: 'api_key',
     baseUrl: '',
+    showBaseUrl: true,
+    isCustom: true,
     requiresKey: true,
     supportsResponseFormat: false,
     defaultModel: '',
   }),
   custom_gemini: Object.freeze({
+    id: 'custom_gemini',
     group: '自定义',
-    label: '自定义 (Gemini 原生反代)',
+    shortName: '自定义 Gemini',
+    label: '自定义（兼容 Gemini）',
     protocol: 'gemini',
+    authMode: 'api_key',
     baseUrl: '',
+    showBaseUrl: true,
+    isCustom: true,
     requiresKey: true,
     supportsResponseFormat: true,
     defaultModel: 'gemini-2.5-flash',
   }),
-  custom_anthropic: Object.freeze({
+  custom_claude: Object.freeze({
+    id: 'custom_claude',
     group: '自定义',
-    label: '自定义 (Anthropic 原生反代)',
-    protocol: 'anthropic',
+    shortName: '自定义 Claude',
+    label: '自定义（兼容 Claude）',
+    protocol: 'claude',
+    authMode: 'api_key',
     baseUrl: '',
+    showBaseUrl: true,
+    isCustom: true,
     requiresKey: true,
     supportsResponseFormat: false,
     defaultModel: 'claude-3-5-haiku-latest',
   }),
 });
 
+// 向后兼容别名（v1.3 使用 PROVIDER_PRESETS）
+export const PROVIDER_PRESETS = CHANNEL_PRESETS;
+
 /**
- * 所有内置预设的规范化默认 Base URL 集合（去尾部斜杠），
- * 用于判断切换预设/协议时是否可安全自动覆盖 Base URL（避免误删用户手填的反代地址）。
+ * 判断某个渠道 ID 是否为自定义渠道（仅自定义渠道显示 Base URL 并触发跨域名清 Key 保护）
+ * @param {string} providerId
+ * @returns {boolean}
+ */
+export function isCustomChannel(providerId) {
+  return Boolean(CHANNEL_PRESETS[providerId]?.isCustom);
+}
+
+/**
+ * 获取渠道预设（非法 ID 安全回退至 deepseek）
+ * @param {string} providerId
+ * @returns {Readonly<ChannelPresetItem>}
+ */
+export function getChannelPreset(providerId) {
+  return CHANNEL_PRESETS[providerId] || CHANNEL_PRESETS.deepseek;
+}
+
+/**
+ * 规范化协议名称（兼容旧版 'anthropic' -> 'claude'）
+ * @param {string} rawProtocol
+ * @returns {RetrieverProtocol}
+ */
+export function normalizeProtocolName(rawProtocol) {
+  if (rawProtocol === 'anthropic' || rawProtocol === 'claude') return 'claude';
+  if (rawProtocol === 'gemini') return 'gemini';
+  if (rawProtocol === 'vertex') return 'vertex';
+  if (rawProtocol === 'auto') return 'auto';
+  return 'openai';
+}
+
+/**
+ * 将 v1.2 / v1.3 旧版 providerId 映射至 v1.5 规范化渠道 ID
+ * @param {string} legacyProvider
+ * @param {string} [legacyProtocol]
+ * @param {string} [legacyBaseUrl]
+ * @returns {string}
+ */
+export function mapLegacyProviderId(legacyProvider, legacyProtocol = '', legacyBaseUrl = '') {
+  if (typeof legacyProvider === 'string' && CHANNEL_PRESETS[legacyProvider]) {
+    return legacyProvider;
+  }
+
+  /** @type {Record<string, string>} */
+  const directAliases = {
+    gemini_native: 'gemini_aistudio',
+    anthropic: 'claude',
+    custom_anthropic: 'custom_claude',
+    dashscope: 'qwen',
+  };
+
+  if (typeof legacyProvider === 'string' && directAliases[legacyProvider]) {
+    return directAliases[legacyProvider];
+  }
+
+  return inferProviderKeyFromLegacy(legacyProtocol, legacyBaseUrl);
+}
+
+/**
+ * 按旧版 (protocol, baseUrl) 自动推断最匹配的 v1.5 渠道 ID
+ * @param {string} protocol
+ * @param {string} baseUrl
+ * @returns {string}
+ */
+export function inferProviderKeyFromLegacy(protocol, baseUrl) {
+  const normProto = normalizeProtocolName(protocol);
+  const cleanUrl = typeof baseUrl === 'string' ? baseUrl.trim().replace(/\/+$/, '').toLowerCase() : '';
+
+  if (cleanUrl) {
+    for (const [key, preset] of Object.entries(CHANNEL_PRESETS)) {
+      if (!preset.baseUrl) continue;
+      if (
+        preset.baseUrl.replace(/\/+$/, '').toLowerCase() === cleanUrl &&
+        preset.protocol === normProto
+      ) {
+        return key;
+      }
+    }
+  }
+
+  if (normProto === 'auto') return 'follow_main';
+  if (normProto === 'vertex') return 'vertex_ai';
+  if (normProto === 'gemini') return cleanUrl ? 'custom_gemini' : 'gemini_aistudio';
+  if (normProto === 'claude') return cleanUrl ? 'custom_claude' : 'claude';
+  return cleanUrl ? 'custom_openai' : 'openai';
+}
+
+/**
+ * 所有内置预设的规范化默认 Base URL 集合
  */
 const BUILTIN_DEFAULT_URLS = new Set(
-  Object.values(PROVIDER_PRESETS)
+  Object.values(CHANNEL_PRESETS)
     .map((p) => p.baseUrl.trim().replace(/\/+$/, '').toLowerCase())
     .filter(Boolean),
 );
@@ -267,57 +382,29 @@ export function isBlankOrBuiltinPresetUrl(rawUrl) {
 }
 
 /**
- * 当用户单独手动切换协议下拉框时，给出对应协议的官方默认 Base URL
- * @param {'openai' | 'gemini' | 'anthropic'} protocol
- * @param {string} [previousUrl]
- * @returns {string}
- */
-export function getDefaultBaseUrlForProtocol(protocol, previousUrl = '') {
-  const prevClean = typeof previousUrl === 'string' ? previousUrl.trim().replace(/\/+$/, '').toLowerCase() : '';
-  // Google AI Studio 同域名内协议互切优化：保留 generativelanguage.googleapis.com 域名，不触发清空 API Key！
-  if (prevClean.includes('generativelanguage.googleapis.com')) {
-    if (protocol === 'gemini') return PROVIDER_PRESETS.gemini_native.baseUrl;
-    if (protocol === 'openai') return PROVIDER_PRESETS.gemini_openai.baseUrl;
-  }
-  if (protocol === 'gemini') return PROVIDER_PRESETS.gemini_native.baseUrl;
-  if (protocol === 'anthropic') return PROVIDER_PRESETS.anthropic.baseUrl;
-  return PROVIDER_PRESETS.openai.baseUrl;
-}
-
-/**
- * 按旧版 (protocol, baseUrl) 自动推断最匹配的预设 key（用于 v1.2 -> v1.3 平滑迁移）
- * @param {string} protocol
- * @param {string} baseUrl
- * @returns {string}
- */
-export function inferProviderKeyFromLegacy(protocol, baseUrl) {
-  const cleanUrl = typeof baseUrl === 'string' ? baseUrl.trim().replace(/\/+$/, '').toLowerCase() : '';
-  for (const [key, preset] of Object.entries(PROVIDER_PRESETS)) {
-    if (!preset.baseUrl) continue;
-    if (
-      preset.baseUrl.replace(/\/+$/, '').toLowerCase() === cleanUrl &&
-      preset.protocol === protocol
-    ) {
-      return key;
-    }
-  }
-  if (protocol === 'gemini') return cleanUrl ? 'custom_gemini' : 'gemini_native';
-  if (protocol === 'anthropic') return cleanUrl ? 'custom_anthropic' : 'anthropic';
-  return cleanUrl ? 'custom_openai' : 'openai';
-}
-
-/**
  * 按分组导出渠道预设列表，供 UI 渲染 <optgroup>
- * @returns {Array<{ group: string; items: Array<{ key: string; preset: ProviderPresetItem }> }>}
+ * @returns {Array<{ group: string; items: Array<{ key: string; preset: Readonly<ChannelPresetItem> }> }>}
  */
-export function getGroupedProviderPresets() {
-  /** @type {Map<string, Array<{ key: string; preset: ProviderPresetItem }>>} */
+export function getGroupedChannelPresets() {
+  /** @type {Map<string, Array<{ key: string; preset: Readonly<ChannelPresetItem> }>>} */
   const groups = new Map();
-  for (const [key, preset] of Object.entries(PROVIDER_PRESETS)) {
+  for (const [key, preset] of Object.entries(CHANNEL_PRESETS)) {
     if (!groups.has(preset.group)) {
       groups.set(preset.group, []);
     }
     groups.get(preset.group)?.push({ key, preset });
   }
   return Array.from(groups.entries()).map(([group, items]) => ({ group, items }));
+}
+
+// 向后兼容旧导出名
+export const getGroupedProviderPresets = getGroupedChannelPresets;
+
+/**
+ * 获取可作为故障转移备用渠道的候选列表（排除当前主渠道）
+ * @param {string} [excludeProviderId]
+ * @returns {Array<Readonly<ChannelPresetItem>>}
+ */
+export function getFailoverCandidatePresets(excludeProviderId = '') {
+  return Object.values(CHANNEL_PRESETS).filter((p) => p.id !== excludeProviderId);
 }
