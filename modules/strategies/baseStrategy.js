@@ -1,8 +1,12 @@
 // @ts-check
 /**
- * ST-SmartRetriever 统一检索策略契约 (v1.2 固化接口)
+ * ST-SmartRetriever 统一检索策略契约 (v1.3 增强版)
  * 确保策略 A（全文直筛）、策略 B（模糊搜索初筛）、策略 C（向量混合检索）无缝替换。
  */
+
+import { MAX_SUMMARY_CHARS, truncateUnicodeChars } from '../parser.js';
+
+export { MAX_SUMMARY_CHARS };
 
 /**
  * @typedef {Object} StandardEntry
@@ -46,10 +50,32 @@
  */
 
 /**
+ * @typedef {Object} RetrievalDiagnostics
+ * @property {string | null} [finishReason]
+ * @property {string} [rawPreview]
+ * @property {string} [attemptInfo]
+ * @property {number | null} [httpStatus]
+ */
+
+/**
  * @typedef {(
- *   | { status: 'ok'; summary: string; ranked: ReadonlyArray<RankedEntryRef>; warnings?: ReadonlyArray<string> }
- *   | { status: 'empty'; warnings?: ReadonlyArray<string> }
- *   | { status: 'skipped' | 'error'; reason: string }
+ *   | {
+ *       status: 'ok';
+ *       summary: string;
+ *       ranked: ReadonlyArray<RankedEntryRef>;
+ *       warnings?: ReadonlyArray<string>;
+ *       diagnostics?: RetrievalDiagnostics;
+ *     }
+ *   | {
+ *       status: 'empty';
+ *       warnings?: ReadonlyArray<string>;
+ *       diagnostics?: RetrievalDiagnostics;
+ *     }
+ *   | {
+ *       status: 'skipped' | 'error';
+ *       reason: string;
+ *       diagnostics?: RetrievalDiagnostics;
+ *     }
  * )} RetrievalResult
  */
 
@@ -65,8 +91,6 @@
  * @property {(sourceKeyPrefix?: string) => void} [invalidateIndex]
  */
 
-export const MAX_SUMMARY_CHARS = 400;
-
 /**
  * 按 Unicode 码点统计字符数（中文与 Emoji 均按 1 字计）
  * @param {string} text
@@ -78,24 +102,24 @@ export function countUnicodeChars(text) {
 }
 
 /**
- * 对辅助模型返回的 JSON 对象做本地严格校验与幻觉防护 (§4.5)
+ * 对辅助模型返回的 JSON 对象做本地严格校验与容错归一化 (§4.5 & v1.3 §5.2)
  * - 将短 ID 映射为稳定 (sourceKey, version)
  * - 按首次出现顺序去重并限制 maxEntries
- * - 若摘要超过 400 字，或 top_ids 中包含任何快照外未知 ID，则舍弃摘要（校验通过的有效原文仍保留）
+ * - top_ids 非数组时容错为空数组 []
+ * - summary 超过 400 字时自动截断至 400 字；若 top_ids 包含快照外未知短 ID，则舍弃摘要防幻觉（校验通过的有效原文仍保留）
  *
  * @param {any} rawJson
  * @param {ReadonlyArray<Readonly<StandardEntry>>} entries
  * @param {number} maxEntries
+ * @param {RetrievalDiagnostics} [diagnostics]
  * @returns {RetrievalResult}
  */
-export function validateAndMapModelSelection(rawJson, entries, maxEntries) {
+export function validateAndMapModelSelection(rawJson, entries, maxEntries, diagnostics) {
   if (!rawJson || typeof rawJson !== 'object' || Array.isArray(rawJson)) {
-    return { status: 'error', reason: 'invalid_json_shape' };
+    return { status: 'error', reason: 'invalid_json_shape', diagnostics };
   }
 
-  if (!Array.isArray(rawJson.top_ids)) {
-    return { status: 'error', reason: 'missing_top_ids_array' };
-  }
+  const rawTopIds = Array.isArray(rawJson.top_ids) ? rawJson.top_ids : [];
 
   /** @type {Map<string, Readonly<StandardEntry>>} */
   const byShortId = new Map();
@@ -113,12 +137,13 @@ export function validateAndMapModelSelection(rawJson, entries, maxEntries) {
   const ranked = [];
   const limit = Math.max(1, Number(maxEntries) || 8);
 
-  for (const rawId of rawJson.top_ids) {
+  for (const rawId of rawTopIds) {
     if (typeof rawId !== 'string') {
       hasUnknownId = true;
       continue;
     }
     const cleanId = rawId.trim();
+    if (!cleanId) continue;
     const matched = byShortId.get(cleanId);
     if (!matched) {
       hasUnknownId = true;
@@ -137,19 +162,26 @@ export function validateAndMapModelSelection(rawJson, entries, maxEntries) {
     warnings.push('summary_dropped_unknown_id');
   }
 
-  let summary = typeof rawJson.summary === 'string' ? rawJson.summary.trim() : '';
+  let summary =
+    typeof rawJson.summary === 'string'
+      ? rawJson.summary.trim()
+      : rawJson.summary !== null && rawJson.summary !== undefined
+        ? String(rawJson.summary).trim()
+        : '';
+
   if (summary && countUnicodeChars(summary) > MAX_SUMMARY_CHARS) {
-    summary = '';
-    warnings.push('summary_dropped_over_400_chars');
+    summary = truncateUnicodeChars(summary, MAX_SUMMARY_CHARS);
+    warnings.push('summary_truncated_to_400_chars');
   }
+
   if (hasUnknownId && summary) {
     summary = '';
   }
 
   if (!summary && ranked.length === 0) {
     return warnings.length > 0
-      ? { status: 'empty', warnings: Object.freeze(warnings) }
-      : { status: 'empty' };
+      ? { status: 'empty', warnings: Object.freeze(warnings), diagnostics }
+      : { status: 'empty', diagnostics };
   }
 
   return {
@@ -157,5 +189,6 @@ export function validateAndMapModelSelection(rawJson, entries, maxEntries) {
     summary,
     ranked: Object.freeze(ranked),
     warnings: Object.freeze(warnings),
+    diagnostics,
   };
 }

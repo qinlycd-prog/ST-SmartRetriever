@@ -19,6 +19,7 @@
 
 import {
   EXT_PROMPT_KEY,
+  getActiveProfile,
   getConfig,
   getConfigVersion,
   getRetrievalConfigFingerprint,
@@ -100,6 +101,9 @@ function createInitialDebugState() {
     status: /** @type {'idle'} */ ('idle'),
     reason: 'ready',
     httpStatus: null,
+    finishReason: null,
+    rawPreview: '',
+    attemptInfo: '',
     latencyMs: 0,
     estimatedTokens: 0,
     skippedRestrictedCount: 0,
@@ -196,12 +200,18 @@ function commitSanitizedDebugStateSync(update) {
   const mm = String(now.getMinutes()).padStart(2, '0');
   const ss = String(now.getSeconds()).padStart(2, '0');
   const skippedRestricted = Math.max(0, Number(update.skippedRestrictedCount) || 0);
+  const finishReason = update.finishReason ?? null;
+  const rawPreview = typeof update.rawPreview === 'string' ? update.rawPreview : '';
+  const attemptInfo = typeof update.attemptInfo === 'string' ? update.attemptInfo : '';
 
   const logEntry = Object.freeze({
     seq: update.seq,
     status: update.status,
     reason: update.reason,
     httpStatus: update.httpStatus ?? null,
+    finishReason,
+    rawPreview,
+    attemptInfo,
     skippedRestrictedCount: skippedRestricted,
     latencyMs: Math.max(0, Math.round(update.latencyMs)),
     timestamp: `${hh}:${mm}:${ss}`,
@@ -215,6 +225,9 @@ function commitSanitizedDebugStateSync(update) {
     status: update.status,
     reason: update.reason,
     httpStatus: update.httpStatus ?? null,
+    finishReason,
+    rawPreview,
+    attemptInfo,
     latencyMs: Math.max(0, Math.round(update.latencyMs)),
     estimatedTokens: update.estimatedTokens ?? 0,
     skippedRestrictedCount: skippedRestricted,
@@ -236,6 +249,9 @@ export function clearMemoryDebugPreview(options = {}) {
     status: 'idle',
     reason: 'cleared',
     httpStatus: null,
+    finishReason: null,
+    rawPreview: '',
+    attemptInfo: '',
     latencyMs: 0,
     estimatedTokens: 0,
     skippedRestrictedCount: 0,
@@ -281,6 +297,9 @@ export function invalidateAllInFlightAndClearKey(reason, opts = {}) {
       ...memoryDebugState,
       matchedTitles: Object.freeze([]),
       summaryPreview: '',
+      rawPreview: '',
+      finishReason: null,
+      attemptInfo: '',
       estimatedTokens: 0,
       promptKeyActive: false,
     };
@@ -428,9 +447,10 @@ function resolveStrategyForTurn(strategyId, configSnapshot, guard, onHttpStatus)
         candidateIds: reqParams.candidateIds,
         signal: reqParams.signal,
         deadlineMs: reqParams.deadlineMs,
+        ctx: getHostContext(),
       });
 
-      onHttpStatus(res.httpStatus ?? null);
+      onHttpStatus(res.httpStatus ?? null, res.diagnostics ?? null);
       return res;
     },
   });
@@ -607,6 +627,8 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
   let settled = false;
   /** @type {number | null} */
   let lastHttpStatus = null;
+  /** @type {import('./strategies/baseStrategy.js').RetrievalDiagnostics | null} */
+  let lastDiagnostics = null;
   /** @type {ReturnType<typeof setTimeout> | null} */
   let deadlineTimer = null;
 
@@ -637,6 +659,9 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
           status: 'timeout',
           reason: 'deadline_exceeded',
           httpStatus: lastHttpStatus,
+          finishReason: lastDiagnostics?.finishReason ?? null,
+          rawPreview: lastDiagnostics?.rawPreview ?? '',
+          attemptInfo: lastDiagnostics?.attemptInfo ?? '',
           latencyMs: performance.now() - startedAt,
         });
       }
@@ -718,16 +743,18 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
         return;
       }
 
+      const activeProfile = getActiveProfile(configSnapshot);
       const auxContextLimit = Number(configSnapshot.api?.auxContextLimit) || 0;
-      const auxOutputReserve = Number(configSnapshot.api?.auxOutputReserve) || 0;
+      const auxOutputReserve = Number(activeProfile.maxOutputTokens || configSnapshot.api?.auxOutputReserve) || 0;
       const auxTokenBudget = Math.max(0, auxContextLimit - auxOutputReserve);
 
       const strategy = resolveStrategyForTurn(
         configSnapshot.strategy,
         configSnapshot,
         guard,
-        (httpCode) => {
+        (httpCode, diag) => {
           lastHttpStatus = httpCode;
+          lastDiagnostics = diag ?? null;
         },
       );
 
@@ -750,6 +777,8 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
         return;
       }
 
+      const diag = strategyResult.diagnostics ?? lastDiagnostics;
+
       if (strategyResult.status === 'skipped' || strategyResult.status === 'error') {
         settled = true;
         const mappedStatus =
@@ -765,7 +794,10 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
           seq: mySeq,
           status: mappedStatus,
           reason: strategyResult.reason,
-          httpStatus: lastHttpStatus,
+          httpStatus: diag?.httpStatus ?? lastHttpStatus,
+          finishReason: diag?.finishReason ?? null,
+          rawPreview: diag?.rawPreview ?? '',
+          attemptInfo: diag?.attemptInfo ?? '',
           skippedRestrictedCount,
           latencyMs: performance.now() - startedAt,
         });
@@ -826,6 +858,9 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
         status: fromCache ? 'cache_hit' : 'ok',
         reason: fromCache ? 'reused_same_turn_cache' : 'retrieved_and_injected',
         httpStatus: fromCache ? null : lastHttpStatus,
+        finishReason: fromCache ? null : lastDiagnostics?.finishReason ?? null,
+        rawPreview: '',
+        attemptInfo: fromCache ? 'cache_reuse' : lastDiagnostics?.attemptInfo ?? '',
         latencyMs: performance.now() - startedAt,
         estimatedTokens: built.estimatedTokens,
         skippedRestrictedCount,
@@ -839,6 +874,8 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
         status: 'budget_skipped',
         reason: fromCache ? 'budget_skipped_on_cached_result' : 'main_inject_over_budget',
         httpStatus: fromCache ? null : lastHttpStatus,
+        finishReason: fromCache ? null : lastDiagnostics?.finishReason ?? null,
+        attemptInfo: fromCache ? 'cache_reuse' : lastDiagnostics?.attemptInfo ?? '',
         skippedRestrictedCount,
         latencyMs: performance.now() - startedAt,
       });
@@ -850,6 +887,9 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
         status: fromCache ? 'cache_hit' : 'empty',
         reason: fromCache ? 'reused_empty_cache' : 'no_relevant_entries',
         httpStatus: fromCache ? null : lastHttpStatus,
+        finishReason: fromCache ? null : lastDiagnostics?.finishReason ?? null,
+        rawPreview: fromCache ? '' : lastDiagnostics?.rawPreview ?? '',
+        attemptInfo: fromCache ? 'cache_reuse' : lastDiagnostics?.attemptInfo ?? '',
         skippedRestrictedCount,
         latencyMs: performance.now() - startedAt,
       });

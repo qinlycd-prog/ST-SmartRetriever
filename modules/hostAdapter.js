@@ -13,6 +13,7 @@
  */
 
 import { EXT_FULL_NAME } from './config.js';
+import { FOLLOW_MAIN_KEY_UNAVAILABLE_MESSAGE } from './constants.js';
 
 const FALLBACK_PROMPT_TYPES = Object.freeze({
   NONE: -1,
@@ -357,6 +358,166 @@ export function getActiveFilterIdentities(ctx = getHostContext()) {
     characterTokens,
     characterTags,
     personaTokens,
+  };
+}
+
+/**
+ * 同步获取提示词注入位置与角色枚举
+ * @returns {{ types: typeof FALLBACK_PROMPT_TYPES; roles: typeof FALLBACK_PROMPT_ROLES }}
+ */
+/**
+ * 解析当前宿主的主对话 API 配置快照（供 v1.3 #9「跟随主 API」模式动态复用）
+ *
+ * 支持两种复用通道：
+ * 1. 宿主同源后端转发通道（TauriTavern / SillyTavern 标准 `/api/backends/chat-completions/generate`）：
+ *    由宿主后端自动挂载已保存的主对话密钥，无需前端暴露明文密钥。
+ * 2. 上下文直读通道（测试环境、本地免密端点或显式暴露了 apiKey 的宿主上下文）。
+ * 若当前环境处于不支持的文本补全模式、未连接主 API 或受限沙箱无法读取/转发，返回明确降级提示。
+ *
+ * @param {any} [ctx]
+ * @returns {(
+ *   | {
+ *       available: true;
+ *       mode: 'host_backend' | 'direct_exposed';
+ *       source: string;
+ *       activeModel: string;
+ *       customUrl: string;
+ *       customApiFormat: string;
+ *       reverseProxy: string;
+ *       proxyPassword: string;
+ *       directProtocol?: 'openai' | 'gemini' | 'anthropic';
+ *       directBaseUrl?: string;
+ *       directApiKey?: string;
+ *       headers: Record<string, string>;
+ *     }
+ *   | {
+ *       available: false;
+ *       reason: string;
+ *       userMessage: string;
+ *     }
+ * )}
+ */
+export function resolveFollowMainConnection(ctx = getHostContext()) {
+  if (!ctx) {
+    return {
+      available: false,
+      reason: 'follow_main_context_unavailable',
+      userMessage: FOLLOW_MAIN_KEY_UNAVAILABLE_MESSAGE,
+    };
+  }
+
+  // 若宿主明确处于非 Chat Completion 主 API（例如旧版 Text Completion 且无 chatCompletionSettings）
+  if (ctx.mainApi && ctx.mainApi !== 'openai' && !ctx.chatCompletionSettings) {
+    return {
+      available: false,
+      reason: 'follow_main_unsupported_main_api',
+      userMessage: FOLLOW_MAIN_KEY_UNAVAILABLE_MESSAGE,
+    };
+  }
+
+  const cc = ctx.chatCompletionSettings;
+  if (!cc || typeof cc !== 'object') {
+    return {
+      available: false,
+      reason: 'follow_main_key_unavailable',
+      userMessage: FOLLOW_MAIN_KEY_UNAVAILABLE_MESSAGE,
+    };
+  }
+
+  const source = typeof cc.chat_completion_source === 'string' ? cc.chat_completion_source.trim() : '';
+  const activeModel =
+    (typeof ctx.getChatCompletionModel === 'function' ? String(ctx.getChatCompletionModel() || '').trim() : '') ||
+    (typeof cc.temp_openai_model === 'string' ? cc.temp_openai_model.trim() : '') ||
+    (typeof cc.openai_model === 'string' ? cc.openai_model.trim() : '');
+
+  const customUrl = typeof cc.custom_url === 'string' ? cc.custom_url.trim() : '';
+  const customApiFormat = typeof cc.custom_api_format === 'string' ? cc.custom_api_format.trim() : '';
+  const reverseProxy = typeof cc.reverse_proxy === 'string' ? cc.reverse_proxy.trim() : '';
+  const proxyPassword = typeof cc.proxy_password === 'string' ? cc.proxy_password : '';
+
+  let headers = { 'Content-Type': 'application/json' };
+  let hasHostBackendBridge = false;
+  if (typeof ctx.getRequestHeaders === 'function') {
+    try {
+      const h = ctx.getRequestHeaders();
+      if (h && typeof h === 'object') {
+        headers = { ...headers, ...h };
+        hasHostBackendBridge = true;
+      }
+    } catch {
+      // ignore
+    }
+  } else if (typeof window !== 'undefined' && window.location?.protocol?.startsWith('http')) {
+    hasHostBackendBridge = true;
+  }
+
+  // 检查上下文是否显式暴露了直连密钥或本地免密 custom_url（兼容受限无后端环境或单测注入）
+  const exposedKey =
+    typeof cc.apiKey === 'string' && cc.apiKey.trim()
+      ? cc.apiKey.trim()
+      : typeof cc.api_key === 'string' && cc.api_key.trim()
+        ? cc.api_key.trim()
+        : '';
+
+  if (!hasHostBackendBridge) {
+    if (exposedKey || (source === 'custom' && /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?/i.test(customUrl))) {
+      /** @type {'openai' | 'gemini' | 'anthropic'} */
+      const directProtocol =
+        source === 'makersuite'
+          ? 'gemini'
+          : source === 'claude'
+            ? 'anthropic'
+            : 'openai';
+      const directBaseUrl =
+        customUrl ||
+        reverseProxy ||
+        (directProtocol === 'gemini'
+          ? 'https://generativelanguage.googleapis.com/v1beta'
+          : directProtocol === 'anthropic'
+            ? 'https://api.anthropic.com/v1'
+            : 'https://api.openai.com/v1');
+
+      return {
+        available: true,
+        mode: 'direct_exposed',
+        source: source || 'openai',
+        activeModel,
+        customUrl,
+        customApiFormat,
+        reverseProxy,
+        proxyPassword,
+        directProtocol,
+        directBaseUrl,
+        directApiKey: exposedKey,
+        headers,
+      };
+    }
+
+    return {
+      available: false,
+      reason: 'follow_main_key_unavailable',
+      userMessage: FOLLOW_MAIN_KEY_UNAVAILABLE_MESSAGE,
+    };
+  }
+
+  if (!source) {
+    return {
+      available: false,
+      reason: 'follow_main_not_configured',
+      userMessage: FOLLOW_MAIN_KEY_UNAVAILABLE_MESSAGE,
+    };
+  }
+
+  return {
+    available: true,
+    mode: 'host_backend',
+    source,
+    activeModel,
+    customUrl,
+    customApiFormat,
+    reverseProxy,
+    proxyPassword,
+    headers,
   };
 }
 

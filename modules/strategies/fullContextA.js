@@ -48,7 +48,10 @@ export function buildStrategyAUserPayload(context, entries, maxEntries) {
  *   candidateIds: ReadonlyArray<string>;
  *   signal: AbortSignal;
  *   deadlineMs: number;
- * }) => Promise<{ ok: true; data: any } | { ok: false; reason: string }> }} deps
+ * }) => Promise<(
+ *   | { ok: true; data: any; diagnostics?: import('./baseStrategy.js').RetrievalDiagnostics }
+ *   | { ok: false; reason: string; diagnostics?: import('./baseStrategy.js').RetrievalDiagnostics }
+ * )> }} deps
  * @returns {import('./baseStrategy.js').Strategy}
  */
 export function createFullContextStrategyA(deps) {
@@ -84,10 +87,19 @@ export function createFullContextStrategyA(deps) {
       });
 
       if (!response.ok) {
-        return { status: 'error', reason: response.reason };
+        return {
+          status: 'error',
+          reason: response.reason,
+          diagnostics: response.diagnostics,
+        };
       }
 
-      return validateAndMapModelSelection(response.data, entries, config.maxEntries);
+      return validateAndMapModelSelection(
+        response.data,
+        entries,
+        config.maxEntries,
+        response.diagnostics,
+      );
     },
   };
 }
