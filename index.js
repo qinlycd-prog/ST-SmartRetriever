@@ -1,11 +1,11 @@
 // @ts-check
 /**
- * ST-SmartRetriever v1.5 扩展入口 (index.js)
+ * ST-SmartRetriever v1.5.1 扩展入口 (index.js)
  * 职责：
  * 1. 在模块求值期立即将拦截器挂载至 globalThis.stSmartRetrieverInterceptor
  * 2. 绑定宿主事件清理钩子与预热提示词枚举
- * 3. 挂载并驱动 v1.5 极简酒馆风格设置面板（三段式渠道联动、按渠道独立记忆、Vertex AI Service Account、
- *    无条件启用低频防风控故障转移、模型自动拉取与手填回退、折叠高级参数与脱敏诊断面板）
+ * 3. 挂载并驱动 v1.5.1 极简酒馆风格设置面板（含移动端文件选择与防误收凭证、Vertex 纯内存会话模式、
+ *    旧版多 Profile 逐条恢复、防过期异步回填及严格脱敏调试面板）
  */
 
 import {
@@ -23,7 +23,9 @@ import {
 import {
   DEFAULT_SYSTEM_PROMPT,
   clearSavedApiKey,
+  clearVertexSessionCredentials,
   createVertexConfig,
+  discardMigratedLegacyProfile,
   extractNormalizedOrigin,
   getActiveProfile,
   getChannelReadiness,
@@ -33,16 +35,21 @@ import {
   maskClientEmail,
   mutateConfig,
   parseAndValidateVertexServiceAccount,
+  restoreMigratedLegacyProfile,
   selectActiveProvider,
   setFailoverEnabled,
+  setVertexSessionCredentials,
+  setVertexSessionOnlyMode,
 } from './modules/config.js';
 import {
   detectNativeLorebookOverlaps,
+  getHostAccountHandle,
   getHostContext,
   listAvailableLorebooks,
   preloadHostPromptEnums,
 } from './modules/hostAdapter.js';
 import {
+  MAX_MARKDOWN_IMPORT_BYTES,
   importAndPersistMarkdownDoc,
   removePersistedMarkdownDoc,
 } from './modules/dataSources.js';
@@ -85,6 +92,9 @@ export async function stSmartRetrieverInterceptor(chat, contextSize, abort, type
 /** @type {HTMLElement | null} */
 let mountedPanelRoot = null;
 let mountInProgress = false;
+
+/** 会话 UI 世代号：切聊/切角色递增，阻止过期异步回调回填已清空界面 (P1-05) */
+let uiSessionGeneration = 1;
 
 /** 按渠道缓存已拉取的模型列表，切换渠道时无损保留各自下拉选项 */
 /** @type {Map<string, string[]>} */
@@ -139,7 +149,7 @@ function notifyToast(level, message) {
 }
 
 /**
- * 触发自定义渠道 Base URL 域名变更自动清空密钥时的 Toast + 高亮警示横幅 (v1.5 §2.1 #3)
+ * 触发自定义渠道 Base URL 域名变更自动清空密钥时的 Toast + 高亮警示横幅
  * @param {string} [customMsg]
  */
 function showOriginChangedKeyClearedAlert(customMsg = DOMAIN_CHANGED_KEY_CLEARED_MESSAGE) {
@@ -180,7 +190,7 @@ function formatCooldownSeconds(sec) {
 }
 
 /**
- * 初始化带 <optgroup> 分组的模型来源下拉框 (v1.5 §2.2)
+ * 初始化带 <optgroup> 分组的模型来源下拉框
  */
 function populateGroupedProviderSelectUI() {
   const selectEl = /** @type {HTMLSelectElement | null} */ (queryPanelEl('st_sr_provider'));
@@ -213,9 +223,10 @@ function renderModelDropdownUI(cfg) {
   const datalistEl = queryPanelEl('st_sr_fetched_models_datalist');
   if (!selectEl) return;
 
+  const accountHandle = getHostAccountHandle(getHostContext());
   const providerId = cfg.activeProvider || 'deepseek';
   const preset = getChannelPreset(providerId);
-  const state = getChannelState(cfg, providerId);
+  const state = getChannelState(cfg, providerId, accountHandle);
   const currentModel = state.model || '';
 
   const fetched = fetchedModelsByProvider.get(providerId) || [];
@@ -269,6 +280,79 @@ function renderModelDropdownUI(cfg) {
 }
 
 /**
+ * 渲染旧版迁移保留的同协议多 Profile 副本列表（支持逐条恢复与移除 P1-08）
+ * @param {Record<string, any>} cfg
+ */
+function renderMigratedLegacyProfilesUI(cfg) {
+  const box = queryPanelEl('st_sr_legacy_profiles_box');
+  const listEl = queryPanelEl('st_sr_legacy_profiles_list');
+  if (!box || !listEl) return;
+
+  const copies = Array.isArray(cfg.migratedLegacyProfiles) ? cfg.migratedLegacyProfiles : [];
+  if (copies.length === 0) {
+    box.hidden = true;
+    listEl.replaceChildren();
+    return;
+  }
+
+  box.hidden = false;
+  listEl.replaceChildren();
+
+  for (const item of copies) {
+    if (!item || typeof item.id !== 'string') continue;
+    const li = document.createElement('li');
+    li.className = 'st-sr-doc-item';
+
+    const infoDiv = document.createElement('div');
+    infoDiv.className = 'st-sr-doc-info';
+
+    const nameSpan = document.createElement('span');
+    nameSpan.className = 'st-sr-doc-name';
+    const presetLabel = CHANNEL_PRESETS[item.provider]?.shortName || item.provider;
+    nameSpan.textContent = `${item.name || item.id} [${presetLabel}]`;
+
+    const metaSpan = document.createElement('span');
+    metaSpan.className = 'st-sr-doc-meta';
+    const keyState = item.apiKey ? '含密钥' : '无密钥';
+    metaSpan.textContent = `${item.baseUrl || '默认地址'} · ${item.model || '未填模型'} · ${keyState}`;
+
+    infoDiv.appendChild(nameSpan);
+    infoDiv.appendChild(metaSpan);
+
+    const actionsDiv = document.createElement('div');
+    actionsDiv.className = 'st-sr-failover-actions';
+
+    const restoreBtn = document.createElement('button');
+    restoreBtn.type = 'button';
+    restoreBtn.className = 'menu_button st-sr-chip';
+    restoreBtn.textContent = '恢复';
+    restoreBtn.addEventListener('click', () => {
+      const res = restoreMigratedLegacyProfile(getHostContext, item.id);
+      if (res.ok) {
+        syncFormFromConfig();
+        notifyToast('info', `已恢复旧版配置：${item.name || item.id}`);
+      }
+    });
+
+    const delBtn = document.createElement('button');
+    delBtn.type = 'button';
+    delBtn.className = 'menu_button st-sr-chip';
+    delBtn.textContent = '移除';
+    delBtn.addEventListener('click', () => {
+      discardMigratedLegacyProfile(getHostContext, item.id);
+      syncFormFromConfig();
+    });
+
+    actionsDiv.appendChild(restoreBtn);
+    actionsDiv.appendChild(delBtn);
+
+    li.appendChild(infoDiv);
+    li.appendChild(actionsDiv);
+    listEl.appendChild(li);
+  }
+}
+
+/**
  * 更新辅助模型容量提示
  * @param {string} modelName
  * @param {string} [provider]
@@ -281,11 +365,12 @@ function updateModelCapacityHintUI(modelName, provider = '') {
 }
 
 /**
- * 渲染备用故障转移渠道勾选、优先级排序及实时冷却状态 (v1.5 §2.4)
+ * 渲染备用故障转移渠道勾选、优先级排序及实时冷却状态
  */
 function renderFailoverPanelUI() {
   if (!mountedPanelRoot) return;
   const cfg = getConfig(getHostContext);
+  const accountHandle = getHostAccountHandle(getHostContext());
   const failoverCfg = cfg.failover || { enabled: false, backupProviders: [] };
 
   const enabledEl = /** @type {HTMLInputElement | null} */ (queryPanelEl('st_sr_failover_enabled'));
@@ -315,7 +400,7 @@ function renderFailoverPanelUI() {
     for (const preset of orderedPresets) {
       const isChecked = selectedSet.has(preset.id);
       const selectedIdx = selectedOrder.indexOf(preset.id);
-      const readiness = getChannelReadiness(cfg, preset.id);
+      const readiness = getChannelReadiness(cfg, preset.id, accountHandle);
       const cdInfo = getChannelCooldownInfo(preset.id);
 
       const row = document.createElement('div');
@@ -339,7 +424,7 @@ function renderFailoverPanelUI() {
             }
             draft.failover.backupProviders = cur;
           },
-          { reason: 'update_failover_backups', bumpVersion: false },
+          { reason: 'update_failover_backups', bumpVersion: !cb.checked },
         );
         renderFailoverPanelUI();
       });
@@ -444,12 +529,14 @@ function renderFailoverPanelUI() {
  * 刷新并渲染原生世界书绑定重叠预警条
  */
 async function refreshOverlapWarningUI() {
+  const genAtStart = uiSessionGeneration;
   const warningEl = queryPanelEl('st_sr_overlap_warning');
   if (!warningEl) return;
 
   const cfg = getConfig(getHostContext);
   const selected = cfg.dataSources?.lorebooks || [];
   const overlaps = await detectNativeLorebookOverlaps(selected, getHostContext());
+  if (genAtStart !== uiSessionGeneration) return;
 
   if (overlaps.length === 0) {
     warningEl.hidden = true;
@@ -467,12 +554,14 @@ async function refreshOverlapWarningUI() {
  * @param {{ forceHostRefresh?: boolean }} [opts]
  */
 async function renderLorebookChecklistUI(opts = {}) {
+  const genAtStart = uiSessionGeneration;
   const listEl = queryPanelEl('st_sr_lorebook_list');
   if (!listEl) return;
 
   const cfg = getConfig(getHostContext);
   const checkedSet = new Set(cfg.dataSources?.lorebooks || []);
   const available = await listAvailableLorebooks({ refresh: Boolean(opts.forceHostRefresh) });
+  if (genAtStart !== uiSessionGeneration) return;
 
   const allNames = Array.from(new Set([...available, ...checkedSet]));
   const availableSet = new Set(available);
@@ -598,10 +687,11 @@ function renderMarkdownDocsListUI() {
 function syncFormFromConfig() {
   if (!mountedPanelRoot) return;
   const cfg = getConfig(getHostContext);
+  const accountHandle = getHostAccountHandle(getHostContext());
   const providerId = cfg.activeProvider || 'deepseek';
   const preset = getChannelPreset(providerId);
-  const chState = getChannelState(cfg, providerId);
-  const prof = getActiveProfile(cfg);
+  const chState = getChannelState(cfg, providerId, accountHandle);
+  const prof = getActiveProfile(cfg, accountHandle);
 
   const setCheck = (/** @type {string} */ id, /** @type {boolean} */ val) => {
     const el = queryPanelEl(id);
@@ -619,7 +709,6 @@ function syncFormFromConfig() {
   setCheck('st_sr_enabled', cfg.enabled);
   setCheck('st_sr_reuse_on_swipe', cfg.reuseOnSwipe);
 
-  // 1. 模型来源 & 极简三段式动态联动显隐 (v1.5 §2.1 & §2.2)
   setVal('st_sr_provider', providerId);
 
   const isFollowMain = providerId === 'follow_main';
@@ -641,7 +730,6 @@ function syncFormFromConfig() {
   const modelBox = queryPanelEl('st_sr_model_box');
   if (modelBox) modelBox.hidden = isFollowMain;
 
-  // 动态联动标签：{渠道简称} API 密钥 / {渠道简称} 模型
   setText('st_sr_api_key_label', `${preset.shortName} API 密钥`);
   setText('st_sr_model_label', `${preset.shortName} 模型`);
 
@@ -650,33 +738,36 @@ function syncFormFromConfig() {
     keySavedBadge.hidden = !chState.apiKey;
   }
 
-  // 恢复当前渠道独立保存的值
   if (showCustomBaseUrl) {
     setVal('st_sr_api_base_url', chState.baseUrl || '');
   }
   setVal('st_sr_api_key', chState.apiKey || '');
   setVal('st_sr_api_model', chState.model || '');
 
-  // Vertex AI 服务账号脱敏状态展示（绝不将已保存私钥回填进输入框）
+  // Vertex AI 服务账号脱敏状态与仅会话模式复选框 (P1-10)
+  const vertexState = getChannelState(cfg, 'vertex_ai', accountHandle);
+  setCheck('st_sr_vertex_session_only', Boolean(vertexState.vertexConfig?.sessionOnly));
   const vertexStatusEl = queryPanelEl('st_sr_vertex_status');
   if (vertexStatusEl) {
-    if (chState.vertexConfig?.validated && chState.vertexConfig.clientEmail) {
-      vertexStatusEl.textContent = `已就绪 · ${maskClientEmail(chState.vertexConfig.clientEmail)}`;
+    if (vertexState.vertexConfig?.validated && vertexState.vertexConfig.clientEmail) {
+      const modeTag = vertexState.vertexConfig.sessionOnly ? '仅会话就绪' : '已就绪';
+      vertexStatusEl.textContent = `${modeTag} · ${maskClientEmail(vertexState.vertexConfig.clientEmail)}`;
       delete vertexStatusEl.dataset.variant;
     } else {
-      vertexStatusEl.textContent = '未配置服务账号 JSON';
+      vertexStatusEl.textContent = vertexState.vertexConfig?.sessionOnly
+        ? '仅会话模式（待导入 JSON）'
+        : '未配置服务账号 JSON';
       vertexStatusEl.dataset.variant = 'muted';
     }
   }
-  setVal('st_sr_vertex_region', chState.vertexConfig?.region || DEFAULT_VERTEX_REGION);
+  setVal('st_sr_vertex_region', vertexState.vertexConfig?.region || DEFAULT_VERTEX_REGION);
 
+  renderMigratedLegacyProfilesUI(cfg);
   renderModelDropdownUI(cfg);
   updateModelCapacityHintUI(chState.model || '', providerId);
 
-  // 2. 备用故障转移面板
   renderFailoverPanelUI();
 
-  // 3. 折叠高级参数 (v1.5 §2.1 #4)
   setVal('st_sr_max_output_tokens', cfg.advanced?.maxOutputTokens ?? DEFAULT_MAX_OUTPUT_TOKENS);
   setVal('st_sr_total_timeout_ms', cfg.advanced?.totalTimeoutMs ?? DEFAULT_TOTAL_TIMEOUT_MS);
   setVal('st_sr_aux_context_limit', cfg.advanced?.auxContextLimit ?? 128000);
@@ -699,7 +790,6 @@ function syncFormFromConfig() {
     forceJsonEl.disabled = prof.protocol !== 'openai';
   }
 
-  // 4. 数据源 & 检索参数 & Mock
   setCheck('st_sr_non_constant_only', cfg.dataSources?.nonConstantOnly ?? true);
 
   setVal('st_sr_strategy', cfg.strategy || 'full_context_a');
@@ -724,7 +814,7 @@ function syncFormFromConfig() {
 }
 
 /**
- * 纯文本渲染增强版脱敏调试面板（含 provider / model / elapsedMs / finishReason / attemptInfo / httpStatus / 120字 rawPreview）
+ * 纯文本渲染严格脱敏调试面板（仅展示结构化错误码、HTTP 状态、耗时与 finishReason，严禁展示模型未受信任原文 P1-05）
  * @param {ReturnType<import('./modules/flowController.js').getDebugStateSnapshot>} state
  */
 function renderSanitizedDebugPanel(state) {
@@ -759,17 +849,6 @@ function renderSanitizedDebugPanel(state) {
     `${state.skippedRestrictedCount ?? 0} / ${state.totalAuxRequests}`,
   );
   setText('st_sr_dbg_attempt_info', state.attemptInfo || '-');
-
-  const rawPreviewBox = queryPanelEl('st_sr_dbg_raw_preview_box');
-  const rawPreviewEl = queryPanelEl('st_sr_dbg_raw_preview');
-  if (rawPreviewBox && rawPreviewEl) {
-    const showRaw = Boolean(
-      state.rawPreview &&
-        (state.status === 'error' || state.status === 'empty' || state.status === 'timeout'),
-    );
-    rawPreviewBox.hidden = !showRaw;
-    rawPreviewEl.textContent = showRaw ? state.rawPreview : '';
-  }
 
   const titlesList = queryPanelEl('st_sr_dbg_titles');
   if (titlesList) {
@@ -809,11 +888,7 @@ function renderSanitizedDebugPanel(state) {
           item.skippedRestrictedCount && item.skippedRestrictedCount > 0
             ? ` [条件过滤:${item.skippedRestrictedCount}]`
             : '';
-        const previewPart =
-          item.rawPreview && (item.status === 'error' || item.status === 'empty')
-            ? ` | preview="${item.rawPreview}"`
-            : '';
-        li.textContent = `[${item.timestamp}] #${item.seq} | ${item.status} | ${item.reason}${provPart}${codePart}${finishPart}${attemptPart}${filterPart} | ${item.elapsedMs ?? item.latencyMs}ms${previewPart}`;
+        li.textContent = `[${item.timestamp}] #${item.seq} | ${item.status} | ${item.reason}${provPart}${codePart}${finishPart}${attemptPart}${filterPart} | ${item.elapsedMs ?? item.latencyMs}ms`;
         logsList.appendChild(li);
       }
     }
@@ -878,7 +953,7 @@ function bindPanelControls() {
     { bumpVersion: false, reason: 'toggle_reuse_swipe' },
   );
 
-  // 2A. 模型来源切换：按渠道独立恢复已记忆的密钥与模型，绝不清空其他渠道密钥 (v1.5 §2.1 #3)
+  // 2A. 模型来源切换
   const providerSelect = /** @type {HTMLSelectElement | null} */ (queryPanelEl('st_sr_provider'));
   if (providerSelect) {
     providerSelect.addEventListener('change', () => {
@@ -929,7 +1004,6 @@ function bindPanelControls() {
     });
   }
 
-  // API 密钥输入保存
   bindValue(
     'st_sr_api_key',
     (_d, chState, v) => {
@@ -950,7 +1024,34 @@ function bindPanelControls() {
     });
   }
 
-  // 2C. Vertex AI Service Account JSON 粘贴/导入校验与清除 (v1.5 §2.2)
+  // 2C. Vertex AI 仅会话模式切换与 Service Account JSON 校验保存 (P1-10 & P0-04)
+  const vertexSessionOnlyEl = /** @type {HTMLInputElement | null} */ (
+    queryPanelEl('st_sr_vertex_session_only')
+  );
+  if (vertexSessionOnlyEl) {
+    vertexSessionOnlyEl.addEventListener('change', () => {
+      clearVertexTokenCache();
+      const accountHandle = getHostAccountHandle(getHostContext());
+      const res = setVertexSessionOnlyMode(
+        getHostContext,
+        vertexSessionOnlyEl.checked,
+        accountHandle,
+      );
+      const feedbackEl = queryPanelEl('st_sr_vertex_feedback');
+      if (vertexSessionOnlyEl.checked) {
+        const msg = res.movedFromPersisted
+          ? '已切换为仅本次会话有效：已从持久化设置中删除旧服务账号副本，当前凭证仅存于内存。'
+          : '已切换为仅本次会话有效：后续导入的服务账号私钥仅存内存，绝不写入扩展持久化设置。';
+        if (feedbackEl) feedbackEl.textContent = msg;
+        notifyToast('info', msg);
+      } else {
+        const msg = '已切换为随扩展设置保存模式：请重新校验保存服务账号 JSON 才会写入持久化设置。';
+        if (feedbackEl) feedbackEl.textContent = msg;
+      }
+      syncFormFromConfig();
+    });
+  }
+
   const saveVertexJson = (/** @type {string} */ rawText) => {
     const feedbackEl = queryPanelEl('st_sr_vertex_feedback');
     const saTextarea = /** @type {HTMLTextAreaElement | null} */ (queryPanelEl('st_sr_vertex_sa_json'));
@@ -962,6 +1063,26 @@ function bindPanelControls() {
     }
 
     clearVertexTokenCache();
+    const cfgNow = getConfig(getHostContext);
+    const sessionOnly = Boolean(cfgNow.channelStates?.vertex_ai?.vertexConfig?.sessionOnly);
+    const accountHandle = getHostAccountHandle(getHostContext());
+
+    if (sessionOnly) {
+      // P1-10：仅会话模式下绝不写入 extension_settings，仅存于扩展独立内存区！
+      const memRes = setVertexSessionCredentials(rawText, accountHandle);
+      if (!memRes.ok) {
+        if (feedbackEl) feedbackEl.textContent = `校验失败：${memRes.error}`;
+        return;
+      }
+      if (saTextarea) saTextarea.value = '';
+      if (feedbackEl) {
+        feedbackEl.textContent = `仅会话模式就绪（未写入持久化设置）：${memRes.maskedEmail} · project: ${memRes.projectId}`;
+      }
+      notifyToast('success', `Vertex AI 仅会话凭证已就绪：${memRes.maskedEmail}`);
+      syncFormFromConfig();
+      return;
+    }
+
     mutateConfig(
       getHostContext,
       (draft) => {
@@ -969,13 +1090,13 @@ function bindPanelControls() {
         vState.vertexConfig = createVertexConfig({
           serviceAccountJson: rawText.trim(),
           region: vState.vertexConfig?.region || DEFAULT_VERTEX_REGION,
+          sessionOnly: false,
         });
         vState.savedAt = Date.now();
       },
       { reason: 'save_vertex_sa_json' },
     );
 
-    // 校验保存后立即清空文本框，避免明文私钥滞留 DOM
     if (saTextarea) saTextarea.value = '';
     if (feedbackEl) {
       feedbackEl.textContent = `服务账号校验通过并已保存（${check.maskedEmail} · project: ${check.projectId}）`;
@@ -995,9 +1116,13 @@ function bindPanelControls() {
   const vertexFileInput = /** @type {HTMLInputElement | null} */ (queryPanelEl('st_sr_vertex_file_input'));
   if (vertexFileInput) {
     vertexFileInput.addEventListener('change', async () => {
-      const file = vertexFileInput.files?.[0];
-      if (!file) return;
       try {
+        const file = vertexFileInput.files?.[0];
+        if (!file) return;
+        if (file.size > 1024 * 1024) {
+          notifyToast('warning', '服务账号 JSON 文件过大（超过 1 MB），已拒绝读取。');
+          return;
+        }
         const text = await file.text();
         saveVertexJson(text);
       } catch {
@@ -1012,11 +1137,12 @@ function bindPanelControls() {
   if (vertexClearBtn) {
     vertexClearBtn.addEventListener('click', () => {
       clearVertexTokenCache();
+      clearVertexSessionCredentials();
       clearSavedApiKey(getHostContext, 'vertex_ai');
       const saTextarea = /** @type {HTMLTextAreaElement | null} */ (queryPanelEl('st_sr_vertex_sa_json'));
       if (saTextarea) saTextarea.value = '';
       const feedbackEl = queryPanelEl('st_sr_vertex_feedback');
-      if (feedbackEl) feedbackEl.textContent = '已清除 Vertex AI 服务账号凭证。';
+      if (feedbackEl) feedbackEl.textContent = '已清除 Vertex AI 服务账号凭证与令牌缓存。';
       syncFormFromConfig();
     });
   }
@@ -1029,7 +1155,7 @@ function bindPanelControls() {
     { reason: 'change_vertex_region' },
   );
 
-  // 2D. 模型选择、刷新列表与手动输入回退 (v1.5 §2.1 & §2.5)
+  // 2D. 模型选择、刷新列表与手动输入回退
   const modelSelectEl = /** @type {HTMLSelectElement | null} */ (queryPanelEl('st_sr_model_select'));
   if (modelSelectEl) {
     modelSelectEl.addEventListener('change', () => {
@@ -1065,6 +1191,7 @@ function bindPanelControls() {
   const fetchModelsBtn = /** @type {HTMLButtonElement | null} */ (queryPanelEl('st_sr_fetch_models_btn'));
   if (fetchModelsBtn) {
     fetchModelsBtn.addEventListener('click', async () => {
+      const genAtStart = uiSessionGeneration;
       const urlEl = /** @type {HTMLInputElement | null} */ (queryPanelEl('st_sr_api_base_url'));
       const keyEl = /** @type {HTMLInputElement | null} */ (queryPanelEl('st_sr_api_key'));
       const regionEl = /** @type {HTMLInputElement | null} */ (queryPanelEl('st_sr_vertex_region'));
@@ -1096,11 +1223,12 @@ function bindPanelControls() {
 
       try {
         const cfg = getConfig(getHostContext);
-        const prof = getActiveProfile(cfg);
+        const prof = getActiveProfile(cfg, getHostAccountHandle(getHostContext()));
         const res = await fetchModelsForProfile(prof, {
           forceRefresh: true,
           ctx: getHostContext(),
         });
+        if (genAtStart !== uiSessionGeneration) return;
         if (res.ok && res.models.length > 0) {
           fetchedModelsByProvider.set(prof.provider, res.models);
           renderModelDropdownUI(getConfig(getHostContext));
@@ -1111,7 +1239,7 @@ function bindPanelControls() {
           statusEl.textContent = res.message;
         }
       } catch {
-        if (statusEl) {
+        if (genAtStart === uiSessionGeneration && statusEl) {
           statusEl.textContent = '拉取模型发生未知异常，您仍可直接手动输入模型 ID。';
         }
       } finally {
@@ -1120,13 +1248,12 @@ function bindPanelControls() {
     });
   }
 
-  // 2E. 备用渠道故障转移无条件开关 + 一键重置冷却状态 (v1.5 §2.4)
+  // 2E. 备用渠道故障转移无条件开关 + 一键重置冷却状态
   const failoverEnabledEl = /** @type {HTMLInputElement | null} */ (
     queryPanelEl('st_sr_failover_enabled')
   );
   if (failoverEnabledEl) {
     failoverEnabledEl.addEventListener('change', () => {
-      // 无条件持久化，严禁拦截或弹回 false！
       setFailoverEnabled(getHostContext, failoverEnabledEl.checked);
       renderFailoverPanelUI();
     });
@@ -1146,7 +1273,7 @@ function bindPanelControls() {
     });
   }
 
-  // 2F. 折叠高级参数 (v1.5 §2.1 #4)
+  // 2F. 折叠高级参数
   bindValue('st_sr_max_output_tokens', (d, _ch, v) => {
     d.advanced.maxOutputTokens = Number(v);
   });
@@ -1192,10 +1319,11 @@ function bindPanelControls() {
     d.advanced.forceJsonMode = v;
   });
 
-  // 测试连接按钮（失败时写入完整脱敏诊断日志 §2.6 #3）
+  // 测试连接按钮（防过期回填，且仅写入结构化脱敏诊断）
   const testConnBtn = /** @type {HTMLButtonElement | null} */ (queryPanelEl('st_sr_test_conn_btn'));
   if (testConnBtn) {
     testConnBtn.addEventListener('click', async () => {
+      const genAtStart = uiSessionGeneration;
       const urlEl = /** @type {HTMLInputElement | null} */ (queryPanelEl('st_sr_api_base_url'));
       const keyEl = /** @type {HTMLInputElement | null} */ (queryPanelEl('st_sr_api_key'));
       const modEl = /** @type {HTMLInputElement | null} */ (queryPanelEl('st_sr_api_model'));
@@ -1232,6 +1360,7 @@ function bindPanelControls() {
       try {
         const cfg = getConfig(getHostContext);
         const result = await testAuxiliaryConnection(cfg, { ctx: getHostContext() });
+        if (genAtStart !== uiSessionGeneration) return;
         if (statusEl) {
           const codeStr = result.httpStatus ? ` [HTTP ${result.httpStatus}]` : '';
           statusEl.textContent = `${result.statusText}${codeStr} (${result.elapsedMs} ms)`;
@@ -1245,14 +1374,16 @@ function bindPanelControls() {
           });
         }
       } catch {
-        if (statusEl) statusEl.textContent = '测试连接异常结束';
+        if (genAtStart === uiSessionGeneration && statusEl) {
+          statusEl.textContent = '测试连接异常结束';
+        }
       } finally {
         testConnBtn.disabled = false;
       }
     });
   }
 
-  // 3. 数据源管理
+  // 3. 数据源管理（P0-04：单文件隔离、前置大小校验、共享防凭证误收、finally 必清 value）
   bindCheckbox('st_sr_non_constant_only', (d, _ch, v) => {
     d.dataSources.nonConstantOnly = v;
   });
@@ -1274,33 +1405,63 @@ function bindPanelControls() {
   const mdFileInput = /** @type {HTMLInputElement | null} */ (queryPanelEl('st_sr_md_file_input'));
   if (mdFileInput) {
     mdFileInput.addEventListener('change', async () => {
-      const files = mdFileInput.files ? Array.from(mdFileInput.files) : [];
-      if (files.length === 0) return;
-
       const statusEl = queryPanelEl('st_sr_md_status');
-      if (statusEl) statusEl.textContent = `正在拆分并导入 ${files.length} 个文件...`;
+      try {
+        const files = mdFileInput.files ? Array.from(mdFileInput.files) : [];
+        if (files.length === 0) return;
 
-      let importedCount = 0;
-      for (const file of files) {
-        try {
-          const rawText = await file.text();
-          const res = await importAndPersistMarkdownDoc(
-            { name: file.name, rawText },
-            getHostContext,
-          );
-          if (res.ok) importedCount += 1;
-        } catch {
-          // 单个文件异常不中断其余文件
+        if (statusEl) statusEl.textContent = `正在校验并导入 ${files.length} 个文件...`;
+
+        let importedCount = 0;
+        let rejectedCount = 0;
+        let credentialRejectedCount = 0;
+
+        for (const file of files) {
+          try {
+            if (file.size > MAX_MARKDOWN_IMPORT_BYTES) {
+              rejectedCount += 1;
+              continue;
+            }
+            const rawText = await file.text();
+            const res = await importAndPersistMarkdownDoc(
+              { name: file.name, rawText, sizeBytes: file.size },
+              getHostContext,
+            );
+            if (res.ok) {
+              importedCount += 1;
+            } else {
+              rejectedCount += 1;
+              if (res.reason === 'credential_content_rejected') {
+                credentialRejectedCount += 1;
+              }
+            }
+          } catch {
+            rejectedCount += 1;
+          }
         }
-      }
 
-      mdFileInput.value = '';
-      renderMarkdownDocsListUI();
-      if (statusEl) {
-        statusEl.textContent =
-          importedCount > 0
-            ? `成功导入 ${importedCount} 个文档。`
-            : '导入失败：文件内容为空或存储不可用。';
+        renderMarkdownDocsListUI();
+        if (statusEl) {
+          if (importedCount > 0 && rejectedCount === 0) {
+            statusEl.textContent = `成功导入 ${importedCount} 个文档。`;
+          } else if (importedCount > 0 && rejectedCount > 0) {
+            const credNote =
+              credentialRejectedCount > 0
+                ? `（含 ${credentialRejectedCount} 个凭证/私钥文件已拒绝）`
+                : '';
+            statusEl.textContent = `成功导入 ${importedCount} 个，拒绝 ${rejectedCount} 个不合规文件${credNote}。`;
+          } else if (credentialRejectedCount > 0) {
+            statusEl.textContent =
+              '已拒绝导入：检测到服务账号 JSON 或私钥内容（请移步 Vertex AI 凭证入口）。';
+          } else {
+            statusEl.textContent = '导入失败：文件为空、过大、非纯文本或存储不可用。';
+          }
+        }
+        if (credentialRejectedCount > 0) {
+          notifyToast('warning', '设定文档入口已拒绝服务账号 JSON / 私钥文件，未写入任何数据。');
+        }
+      } finally {
+        mdFileInput.value = '';
       }
     });
   }
@@ -1331,8 +1492,13 @@ function bindPanelControls() {
             statusEl.textContent = `已保存「${res.meta.name}」（拆分为 ${res.meta.chunkCount} 条词条）。`;
           }
           renderMarkdownDocsListUI();
-        } else if (statusEl) {
-          statusEl.textContent = `保存失败 (${res.reason})`;
+        } else {
+          if (statusEl) {
+            statusEl.textContent = res.userMessage || `保存失败 (${res.reason})`;
+          }
+          if (res.reason === 'credential_content_rejected') {
+            notifyToast('warning', res.userMessage || '已拒绝凭证内容导入文档库。');
+          }
         }
       } catch {
         if (statusEl) statusEl.textContent = '保存文档时发生持久化错误。';
@@ -1484,6 +1650,15 @@ async function initExtension() {
   await preloadHostPromptEnums();
   bindFlowLifecycleHandlers();
 
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    const clearSessionSecrets = () => {
+      clearVertexSessionCredentials();
+      clearVertexTokenCache();
+    };
+    window.addEventListener('pagehide', clearSessionSecrets);
+    window.addEventListener('beforeunload', clearSessionSecrets);
+  }
+
   if (typeof document === 'undefined') {
     return;
   }
@@ -1504,6 +1679,9 @@ async function initExtension() {
     }
     if (evTypes.CHAT_CHANGED) {
       evSrc.on(evTypes.CHAT_CHANGED, () => {
+        uiSessionGeneration += 1;
+        const testStatus = queryPanelEl('st_sr_test_conn_status');
+        if (testStatus) testStatus.textContent = '';
         void refreshOverlapWarningUI();
       });
     }

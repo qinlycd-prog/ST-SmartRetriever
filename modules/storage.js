@@ -1,8 +1,8 @@
 // @ts-check
 /**
- * ST-SmartRetriever 大文档持久化适配层
+ * ST-SmartRetriever v1.5.1 大文档持久化适配层 (storage.js)
  * - TauriTavern 优先使用 window.__TAURITAVERN__.api.extension.store
- * - SillyTavern 回退使用按账户隔离的 IndexedDB
+ * - SillyTavern 回退使用按账户隔离的 IndexedDB（可逆无碰撞编码 + 归属确认式安全迁移 P2-13）
  * - 按 docId 串行提交写入/删除，防止删除与在途写入竞争
  * - 维护统一数据版本号与未来策略 B/C 索引失效钩子
  */
@@ -10,6 +10,8 @@
 const STORE_NAMESPACE = 'st-smart-retriever';
 const DOCS_TABLE = 'markdown_docs';
 const IDB_STORE_NAME = 'markdown_docs';
+const IDB_V2_PREFIX = 'ST_SmartRetriever_v2_';
+const IDB_LEGACY_PREFIX = 'ST_SmartRetriever_';
 
 let dataVersion = 1;
 
@@ -79,6 +81,76 @@ export function runSerialDocTask(docId, task) {
 }
 
 /**
+ * 可逆无碰撞账户作用域编码（P2-13）
+ * 将所有非 [A-Za-z0-9-] 字符（包括 `_`、`/`、`.`、中文等）编码为 `_x<hex>_`，保证双射无碰撞。
+ * @param {string} rawHandle
+ * @returns {string}
+ */
+export function encodeAccountScope(rawHandle) {
+  const input = String(rawHandle || 'default-user');
+  const bytes =
+    typeof TextEncoder !== 'undefined'
+      ? new TextEncoder().encode(input)
+      : Uint8Array.from(Buffer.from(input, 'utf8'));
+  let out = '';
+  for (let i = 0; i < bytes.length; i += 1) {
+    const b = bytes[i];
+    const isSafeAscii =
+      (b >= 0x30 && b <= 0x39) || // 0-9
+      (b >= 0x41 && b <= 0x5a) || // A-Z
+      (b >= 0x61 && b <= 0x7a) || // a-z
+      b === 0x2d; // -
+    if (isSafeAscii) {
+      out += String.fromCharCode(b);
+    } else {
+      out += `_x${b.toString(16).padStart(2, '0')}_`;
+    }
+  }
+  return out || 'default-user';
+}
+
+/**
+ * 解码可逆账户作用域编码（P2-13）
+ * @param {string} encoded
+ * @returns {string}
+ */
+export function decodeAccountScope(encoded) {
+  const bytes = [];
+  const str = String(encoded || '');
+  for (let i = 0; i < str.length; ) {
+    if (str.slice(i, i + 2) === '_x' && str[i + 4] === '_') {
+      const hex = str.slice(i + 2, i + 4);
+      const val = Number.parseInt(hex, 16);
+      if (Number.isFinite(val)) {
+        bytes.push(val);
+        i += 5;
+        continue;
+      }
+    }
+    bytes.push(str.charCodeAt(i));
+    i += 1;
+  }
+  return typeof TextDecoder !== 'undefined'
+    ? new TextDecoder().decode(new Uint8Array(bytes))
+    : Buffer.from(bytes).toString('utf8');
+}
+
+/**
+ * 计算 v2 无碰撞 IndexedDB 名称与 v1 旧版名称
+ * @param {string} accountHandle
+ * @returns {{ v2DbName: string; legacyDbName: string; legacyAmbiguous: boolean }}
+ */
+export function resolveAccountDatabaseNames(accountHandle) {
+  const raw = String(accountHandle || 'default-user').trim() || 'default-user';
+  const v2DbName = `${IDB_V2_PREFIX}${encodeAccountScope(raw)}`;
+  const legacySanitized = raw.replace(/[^A-Za-z0-9_.-]/g, '_');
+  const legacyDbName = `${IDB_LEGACY_PREFIX}${legacySanitized}`;
+  // 若账户名包含旧版会折叠为 `_` 的字符（或原本即含 `_` 易与其他账户碰撞），则视为归属需版本核验
+  const legacyAmbiguous = legacySanitized !== raw || raw.includes('_');
+  return { v2DbName, legacyDbName, legacyAmbiguous };
+}
+
+/**
  * 解析 TauriTavern extension.store（若在 TT 宿主中）
  * @returns {Promise<any | null>}
  */
@@ -96,13 +168,11 @@ async function resolveTauriExtensionStore() {
 }
 
 /**
- * 打开按账户隔离的 IndexedDB（SillyTavern 回退存储）
- * @param {string} accountHandle
+ * 按指定名称打开 IndexedDB 数据库
+ * @param {string} dbName
  * @returns {Promise<IDBDatabase>}
  */
-function openAccountIndexedDB(accountHandle) {
-  const safeAccount = String(accountHandle || 'default-user').replace(/[^A-Za-z0-9_.-]/g, '_');
-  const dbName = `ST_SmartRetriever_${safeAccount}`;
+function openNamedIndexedDB(dbName) {
   return new Promise((resolve, reject) => {
     if (typeof indexedDB === 'undefined') {
       reject(new Error('IndexedDB unavailable'));
@@ -121,10 +191,85 @@ function openAccountIndexedDB(accountHandle) {
 }
 
 /**
+ * 打开新版本可逆编码隔离的 IndexedDB
+ * @param {string} accountHandle
+ * @returns {Promise<IDBDatabase>}
+ */
+function openAccountIndexedDB(accountHandle) {
+  const { v2DbName } = resolveAccountDatabaseNames(accountHandle);
+  return openNamedIndexedDB(v2DbName);
+}
+
+/**
+ * 从指定 IndexedDB 读取单条文档
+ * @param {string} dbName
+ * @param {string} docId
+ * @returns {Promise<Record<string, any> | null>}
+ */
+async function readDocFromNamedDb(dbName, docId) {
+  const db = await openNamedIndexedDB(dbName);
+  try {
+    return await new Promise((resolve, reject) => {
+      if (!db.objectStoreNames.contains(IDB_STORE_NAME)) {
+        resolve(null);
+        return;
+      }
+      const tx = db.transaction(IDB_STORE_NAME, 'readonly');
+      const req = tx.objectStore(IDB_STORE_NAME).get(docId);
+      req.onsuccess = () => resolve(req.result ?? null);
+      req.onerror = () => reject(req.error || new Error('IDB get failed'));
+    });
+  } finally {
+    db.close();
+  }
+}
+
+/**
+ * 将文档写入指定 IndexedDB
+ * @param {string} dbName
+ * @param {string} docId
+ * @param {Record<string, any>} docPayload
+ * @returns {Promise<void>}
+ */
+async function writeDocToNamedDb(dbName, docId, docPayload) {
+  const db = await openNamedIndexedDB(dbName);
+  try {
+    await new Promise((resolve, reject) => {
+      const tx = db.transaction(IDB_STORE_NAME, 'readwrite');
+      tx.objectStore(IDB_STORE_NAME).put({ ...docPayload, docId });
+      tx.oncomplete = () => resolve(undefined);
+      tx.onerror = () => reject(tx.error || new Error('IDB put failed'));
+    });
+  } finally {
+    db.close();
+  }
+}
+
+/**
+ * 检查浏览器是否已存在指定名称的旧库（避免盲目 open 创建空旧库）
+ * @param {string} dbName
+ * @returns {Promise<boolean>}
+ */
+async function indexedDbExists(dbName) {
+  if (typeof indexedDB === 'undefined') return false;
+  if (typeof indexedDB.databases === 'function') {
+    try {
+      const list = await indexedDB.databases();
+      if (Array.isArray(list)) {
+        return list.some((info) => info && info.name === dbName);
+      }
+    } catch {
+      // fallback below
+    }
+  }
+  return true;
+}
+
+/**
  * 保存拆分后的 Markdown 文档记录
  * @param {string} docId 仅含 [A-Za-z0-9_.-]
  * @param {Record<string, any>} docPayload
- * @param {{ accountHandle?: string }} [options]
+ * @param {{ accountHandle?: string; accountConfirmed?: boolean }} [options]
  * @returns {Promise<void>}
  */
 export async function writeMarkdownDocumentRaw(docId, docPayload, options = {}) {
@@ -137,17 +282,12 @@ export async function writeMarkdownDocumentRaw(docId, docPayload, options = {}) 
       value: docPayload,
     });
   } else {
-    const db = await openAccountIndexedDB(options.accountHandle || 'default-user');
-    try {
-      await new Promise((resolve, reject) => {
-        const tx = db.transaction(IDB_STORE_NAME, 'readwrite');
-        tx.objectStore(IDB_STORE_NAME).put({ ...docPayload, docId });
-        tx.oncomplete = () => resolve(undefined);
-        tx.onerror = () => reject(tx.error || new Error('IDB put failed'));
-      });
-    } finally {
-      db.close();
-    }
+    const handle = options.accountHandle || 'default-user';
+    const { v2DbName } = resolveAccountDatabaseNames(handle);
+    await writeDocToNamedDb(v2DbName, docId, {
+      ...docPayload,
+      ownerHandle: handle,
+    });
   }
   bumpDataVersion('markdown_doc_saved', `md:${docId}:`);
 }
@@ -157,9 +297,9 @@ export function saveMarkdownDocument(docId, docPayload, options = {}) {
 }
 
 /**
- * 读取指定 Markdown 文档记录
+ * 读取指定 Markdown 文档记录（含 P2-13 归属核验式旧库安全迁移）
  * @param {string} docId
- * @param {{ accountHandle?: string }} [options]
+ * @param {{ accountHandle?: string; accountConfirmed?: boolean; expectedVersion?: string }} [options]
  * @returns {Promise<Record<string, any> | null>}
  */
 export async function loadMarkdownDocument(docId, options = {}) {
@@ -172,23 +312,57 @@ export async function loadMarkdownDocument(docId, options = {}) {
     });
     return res?.found ? res.value : null;
   }
-  const db = await openAccountIndexedDB(options.accountHandle || 'default-user');
-  try {
-    return await new Promise((resolve, reject) => {
-      const tx = db.transaction(IDB_STORE_NAME, 'readonly');
-      const req = tx.objectStore(IDB_STORE_NAME).get(docId);
-      req.onsuccess = () => resolve(req.result ?? null);
-      req.onerror = () => reject(req.error || new Error('IDB get failed'));
-    });
-  } finally {
-    db.close();
+
+  const handle = options.accountHandle || 'default-user';
+  const { v2DbName, legacyDbName, legacyAmbiguous } = resolveAccountDatabaseNames(handle);
+
+  const primary = await readDocFromNamedDb(v2DbName, docId);
+  if (primary) {
+    return primary;
   }
+
+  // 安全迁移：仅当旧库确实存在，且能够确认归属（匹配 docId 且满足版本核验或无歧义旧库名）时迁移至 v2 新库
+  const hasLegacy = await indexedDbExists(legacyDbName);
+  if (!hasLegacy) {
+    return null;
+  }
+
+  let legacyRecord = null;
+  try {
+    legacyRecord = await readDocFromNamedDb(legacyDbName, docId);
+  } catch {
+    return null;
+  }
+  if (!legacyRecord || legacyRecord.docId !== docId) {
+    return null;
+  }
+
+  // 若旧库名存在潜在碰撞歧义，必须提供且严格命中当前账户元数据中的 expectedVersion 才确认归属；
+  // 归属不明时保留原库不迁移，返回 null 交由上层提示重新导入，绝不误跨账户读取。
+  if (legacyAmbiguous) {
+    if (!options.expectedVersion || legacyRecord.version !== options.expectedVersion) {
+      return null;
+    }
+  } else if (options.expectedVersion && legacyRecord.version !== options.expectedVersion) {
+    return null;
+  }
+
+  try {
+    await writeDocToNamedDb(v2DbName, docId, { ...legacyRecord, ownerHandle: handle });
+    const verified = await readDocFromNamedDb(v2DbName, docId);
+    if (verified && verified.docId === docId && verified.version === legacyRecord.version) {
+      return verified;
+    }
+  } catch {
+    // 迁移写入或核验失败时保留原库不切换
+  }
+  return null;
 }
 
 /**
  * 删除指定 Markdown 文档记录
  * @param {string} docId
- * @param {{ accountHandle?: string }} [options]
+ * @param {{ accountHandle?: string; accountConfirmed?: boolean }} [options]
  * @returns {Promise<void>}
  */
 export async function deleteMarkdownDocumentRaw(docId, options = {}) {

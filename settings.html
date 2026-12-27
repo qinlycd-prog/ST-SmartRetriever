@@ -1,7 +1,7 @@
 <div id="st_smart_retriever_settings" class="st-sr-root">
   <div class="inline-drawer">
     <div class="inline-drawer-toggle inline-drawer-header">
-      <b>ST-SmartRetriever 智能设定检索 (v1.5)</b>
+      <b>ST-SmartRetriever 智能设定检索 (v1.5.1)</b>
       <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
     </div>
 
@@ -34,7 +34,7 @@
 
         <!-- 跟随酒馆主 API 提示横幅（隐藏 URL / 密钥 / 模型输入） -->
         <div id="st_sr_follow_main_banner" class="st-sr-info-banner" hidden>
-          <strong>已绑定酒馆主通道</strong>：将直接透传调用酒馆内置静默生成通道（优先 <code>generateQuietPrompt</code>，次选酒馆后端），无痛兼容 <b>Google Vertex AI (Service Account)</b>、反向代理及各类主 API，无需填写密钥或模型。
+          <strong>已绑定酒馆主通道</strong>：仅在酒馆当前激活聊天补全模式时，通过宿主同源显式消息接口（支持独立取消与纯检索消息体）透传，绝不读取主 API 密钥或拼入当前聊天历史。
         </div>
 
         <!-- 仅自定义渠道（custom_openai / custom_gemini / custom_claude）展开的 Base URL -->
@@ -75,8 +75,17 @@
             <span id="st_sr_vertex_status" class="st-sr-status-pill">未配置</span>
           </div>
 
+          <div class="st-sr-hint">
+            凭证随酒馆扩展设置保存（本地 TauriTavern 存于本机；远程部署 SillyTavern 将同步至宿主服务器）
+          </div>
+
+          <label class="checkbox_label st-sr-check-row" for="st_sr_vertex_session_only">
+            <input id="st_sr_vertex_session_only" type="checkbox" />
+            <span>仅本次会话有效（不写入持久化设置）</span>
+          </label>
+
           <div class="st-sr-field">
-            <label for="st_sr_vertex_sa_json">粘贴 Google 服务账号 JSON（仅存本地配置，校验保存后立即清空输入框，绝不入日志）</label>
+            <label for="st_sr_vertex_sa_json">粘贴 Google 服务账号 JSON（校验保存后立即清空输入框，绝不入日志）</label>
             <textarea
               id="st_sr_vertex_sa_json"
               class="text_pole st-sr-textarea"
@@ -89,7 +98,7 @@
           <div class="st-sr-action-row">
             <button id="st_sr_vertex_save_btn" type="button" class="menu_button st-sr-chip">校验并保存 JSON</button>
             <label class="menu_button st-sr-chip st-sr-file-btn" for="st_sr_vertex_file_input">导入 .json 文件</label>
-            <input id="st_sr_vertex_file_input" type="file" accept=".json,application/json" hidden />
+            <input id="st_sr_vertex_file_input" type="file" class="st-sr-sr-only" />
             <button id="st_sr_vertex_clear_btn" type="button" class="menu_button st-sr-chip">清除凭证</button>
           </div>
           <div id="st_sr_vertex_feedback" class="st-sr-hint" aria-live="polite"></div>
@@ -113,6 +122,12 @@
               <option value="asia-northeast1"></option>
             </datalist>
           </div>
+        </div>
+
+        <!-- 旧版多 Profile 迁移保留副本（仅在存在冲突保留副本时展开 P1-08） -->
+        <div id="st_sr_legacy_profiles_box" class="st-sr-subsection" hidden>
+          <div class="st-sr-debug-subtitle">旧版迁移保留的同协议配置副本（可逐条恢复或移除）</div>
+          <ul id="st_sr_legacy_profiles_list" class="st-sr-doc-list"></ul>
         </div>
 
         <!-- 2C. 三段式第 3 段：{渠道简称} 模型（下拉选择 + 刷新列表 + 手动输入回退） -->
@@ -259,9 +274,8 @@
             <input
               id="st_sr_md_file_input"
               type="file"
-              accept=".md,.txt,text/markdown,text/plain"
+              class="st-sr-sr-only"
               multiple
-              hidden
             />
           </div>
 
@@ -350,7 +364,7 @@
         </div>
       </section>
 
-      <!-- 5. 脱敏调试预览区（含 provider / model / elapsedMs / finishReason / attemptInfo / httpStatus / 120字 rawPreview） -->
+      <!-- 5. 脱敏调试预览区（仅存结构化状态码、HTTP 状态、耗时与 finishReason，绝不显示未受信任模型原文） -->
       <details class="st-sr-section st-sr-debug-details" open>
         <summary class="st-sr-debug-summary">
           <span>脱敏调试预览（仅存内存 · 切聊自动清理）</span>
@@ -395,11 +409,6 @@
               <span class="st-sr-kv-label">调度链路 (attemptInfo)</span>
               <span id="st_sr_dbg_attempt_info" class="st-sr-kv-val">-</span>
             </div>
-          </div>
-
-          <div id="st_sr_dbg_raw_preview_box" class="st-sr-debug-block" hidden>
-            <div class="st-sr-debug-subtitle">异常/空响应原始片段预览（前 120 字符，已脱敏）</div>
-            <pre id="st_sr_dbg_raw_preview" class="st-sr-pre"></pre>
           </div>
 
           <div class="st-sr-debug-block">

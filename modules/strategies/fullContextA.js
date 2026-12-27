@@ -21,8 +21,9 @@ export function buildStrategyAUserPayload(context, entries, maxEntries) {
     content: e.content,
   }));
 
+  // P1-05：外发历史仅拼接角色与正文，严禁附带角色名/人名
   const historyLines = context.recentMessages.map(
-    (m, idx) => `[#${idx + 1} ${m.role === 'user' ? 'User' : 'Assistant'} (${m.name})]:\n${m.content}`,
+    (m, idx) => `[#${idx + 1} ${m.role === 'user' ? 'User' : 'Assistant'}]:\n${m.content}`,
   );
 
   return [
@@ -69,11 +70,16 @@ export function createFullContextStrategyA(deps) {
         return { status: 'skipped', reason: 'timeout' };
       }
 
+      // P1-07：辅助输入预算 <= 0（零或负值）时直接提前跳过，不构造全量外发载荷、不发请求
+      if (!Number.isFinite(options.auxTokenBudget) || options.auxTokenBudget <= 0) {
+        return { status: 'skipped', reason: 'aux_over_budget' };
+      }
+
       const userPayload = buildStrategyAUserPayload(context, entries, config.maxEntries);
       const estimatedInputTokens =
         estimateTokensConservative(config.systemPrompt) + estimateTokensConservative(userPayload);
 
-      if (options.auxTokenBudget > 0 && estimatedInputTokens > options.auxTokenBudget) {
+      if (estimatedInputTokens > options.auxTokenBudget) {
         return { status: 'skipped', reason: 'aux_over_budget' };
       }
 

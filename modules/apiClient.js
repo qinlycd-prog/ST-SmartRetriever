@@ -1,17 +1,15 @@
 // @ts-check
 /**
- * ST-SmartRetriever v1.5 辅助模型 API 客户端与低频防风控跨渠道调度器 (apiClient.js)
+ * ST-SmartRetriever v1.5.1 辅助模型 API 客户端与低频防风控跨渠道调度器 (apiClient.js)
  *
- * 核心能力：
- * 1. 五协议执行引擎：
- *    - follow_main（透传酒馆内置 generateQuietPrompt 或 /api/backends/chat-completions/generate，绝不前端读密钥直连）
- *    - vertex_ai（Google Vertex AI Service Account JWT RS256 鉴权，region 默认 global）
- *    - gemini（Google AI Studio / 自定义 Gemini 原生，显式 responseMimeType: "application/json" + maxOutputTokens）
- *    - claude（Anthropic Claude 原生 Messages API）
- *    - openai（DeepSeek / 硅基流动 / 智谱 / Kimi / 通义千问 / OpenAI / OpenRouter / 自定义 OpenAI）
- * 2. 模型列表自动拉取（按 {protocol}::{baseUrl} 缓存，支持手动刷新与无锁定手填回退）
- * 3. 低频防风控跨渠道故障转移（VPN 波动/网络断开/超时/503/429/502/504 触发，最小切换间隔 1500ms，失败冷却 5 分钟，单轮最多顺延 2 个备用渠道）
- * 4. 宽容 JSON 提取与全字段脱敏诊断（finishReason / rawPreview 120字 / provider / model / attemptInfo / httpStatus / elapsedMs）
+ * v1.5.1 安全与稳定性加固：
+ * 1. P0-03：全面禁用 generateQuietPrompt；follow_main 仅通过严格核验的同源显式消息接口
+ *    POST /api/backends/chat-completions/generate 透传，并将 AbortSignal 直接透传至底层 fetch，
+ *    且与连接测试完全解耦互不阻塞
+ * 2. P0-02：普通检索、连接测试与模型刷新各自维护独立任务与 AbortController，共享撤销监听；
+ *    每次实际 fetch 前（含 OAuth 换令牌前后、503 退避后、切备用前、模型拉取前）逐次复核实时授权；
+ *    旧世代 OAuth 令牌绝不回写缓存
+ * 3. P1-05：常规日志、即时诊断与测试连接 statusText 严禁拼接任意模型原始返回片段
  */
 
 import {
@@ -22,7 +20,6 @@ import {
   DEFAULT_VERTEX_REGION,
   FAILOVER_COOLDOWN_MS,
   FAILOVER_MIN_SWITCH_INTERVAL_MS,
-  FOLLOW_MAIN_NOT_CONNECTED_MESSAGE,
   MIN_RETRY_REMAINING_MS,
   RETRY_BACKOFF_MS,
   VERTEX_COMMON_MODELS,
@@ -32,8 +29,13 @@ import {
 import {
   extractNormalizedOrigin,
   getActiveProfile,
+  getChannelState,
+  getConfig,
+  getEffectiveVertexConfig,
+  getVertexCredentialEpoch,
   parseAndValidateVertexServiceAccount,
   resolveChannelProfile,
+  subscribeConfig,
 } from './config.js';
 import { abortableDelay } from './dataSources.js';
 import {
@@ -42,13 +44,11 @@ import {
   markChannelCooldown,
 } from './failover.js';
 import {
-  beginFollowMainQuietCall,
-  endFollowMainQuietCall,
+  getHostAccountHandle,
   getHostContext,
   resolveFollowMainConnection,
 } from './hostAdapter.js';
 import {
-  buildSanitizedRawPreview,
   extractJsonPayload,
   extractTextAndFinishReason,
 } from './parser.js';
@@ -65,6 +65,7 @@ export { extractJsonPayload as parseJsonFromModelText };
  * @property {string} attemptInfo
  * @property {number | null} httpStatus
  * @property {number} elapsedMs
+ * @property {boolean} [usedBackup]
  */
 
 /** @type {Map<string, string[]>} */
@@ -72,9 +73,32 @@ const modelsSessionCache = new Map();
 
 /**
  * Vertex AI 内存 OAuth2 Access Token 缓存（严禁落盘、严禁入日志）
- * @type {Map<string, { accessToken: string; expiresAtMs: number }>}
+ * @type {Map<string, { accessToken: string; expiresAtMs: number; credEpoch: number }>}
  */
 const vertexAccessTokenCache = new Map();
+
+/** 独立的连接测试与模型刷新在途任务注册表（与普通检索完全隔离，共享凭证撤销中止 P0-02/P0-03） */
+let auxTaskSeq = 0;
+/** @type {Set<{ taskId: number; kind: 'test' | 'models'; providerId: string; controller: AbortController }>} */
+const isolatedNonRetrievalTasks = new Set();
+
+subscribeConfig((_cfg, meta) => {
+  if (meta.revokedProviders.includes('vertex_ai')) {
+    vertexAccessTokenCache.clear();
+  }
+  if (meta.revokedProviders.length > 0) {
+    const revokedSet = new Set(meta.revokedProviders);
+    for (const task of isolatedNonRetrievalTasks) {
+      if (revokedSet.has(task.providerId)) {
+        try {
+          task.controller.abort(new DOMException('Credentials revoked', 'AbortError'));
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+});
 
 /**
  * 清空模型列表会话缓存
@@ -138,7 +162,6 @@ export function resolveProtocolEndpointUrl(protocol, rawBaseUrl, rawModel) {
     return `${cleanBase}/messages`;
   }
 
-  // OpenAI Compatible API
   if (/\/chat\/completions$/i.test(cleanBase)) {
     return cleanBase;
   }
@@ -154,7 +177,7 @@ export function resolveProtocolEndpointUrl(protocol, rawBaseUrl, rawModel) {
 }
 
 /**
- * 规范化构造各协议 /models 列表拉取端点 URL (v1.5 §2.5)
+ * 规范化构造各协议 /models 列表拉取端点 URL
  * @param {'openai' | 'gemini' | 'claude'} protocol
  * @param {string} rawBaseUrl
  * @returns {string}
@@ -290,6 +313,79 @@ function verifyChannelEndpointAndKey(profile, opts = {}) {
 }
 
 /**
+ * 每次实际网络请求前实时复核目标渠道凭证、备用授权与调用方守卫（P0-02）
+ * @param {{
+ *   ctx?: any;
+ *   profile: import('./config.js').ResolvedChannelProfile;
+ *   isBackup: boolean;
+ *   signal: AbortSignal;
+ *   beforeNetworkSend?: (target: { providerId: string; isBackup: boolean }) => boolean;
+ * }} checkParams
+ * @returns {{ authorized: true } | { authorized: false; reason: string }}
+ */
+function verifyLiveAuthorizationBeforeFetch(checkParams) {
+  const { ctx, profile, isBackup, signal, beforeNetworkSend } = checkParams;
+  if (signal.aborted) {
+    return { authorized: false, reason: 'aborted' };
+  }
+
+  if (typeof beforeNetworkSend === 'function') {
+    let guardOk = false;
+    try {
+      guardOk = Boolean(beforeNetworkSend({ providerId: profile.provider, isBackup }));
+    } catch {
+      guardOk = false;
+    }
+    if (!guardOk) {
+      return { authorized: false, reason: 'revoked_before_send' };
+    }
+  }
+
+  // 若宿主上下文携带实时 extensionSettings，核验该渠道的密钥/备用开关未被撤销
+  if (ctx?.extensionSettings && typeof ctx.extensionSettings === 'object') {
+    const liveCfg = getConfig(() => ctx);
+    const accountHandle = getHostAccountHandle(ctx);
+
+    if (isBackup) {
+      if (!liveCfg.failover?.enabled) {
+        return { authorized: false, reason: 'failover_revoked' };
+      }
+      const allowedBackups = Array.isArray(liveCfg.failover.backupProviders)
+        ? liveCfg.failover.backupProviders
+        : [];
+      if (!allowedBackups.includes(profile.provider)) {
+        return { authorized: false, reason: 'backup_provider_revoked' };
+      }
+    }
+
+    if (profile.provider === 'vertex_ai') {
+      const liveVertex = getEffectiveVertexConfig(liveCfg, accountHandle);
+      if (
+        !liveVertex.validated ||
+        !liveVertex.serviceAccountJson ||
+        liveVertex.serviceAccountJson !== profile.vertexConfig?.serviceAccountJson
+      ) {
+        return { authorized: false, reason: 'credentials_revoked' };
+      }
+    } else if (profile.provider !== 'follow_main') {
+      const liveState = getChannelState(liveCfg, profile.provider, accountHandle);
+      if (profile.apiKey && liveState.apiKey !== profile.apiKey) {
+        return { authorized: false, reason: 'credentials_revoked' };
+      }
+      if (isCustomChannel(profile.provider)) {
+        const snapOrigin = extractNormalizedOrigin(profile.baseUrl || '');
+        const liveOrigin = extractNormalizedOrigin(liveState.baseUrl || '');
+        if (snapOrigin !== liveOrigin) {
+          return { authorized: false, reason: 'credentials_revoked' };
+        }
+      }
+    }
+  }
+
+  return { authorized: true };
+}
+
+/**
  * 分类 HTTP 状态码为脱敏错误类别
  * @param {number} status
  * @returns {string}
@@ -358,7 +454,7 @@ function base64UrlEncode(input) {
 }
 
 /**
- * 将 PEM PKCS#8 私钥文本转为 ArrayBuffer（纯 WebCrypto 标准，严禁输出私钥内容）
+ * 将 PEM PKCS#8 私钥文本转为 Uint8Array（纯 WebCrypto 标准，严禁输出私钥内容）
  * @param {string} pem
  * @returns {Uint8Array}
  */
@@ -380,14 +476,17 @@ function pemToDerBytes(pem) {
 
 /**
  * 使用 Service Account JSON 生成短期 RS256 JWT 并换取 Google Cloud OAuth2 Access Token
+ * 严格遵循 P0-02：换令牌前后均复核取消与凭证世代，旧鉴权结果绝不写回缓存！
+ *
  * @param {string} serviceAccountJson
  * @param {AbortSignal} signal
+ * @param {() => { authorized: true } | { authorized: false; reason: string }} [authCheckFn]
  * @returns {Promise<(
  *   | { ok: true; accessToken: string; projectId: string }
  *   | { ok: false; reason: string; httpStatus: number | null; rawPreview: string; userMessage?: string }
  * )>}
  */
-async function obtainVertexAccessToken(serviceAccountJson, signal) {
+async function obtainVertexAccessToken(serviceAccountJson, signal, authCheckFn) {
   const parsed = parseAndValidateVertexServiceAccount(serviceAccountJson);
   if (!parsed.valid) {
     return {
@@ -399,9 +498,14 @@ async function obtainVertexAccessToken(serviceAccountJson, signal) {
     };
   }
 
+  const credEpoch = getVertexCredentialEpoch();
   const cacheKey = `${parsed.projectId}::${parsed.clientEmail}`;
   const cached = vertexAccessTokenCache.get(cacheKey);
-  if (cached && cached.expiresAtMs - Date.now() > 120000) {
+  if (
+    cached &&
+    cached.credEpoch === credEpoch &&
+    cached.expiresAtMs - Date.now() > 120000
+  ) {
     return { ok: true, accessToken: cached.accessToken, projectId: parsed.projectId };
   }
 
@@ -445,6 +549,17 @@ async function obtainVertexAccessToken(serviceAccountJson, signal) {
     );
     const jwt = `${signingInput}.${base64UrlEncode(new Uint8Array(signatureBuf))}`;
 
+    // P0-02：OAuth 换取令牌网络请求前复核授权与取消状态
+    if (signal.aborted || getVertexCredentialEpoch() !== credEpoch) {
+      return { ok: false, reason: 'aborted', httpStatus: null, rawPreview: '' };
+    }
+    if (typeof authCheckFn === 'function') {
+      const auth = authCheckFn();
+      if (!auth.authorized) {
+        return { ok: false, reason: auth.reason, httpStatus: null, rawPreview: '' };
+      }
+    }
+
     const tokenRes = await fetch(parsed.tokenUri, {
       method: 'POST',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
@@ -458,7 +573,7 @@ async function obtainVertexAccessToken(serviceAccountJson, signal) {
         ok: false,
         reason: classifyHttpStatus(tokenRes.status),
         httpStatus: tokenRes.status,
-        rawPreview: buildSanitizedRawPreview(tokenRawText),
+        rawPreview: '',
         userMessage: `Vertex AI OAuth 换取令牌失败 (HTTP ${tokenRes.status})，请检查服务账号权限或网络环境。`,
       };
     }
@@ -471,7 +586,7 @@ async function obtainVertexAccessToken(serviceAccountJson, signal) {
         ok: false,
         reason: 'invalid_http_json',
         httpStatus: tokenRes.status,
-        rawPreview: buildSanitizedRawPreview(tokenRawText),
+        rawPreview: '',
       };
     }
 
@@ -481,14 +596,26 @@ async function obtainVertexAccessToken(serviceAccountJson, signal) {
         ok: false,
         reason: 'vertex_token_missing',
         httpStatus: tokenRes.status,
-        rawPreview: buildSanitizedRawPreview(tokenRawText),
+        rawPreview: '',
       };
+    }
+
+    // P0-02：OAuth 返回后再次核验凭证世代与授权，旧鉴权结果绝不写回缓存！
+    if (signal.aborted || getVertexCredentialEpoch() !== credEpoch) {
+      return { ok: false, reason: 'credentials_revoked', httpStatus: null, rawPreview: '' };
+    }
+    if (typeof authCheckFn === 'function') {
+      const authAfter = authCheckFn();
+      if (!authAfter.authorized) {
+        return { ok: false, reason: authAfter.reason, httpStatus: null, rawPreview: '' };
+      }
     }
 
     const expiresInSec = Math.max(300, Number(tokenBody?.expires_in) || 3600);
     vertexAccessTokenCache.set(cacheKey, {
       accessToken,
       expiresAtMs: Date.now() + expiresInSec * 1000,
+      credEpoch,
     });
 
     return { ok: true, accessToken, projectId: parsed.projectId };
@@ -506,7 +633,7 @@ async function obtainVertexAccessToken(serviceAccountJson, signal) {
   }
 }
 
-// ==================== 模型列表自动拉取 (v1.5 §2.5) ====================
+// ==================== 模型列表自动拉取 ====================
 
 /**
  * 解析并去重排序各协议返回的模型数组（严格保留原始大小写）
@@ -527,7 +654,6 @@ function extractAndSortModelIds(rawItems, protocol) {
     if (!item || typeof item !== 'object') continue;
 
     if (protocol === 'gemini') {
-      // 过滤包含 generateContent 的模型
       if (
         Array.isArray(item.supportedGenerationMethods) &&
         !item.supportedGenerationMethods.includes('generateContent')
@@ -557,27 +683,39 @@ function extractAndSortModelIds(rawItems, protocol) {
 }
 
 /**
- * 自动拉取指定渠道的可用模型列表 (v1.5 §2.5)
- * - OpenAI 兼容协议：GET {baseUrl}/models (Authorization: Bearer {apiKey})
- * - Gemini 原生协议：GET {baseUrl}/models?key={apiKey}（过滤包含 generateContent 的模型）
- * - Anthropic Claude 原生协议：GET {baseUrl}/models (x-api-key + anthropic-version: 2023-06-01)
- * - 拉取成功后按 {protocol}::{baseUrl} 缓存；失败时友好提示且绝不锁定手动输入。
+ * 自动拉取指定渠道的可用模型列表（独立 AbortController + 共享凭证撤销复核 P0-02）
  *
  * @param {import('./config.js').ResolvedChannelProfile} profile
- * @param {{ forceRefresh?: boolean; timeoutMs?: number; ctx?: any }} [options]
+ * @param {{ forceRefresh?: boolean; timeoutMs?: number; ctx?: any; signal?: AbortSignal }} [options]
  * @returns {Promise<{ ok: boolean; models: string[]; cached?: boolean; message: string; httpStatus?: number }>}
  */
 export async function fetchModelsForProfile(profile, options = {}) {
   const timeoutMs = Math.max(2000, Number(options.timeoutMs) || 8000);
   const { controller, cleanup } = createLinkedAbortController(
-    undefined,
+    options.signal,
     performance.now() + timeoutMs,
   );
+  const taskRecord = {
+    taskId: ++auxTaskSeq,
+    kind: /** @type {'models'} */ ('models'),
+    providerId: profile.provider,
+    controller,
+  };
+  isolatedNonRetrievalTasks.add(taskRecord);
+
+  const liveCtx = options.ctx ?? getHostContext();
+  const checkAuth = () =>
+    verifyLiveAuthorizationBeforeFetch({
+      ctx: liveCtx,
+      profile,
+      isBackup: false,
+      signal: controller.signal,
+    });
 
   try {
     // 1. 「跟随酒馆主 API」无需独立拉取模型
     if (profile.provider === 'follow_main') {
-      const conn = resolveFollowMainConnection(options.ctx ?? getHostContext());
+      const conn = resolveFollowMainConnection(liveCtx);
       if (!conn.available) {
         return { ok: false, models: [], message: conn.userMessage };
       }
@@ -587,7 +725,7 @@ export async function fetchModelsForProfile(profile, options = {}) {
         models: list,
         message: conn.activeModel
           ? `已绑定酒馆主通道（当前主模型：${conn.activeModel}）`
-          : '已绑定酒馆主通道，发送时自动复用酒馆主 API。',
+          : '已绑定酒馆主通道，发送时自动复用酒馆当前主 API。',
       };
     }
 
@@ -609,8 +747,9 @@ export async function fetchModelsForProfile(profile, options = {}) {
         const tokenRes = await obtainVertexAccessToken(
           profile.vertexConfig.serviceAccountJson,
           controller.signal,
+          checkAuth,
         );
-        if (tokenRes.ok) {
+        if (tokenRes.ok && checkAuth().authorized) {
           const host =
             region === 'global'
               ? 'https://aiplatform.googleapis.com'
@@ -682,8 +821,6 @@ export async function fetchModelsForProfile(profile, options = {}) {
       normProto === 'gemini' || normProto === 'claude' ? normProto : 'openai';
     const normalizedBase = normalizeBaseUrlKey(profile.baseUrl);
     const endpointBase = resolveModelsEndpointUrl(protocol, normalizedBase);
-
-    // 严格遵循 v1.5 §2.5：按 {protocol}::{baseUrl} 缓存
     const cacheKey = `${protocol}::${normalizedBase.toLowerCase()}`;
 
     if (!options.forceRefresh && modelsSessionCache.has(cacheKey)) {
@@ -694,6 +831,11 @@ export async function fetchModelsForProfile(profile, options = {}) {
         cached: true,
         message: `已读取缓存模型列表（共 ${cachedList.length} 个）`,
       };
+    }
+
+    const preAuth = checkAuth();
+    if (!preAuth.authorized) {
+      return { ok: false, models: [], message: '拉取模型已中止（当前渠道凭证已变更或撤销）。' };
     }
 
     let fetchUrl = endpointBase;
@@ -774,10 +916,11 @@ export async function fetchModelsForProfile(profile, options = {}) {
       ok: false,
       models: [],
       message: isAbort
-        ? '拉取模型超时，请检查网络或直接手动输入模型 ID。'
+        ? '拉取模型已取消或超时，请检查网络或直接手动输入模型 ID。'
         : '拉取模型遇到网络或跨域错误，您仍可直接手动输入模型 ID。',
     };
   } finally {
+    isolatedNonRetrievalTasks.delete(taskRecord);
     cleanup();
   }
 }
@@ -832,7 +975,7 @@ async function executeStage1MockRequest(mockCfg, candidateIds, signal) {
         reason: 'http_429',
         diagnostics: {
           finishReason: null,
-          rawPreview: 'Mock 429 Rate Limit Exceeded',
+          rawPreview: '',
           provider: 'mock',
           model: modelName,
           attemptInfo,
@@ -850,7 +993,7 @@ async function executeStage1MockRequest(mockCfg, candidateIds, signal) {
             data: parsed.data,
             diagnostics: {
               finishReason: 'stop',
-              rawPreview: parsed.rawPreview,
+              rawPreview: '',
               provider: 'mock',
               model: modelName,
               attemptInfo,
@@ -863,7 +1006,7 @@ async function executeStage1MockRequest(mockCfg, candidateIds, signal) {
             reason: parsed.reason,
             diagnostics: {
               finishReason: 'stop',
-              rawPreview: parsed.rawPreview,
+              rawPreview: '',
               provider: 'mock',
               model: modelName,
               attemptInfo,
@@ -889,32 +1032,13 @@ async function executeStage1MockRequest(mockCfg, candidateIds, signal) {
         data: {
           summary: '这段摘要伴随了未知短 ID E999，按照规范应当自动被本地校验器丢弃以防幻觉。',
           top_ids: [realId, 'E999'],
+          topIdsIsArray: true,
+          summaryCharLength: 42,
         },
       };
     }
 
     case 'empty':
-      return {
-        ok: true,
-        diagnostics: {
-          finishReason: 'stop',
-          rawPreview: '{"summary":"","top_ids":[]}',
-          provider: 'mock',
-          model: modelName,
-          attemptInfo,
-          httpStatus: 200,
-          elapsedMs,
-        },
-        data: {
-          summary: '',
-          top_ids: [],
-        },
-      };
-
-    case 'delay_slow':
-    case 'ok':
-    default: {
-      const picked = candidateIds.slice(0, Math.min(2, candidateIds.length));
       return {
         ok: true,
         diagnostics: {
@@ -927,9 +1051,35 @@ async function executeStage1MockRequest(mockCfg, candidateIds, signal) {
           elapsedMs,
         },
         data: {
-          summary:
-            '当前处于王都夜间宵禁时段，白银议会狮鹫卫队正在内城区巡逻。主角随身携带有可逆转十二秒局势但伴随霜纹失温代价的星辉怀表，若需规避盘查或寻求炼金支援，可前往旧港“独眼海鸥”酒馆暗门后的地下黑市雾灯巷。',
+          summary: '',
+          top_ids: [],
+          topIdsIsArray: true,
+          summaryCharLength: 0,
+        },
+      };
+
+    case 'delay_slow':
+    case 'ok':
+    default: {
+      const picked = candidateIds.slice(0, Math.min(2, candidateIds.length));
+      const summary =
+        '当前处于王都夜间宵禁时段，白银议会狮鹫卫队正在内城区巡逻。主角随身携带有可逆转十二秒局势但伴随霜纹失温代价的星辉怀表，若需规避盘查或寻求炼金支援，可前往旧港“独眼海鸥”酒馆暗门后的地下黑市雾灯巷。';
+      return {
+        ok: true,
+        diagnostics: {
+          finishReason: 'stop',
+          rawPreview: '',
+          provider: 'mock',
+          model: modelName,
+          attemptInfo,
+          httpStatus: 200,
+          elapsedMs,
+        },
+        data: {
+          summary,
           top_ids: picked,
+          topIdsIsArray: true,
+          summaryCharLength: Array.from(summary).length,
         },
       };
     }
@@ -939,71 +1089,21 @@ async function executeStage1MockRequest(mockCfg, candidateIds, signal) {
 // ==================== 单渠道协议执行器 ====================
 
 /**
- * 分类宿主 generateQuietPrompt 抛出的异常（支持故障转移识别 503/429/502/504/网络断开）
- * @param {any} err
- * @returns {{ reason: string; httpStatus: number | null; rawPreview: string; userMessage?: string }}
- */
-function classifyFollowMainError(err) {
-  const msg =
-    typeof err === 'string'
-      ? err
-      : typeof err?.message === 'string'
-        ? err.message
-        : '';
-  const statusNum = Number(err?.status ?? err?.statusCode ?? err?.httpStatus);
-  const hasStatus = Number.isFinite(statusNum) && statusNum >= 100;
-  const preview = buildSanitizedRawPreview(msg);
-
-  if (hasStatus) {
-    return {
-      reason: classifyHttpStatus(statusNum),
-      httpStatus: statusNum,
-      rawPreview: preview,
-    };
-  }
-  if (/\b503\b|service unavailable|overloaded/i.test(msg)) {
-    return { reason: 'http_503', httpStatus: 503, rawPreview: preview };
-  }
-  if (/\b429\b|rate limit|quota|too many requests/i.test(msg)) {
-    return { reason: 'http_429', httpStatus: 429, rawPreview: preview };
-  }
-  if (/\b502\b|bad gateway/i.test(msg)) {
-    return { reason: 'http_502', httpStatus: 502, rawPreview: preview };
-  }
-  if (/\b504\b|gateway timeout/i.test(msg)) {
-    return { reason: 'http_504', httpStatus: 504, rawPreview: preview };
-  }
-  if (/no[_ ]connection|not connected|no api|missing api/i.test(msg)) {
-    return {
-      reason: 'follow_main_not_connected',
-      httpStatus: null,
-      rawPreview: preview,
-      userMessage: FOLLOW_MAIN_NOT_CONNECTED_MESSAGE,
-    };
-  }
-  if (/failed to fetch|network|econn|enotfound|etimedout|timeout|socket/i.test(msg)) {
-    return { reason: 'network_error', httpStatus: null, rawPreview: preview };
-  }
-  return {
-    reason: 'follow_main_generation_error',
-    httpStatus: null,
-    rawPreview: preview,
-  };
-}
-
-/**
- * 在「跟随酒馆主 API」模式下，严格通过酒馆内置静默生成通道透传调用 (v1.5 §2.3)
- * 严禁读取主 API 密钥，严禁由插件前端向外部 API 拼接 fetch！
+ * 在「跟随酒馆主 API」模式下，严格通过同源显式消息通道 POST /api/backends/chat-completions/generate 透传 (v1.5.1 P0-03)
+ * - 全面禁用 generateQuietPrompt（不拼入聊天历史或附件正文、不互相阻塞、传输层真实可取消）
+ * - 绝不前端读密钥或向外部直连
+ * - 严格核验当前激活的 mainApi 为聊天补全模式且存在可信显式路由，否则明确不可用并零请求
  *
  * @param {any} ctx
  * @param {{ systemPrompt: string; userPayload: string; maxOutputTokens: number }} payload
  * @param {AbortSignal} signal
+ * @param {() => { authorized: true } | { authorized: false; reason: string }} authCheckFn
  * @returns {Promise<(
  *   | { ok: true; text: string; httpStatus: number; finishReason: string | null; resolvedModel: string }
  *   | { ok: false; reason: string; httpStatus: number | null; finishReason: string | null; rawPreview: string; userMessage?: string; resolvedModel: string }
  * )>}
  */
-async function executeFollowMainChannelAttempt(ctx, payload, signal) {
+async function executeFollowMainChannelAttempt(ctx, payload, signal, authCheckFn) {
   const conn = resolveFollowMainConnection(ctx);
   if (!conn.available) {
     return {
@@ -1018,118 +1118,14 @@ async function executeFollowMainChannelAttempt(ctx, payload, signal) {
   }
 
   const resolvedModel = conn.activeModel || `main:${conn.source}`;
-
-  // 路径 1（首选）：直接透传调用酒馆内置 generateQuietPrompt（无痛兼容 Vertex AI Service Account、反向代理与一切鉴权渠道）
-  if (conn.canUseQuietPrompt && typeof ctx?.generateQuietPrompt === 'function') {
-    const combinedQuietPrompt = [
-      '【系统指令 - 必须严格遵守】',
-      payload.systemPrompt,
-      '',
-      '【待处理输入】',
-      payload.userPayload,
-    ].join('\n');
-
-    beginFollowMainQuietCall();
-    /** @type {(() => void) | null} */
-    let abortCleanup = null;
-    try {
-      const abortRace = new Promise((_resolve, reject) => {
-        if (signal.aborted) {
-          reject(new DOMException('Aborted', 'AbortError'));
-          return;
-        }
-        const onAbort = () => reject(new DOMException('Aborted', 'AbortError'));
-        signal.addEventListener('abort', onAbort, { once: true });
-        abortCleanup = () => signal.removeEventListener('abort', onAbort);
-      });
-
-      const quietResult = await Promise.race([
-        Promise.resolve(
-          ctx.generateQuietPrompt({
-            quietPrompt: combinedQuietPrompt,
-            quietToLoud: false,
-            skipWIAN: true,
-            responseLength: payload.maxOutputTokens,
-            removeReasoning: true,
-          }),
-        ),
-        abortRace,
-      ]);
-
-      const text =
-        typeof quietResult === 'string'
-          ? quietResult
-          : typeof quietResult?.text === 'string'
-            ? quietResult.text
-            : typeof quietResult?.response === 'string'
-              ? quietResult.response
-              : '';
-
-      if (text.trim()) {
-        return {
-          ok: true,
-          text,
-          httpStatus: 200,
-          finishReason: 'stop',
-          resolvedModel,
-        };
-      }
-
-      // 若 generateQuietPrompt 返回空字符串且宿主后端接口可用，顺延尝试酒馆同源后端透传
-      if (!conn.canUseHostBackend) {
-        return {
-          ok: false,
-          reason: 'empty_response',
-          httpStatus: 200,
-          finishReason: null,
-          rawPreview: buildSanitizedRawPreview(quietResult),
-          resolvedModel,
-        };
-      }
-    } catch (err) {
-      if (signal.aborted || /** @type {any} */ (err)?.name === 'AbortError') {
-        return {
-          ok: false,
-          reason: 'aborted',
-          httpStatus: null,
-          finishReason: null,
-          rawPreview: '',
-          resolvedModel,
-        };
-      }
-      const classified = classifyFollowMainError(err);
-      // 若为明确的主 API 未连接或可故障转移错误（503/429/502/504/网络断开），直接上报触发故障转移或友好提示
-      if (
-        !conn.canUseHostBackend ||
-        classified.reason === 'follow_main_not_connected' ||
-        isFailoverTriggerError(classified.reason, classified.httpStatus)
-      ) {
-        return {
-          ok: false,
-          reason: classified.reason,
-          httpStatus: classified.httpStatus,
-          finishReason: null,
-          rawPreview: classified.rawPreview,
-          userMessage: classified.userMessage,
-          resolvedModel,
-        };
-      }
-      // 其余非网络类异常（如旧版 ST 签名差异）可继续尝试路径 2 宿主后端透传
-    } finally {
-      abortCleanup?.();
-      endFollowMainQuietCall();
-    }
-  }
-
-  // 路径 2（次选）：透传酒馆同源后端 /api/backends/chat-completions/generate（由酒馆后端自行挂载密钥/Vertex SA，绝不经前端）
-  if (!conn.canUseHostBackend) {
+  const preAuth = authCheckFn();
+  if (!preAuth.authorized) {
     return {
       ok: false,
-      reason: 'follow_main_not_connected',
+      reason: preAuth.reason,
       httpStatus: null,
       finishReason: null,
       rawPreview: '',
-      userMessage: FOLLOW_MAIN_NOT_CONNECTED_MESSAGE,
       resolvedModel,
     };
   }
@@ -1178,13 +1174,17 @@ async function executeFollowMainChannelAttempt(ctx, payload, signal) {
         /no[_ ]connection|not connected|secret|api[_ -]?key|service account/i.test(rawBodyText);
       return {
         ok: false,
-        reason: notConnected && res.status !== 503 && res.status !== 429 && res.status !== 502 && res.status !== 504
-          ? 'follow_main_not_connected'
-          : classifyHttpStatus(res.status),
+        reason:
+          notConnected &&
+          res.status !== 503 &&
+          res.status !== 429 &&
+          res.status !== 502 &&
+          res.status !== 504
+            ? 'follow_main_not_connected'
+            : classifyHttpStatus(res.status),
         httpStatus: res.status,
         finishReason: null,
-        rawPreview: buildSanitizedRawPreview(rawBodyText),
-        userMessage: notConnected ? FOLLOW_MAIN_NOT_CONNECTED_MESSAGE : undefined,
+        rawPreview: '',
         resolvedModel,
       };
     }
@@ -1198,7 +1198,7 @@ async function executeFollowMainChannelAttempt(ctx, payload, signal) {
         reason: 'invalid_http_json',
         httpStatus: res.status,
         finishReason: null,
-        rawPreview: buildSanitizedRawPreview(rawBodyText),
+        rawPreview: '',
         resolvedModel,
       };
     }
@@ -1211,8 +1211,7 @@ async function executeFollowMainChannelAttempt(ctx, payload, signal) {
         reason: isNotConnected ? 'follow_main_not_connected' : 'upstream_error',
         httpStatus: res.status,
         finishReason: null,
-        rawPreview: buildSanitizedRawPreview(errMsg),
-        userMessage: isNotConnected ? FOLLOW_MAIN_NOT_CONNECTED_MESSAGE : undefined,
+        rawPreview: '',
         resolvedModel,
       };
     }
@@ -1224,7 +1223,7 @@ async function executeFollowMainChannelAttempt(ctx, payload, signal) {
         reason: 'safety_blocked',
         httpStatus: res.status,
         finishReason: extracted.finishReason,
-        rawPreview: buildSanitizedRawPreview(rawBodyText),
+        rawPreview: '',
         resolvedModel,
       };
     }
@@ -1234,7 +1233,7 @@ async function executeFollowMainChannelAttempt(ctx, payload, signal) {
         reason: 'empty_response',
         httpStatus: res.status,
         finishReason: extracted.finishReason,
-        rawPreview: buildSanitizedRawPreview(rawBodyText),
+        rawPreview: '',
         resolvedModel,
       };
     }
@@ -1272,7 +1271,14 @@ async function executeFollowMainChannelAttempt(ctx, payload, signal) {
  * 执行单次指定渠道的协议调用（支持 follow_main / vertex_ai / gemini / claude / openai）
  *
  * @param {import('./config.js').ResolvedChannelProfile} profile
- * @param {{ systemPrompt: string; userPayload: string; maxOutputTokens: number; ctx?: any }} payload
+ * @param {{
+ *   systemPrompt: string;
+ *   userPayload: string;
+ *   maxOutputTokens: number;
+ *   ctx?: any;
+ *   isBackup: boolean;
+ *   beforeNetworkSend?: (target: { providerId: string; isBackup: boolean }) => boolean;
+ * }} payload
  * @param {AbortSignal} signal
  * @returns {Promise<(
  *   | { ok: true; text: string; httpStatus: number; finishReason: string | null; resolvedModel: string }
@@ -1285,13 +1291,24 @@ async function executeSingleChannelProtocolAttempt(profile, payload, signal) {
     Number(payload.maxOutputTokens || profile.maxOutputTokens) || DEFAULT_MAX_OUTPUT_TOKENS,
   );
   const targetModel = String(profile.model || CHANNEL_PRESETS[profile.provider]?.defaultModel || '').trim();
+  const liveCtx = payload.ctx ?? getHostContext();
 
-  // 1. 跟随酒馆主 API（严格静默透传，严禁读密钥/自建外部 fetch）
+  const authCheckFn = () =>
+    verifyLiveAuthorizationBeforeFetch({
+      ctx: liveCtx,
+      profile,
+      isBackup: payload.isBackup,
+      signal,
+      beforeNetworkSend: payload.beforeNetworkSend,
+    });
+
+  // 1. 跟随酒馆主 API（严格显式同源通道）
   if (profile.provider === 'follow_main') {
     return executeFollowMainChannelAttempt(
-      payload.ctx ?? getHostContext(),
+      liveCtx,
       { ...payload, maxOutputTokens: maxTokens },
       signal,
+      authCheckFn,
     );
   }
 
@@ -1299,15 +1316,28 @@ async function executeSingleChannelProtocolAttempt(profile, payload, signal) {
   if (profile.provider === 'vertex_ai') {
     const modelToUse = targetModel || 'gemini-2.5-flash';
     const saJson = profile.vertexConfig?.serviceAccountJson || '';
-    const tokenRes = await obtainVertexAccessToken(saJson, signal);
+    const tokenRes = await obtainVertexAccessToken(saJson, signal, authCheckFn);
     if (!tokenRes.ok) {
       return {
         ok: false,
         reason: tokenRes.reason,
         httpStatus: tokenRes.httpStatus,
         finishReason: null,
-        rawPreview: tokenRes.rawPreview,
+        rawPreview: '',
         userMessage: tokenRes.userMessage,
+        resolvedModel: modelToUse,
+      };
+    }
+
+    // P0-02：OAuth 换取令牌完成后、发起 Vertex 生成请求前再次复核实时授权与取消状态
+    const postTokenAuth = authCheckFn();
+    if (!postTokenAuth.authorized) {
+      return {
+        ok: false,
+        reason: postTokenAuth.reason,
+        httpStatus: null,
+        finishReason: null,
+        rawPreview: '',
         resolvedModel: modelToUse,
       };
     }
@@ -1363,7 +1393,7 @@ async function executeSingleChannelProtocolAttempt(profile, payload, signal) {
           reason: classifyHttpStatus(res.status),
           httpStatus: res.status,
           finishReason: null,
-          rawPreview: buildSanitizedRawPreview(rawBodyText),
+          rawPreview: '',
           resolvedModel: modelToUse,
         };
       }
@@ -1377,7 +1407,7 @@ async function executeSingleChannelProtocolAttempt(profile, payload, signal) {
           reason: 'invalid_http_json',
           httpStatus: res.status,
           finishReason: null,
-          rawPreview: buildSanitizedRawPreview(rawBodyText),
+          rawPreview: '',
           resolvedModel: modelToUse,
         };
       }
@@ -1389,7 +1419,7 @@ async function executeSingleChannelProtocolAttempt(profile, payload, signal) {
           reason: 'safety_blocked',
           httpStatus: res.status,
           finishReason: extracted.finishReason,
-          rawPreview: buildSanitizedRawPreview(rawBodyText),
+          rawPreview: '',
           resolvedModel: modelToUse,
         };
       }
@@ -1399,7 +1429,7 @@ async function executeSingleChannelProtocolAttempt(profile, payload, signal) {
           reason: 'empty_response',
           httpStatus: res.status,
           finishReason: extracted.finishReason,
-          rawPreview: buildSanitizedRawPreview(rawBodyText),
+          rawPreview: '',
           resolvedModel: modelToUse,
         };
       }
@@ -1445,6 +1475,19 @@ async function executeSingleChannelProtocolAttempt(profile, payload, signal) {
     };
   }
 
+  // P0-02：发起网络请求前复核实时授权与取消状态
+  const preAuth = authCheckFn();
+  if (!preAuth.authorized) {
+    return {
+      ok: false,
+      reason: preAuth.reason,
+      httpStatus: null,
+      finishReason: null,
+      rawPreview: '',
+      resolvedModel: targetModel,
+    };
+  }
+
   const normProto = normalizeProtocolName(profile.protocol);
   /** @type {'openai' | 'gemini' | 'claude'} */
   const protocol = normProto === 'gemini' || normProto === 'claude' ? normProto : 'openai';
@@ -1465,7 +1508,6 @@ async function executeSingleChannelProtocolAttempt(profile, payload, signal) {
       endpoint = resolveProtocolEndpointUrl('gemini', profile.baseUrl, targetModel);
       headers['x-goog-api-key'] = cred.apiKey;
 
-      // v1.5 §2.6 #1：原生 Gemini 显式设置 responseMimeType 与 maxOutputTokens
       /** @type {Record<string, any>} */
       const generationConfig = {
         temperature: 0.1,
@@ -1543,7 +1585,7 @@ async function executeSingleChannelProtocolAttempt(profile, payload, signal) {
         reason: classifyHttpStatus(res.status),
         httpStatus: res.status,
         finishReason: null,
-        rawPreview: buildSanitizedRawPreview(rawBodyText),
+        rawPreview: '',
         resolvedModel: targetModel,
       };
     }
@@ -1557,7 +1599,7 @@ async function executeSingleChannelProtocolAttempt(profile, payload, signal) {
         reason: 'invalid_http_json',
         httpStatus: res.status,
         finishReason: null,
-        rawPreview: buildSanitizedRawPreview(rawBodyText),
+        rawPreview: '',
         resolvedModel: targetModel,
       };
     }
@@ -1569,7 +1611,7 @@ async function executeSingleChannelProtocolAttempt(profile, payload, signal) {
         reason: 'safety_blocked',
         httpStatus: res.status,
         finishReason: extracted.finishReason,
-        rawPreview: buildSanitizedRawPreview(rawBodyText),
+        rawPreview: '',
         resolvedModel: targetModel,
       };
     }
@@ -1579,7 +1621,7 @@ async function executeSingleChannelProtocolAttempt(profile, payload, signal) {
         reason: 'empty_response',
         httpStatus: res.status,
         finishReason: extracted.finishReason,
-        rawPreview: buildSanitizedRawPreview(rawBodyText),
+        rawPreview: '',
         resolvedModel: targetModel,
       };
     }
@@ -1616,7 +1658,7 @@ async function executeSingleChannelProtocolAttempt(profile, payload, signal) {
 // ==================== 低频防风控跨渠道故障转移调度器 ====================
 
 /**
- * 带低频防风控故障转移（最小间隔 1500ms、5 分钟冷却熔断、单轮最多顺延 2 个备用渠道）的统一调度器 (v1.5 §2.4)
+ * 带低频防风控故障转移与逐次发送前实时授权复核的统一调度器
  *
  * @param {Record<string, any>} config
  * @param {{
@@ -1627,14 +1669,18 @@ async function executeSingleChannelProtocolAttempt(profile, payload, signal) {
  *   deadlineMs: number;
  *   ctx?: any;
  *   disableFailover?: boolean;
+ *   beforeNetworkSend?: (target: { providerId: string; isBackup: boolean }) => boolean;
  * }} params
  * @returns {Promise<(
- *   | { ok: true; data: { summary: string; top_ids: any[] }; diagnostics: RequestDiagnostics }
+ *   | { ok: true; data: any; diagnostics: RequestDiagnostics }
  *   | { ok: false; reason: string; diagnostics: RequestDiagnostics; userMessage?: string }
  * )>}
  */
 async function executeWithFailoverAndRetry(config, params) {
   const startedAt = performance.now();
+  const liveCtx = params.ctx ?? getHostContext();
+  const accountHandle = getHostAccountHandle(liveCtx);
+
   const effectiveConfig = params.disableFailover
     ? { ...config, failover: { ...(config.failover || {}), enabled: false } }
     : config;
@@ -1650,12 +1696,14 @@ async function executeWithFailoverAndRetry(config, params) {
   );
   const configuredRetries = Math.max(
     0,
-    Math.min(3, Number(effectiveConfig.advanced?.maxRetries ?? effectiveConfig.api?.maxRetries ?? DEFAULT_MAX_RETRIES)),
+    Math.min(
+      3,
+      Number(effectiveConfig.advanced?.maxRetries ?? effectiveConfig.api?.maxRetries ?? DEFAULT_MAX_RETRIES),
+    ),
   );
 
-  // 所有候选渠道均处于冷却熔断期 -> 0 请求优雅降级放行主对话
   if (plan.candidates.length === 0) {
-    const activeProf = getActiveProfile(effectiveConfig);
+    const activeProf = getActiveProfile(effectiveConfig, accountHandle);
     return {
       ok: false,
       reason: 'all_channels_in_cooldown',
@@ -1668,6 +1716,7 @@ async function executeWithFailoverAndRetry(config, params) {
         attemptInfo: `cooldown_skip=[${plan.skippedCooldown.join(',')}]`,
         httpStatus: null,
         elapsedMs: Math.round(performance.now() - startedAt),
+        usedBackup: false,
       },
     };
   }
@@ -1681,15 +1730,17 @@ async function executeWithFailoverAndRetry(config, params) {
     traceSteps.push(`skip_cd(${plan.skippedCooldown.join(',')})`);
   }
 
+  const firstProf = resolveChannelProfile(effectiveConfig, plan.candidates[0].providerId, accountHandle);
   /** @type {RequestDiagnostics} */
   let lastDiagnostics = {
     finishReason: null,
     rawPreview: '',
     provider: plan.candidates[0].providerId,
-    model: resolveChannelProfile(effectiveConfig, plan.candidates[0].providerId).model || 'auto',
+    model: firstProf.model || 'auto',
     attemptInfo: '',
     httpStatus: null,
     elapsedMs: 0,
+    usedBackup: plan.candidates[0].isBackup,
   };
   let lastReason = 'unknown_error';
   /** @type {string | undefined} */
@@ -1703,12 +1754,12 @@ async function executeWithFailoverAndRetry(config, params) {
       }
 
       const candidate = plan.candidates[chIdx];
-      const profile = resolveChannelProfile(effectiveConfig, candidate.providerId);
+      const profile = resolveChannelProfile(effectiveConfig, candidate.providerId, accountHandle);
       const maxOutputTokens =
         Number(params.maxOutputTokens || profile.maxOutputTokens) || DEFAULT_MAX_OUTPUT_TOKENS;
       const hasMoreChannels = chIdx < plan.candidates.length - 1;
 
-      // 切换至下一个备用渠道前强制等待最小切换间隔 (1500ms)，防止短时间高频撞接口触发异常风控
+      // 切换至备用渠道前强制等待最小切换间隔 (1500ms)，等待结束后再次复核实时授权！
       if (chIdx > 0) {
         const remainingBeforeSwitch = params.deadlineMs - performance.now();
         if (remainingBeforeSwitch < minSwitchIntervalMs + 1500) {
@@ -1721,10 +1772,22 @@ async function executeWithFailoverAndRetry(config, params) {
           lastReason = didTotalTimeout() ? 'timeout' : 'aborted';
           break;
         }
+
+        // P0-02：切至备用渠道前复核实时授权（若等待期关闭了备用或撤了数据源，立即终止不发请求）
+        const authBeforeBackup = verifyLiveAuthorizationBeforeFetch({
+          ctx: liveCtx,
+          profile,
+          isBackup: candidate.isBackup,
+          signal: totalController.signal,
+          beforeNetworkSend: params.beforeNetworkSend,
+        });
+        if (!authBeforeBackup.authorized) {
+          lastReason = authBeforeBackup.reason;
+          traceSteps.push(`revoked_before_backup(${candidate.providerId})`);
+          break;
+        }
       }
 
-      // 若还有后续备用渠道待命，本渠道仅执行 1 次主请求避免把全部时间耗死在断网 VPN 节点上；
-      // 若为最后一个渠道（或未开启故障转移），则执行常规单渠道退避重试。
       const maxAttemptsForChannel = hasMoreChannels ? 1 : 1 + configuredRetries;
       let channelShouldFailover = false;
 
@@ -1734,11 +1797,25 @@ async function executeWithFailoverAndRetry(config, params) {
           break;
         }
 
+        // P0-02：每次退避重试发起前复核实时授权
+        const authBeforeAttempt = verifyLiveAuthorizationBeforeFetch({
+          ctx: liveCtx,
+          profile,
+          isBackup: candidate.isBackup,
+          signal: totalController.signal,
+          beforeNetworkSend: params.beforeNetworkSend,
+        });
+        if (!authBeforeAttempt.authorized) {
+          lastReason = authBeforeAttempt.reason;
+          traceSteps.push(`revoked_before_attempt(${candidate.providerId})`);
+          channelShouldFailover = false;
+          break;
+        }
+
         const remainingNow = params.deadlineMs - performance.now();
         const channelsRemaining = plan.candidates.length - chIdx;
         const hasMoreAttemptsInChannel = attempt < maxAttemptsForChannel;
 
-        // 为单次尝试分配子超时：多渠道时均分预算并预留切换间隔；单渠道多试时留足重试时间
         let perAttemptDeadline = params.deadlineMs;
         if (hasMoreChannels && remainingNow >= 6500) {
           const sliceMs = Math.max(
@@ -1763,7 +1840,9 @@ async function executeWithFailoverAndRetry(config, params) {
               systemPrompt: params.systemPrompt,
               userPayload: params.userPayload,
               maxOutputTokens,
-              ctx: params.ctx,
+              ctx: liveCtx,
+              isBackup: candidate.isBackup,
+              beforeNetworkSend: params.beforeNetworkSend,
             },
             attemptCtrl.signal,
           );
@@ -1788,13 +1867,25 @@ async function executeWithFailoverAndRetry(config, params) {
             lastUserMessage = attemptRes.userMessage;
             lastDiagnostics = {
               finishReason: attemptRes.finishReason,
-              rawPreview: attemptRes.rawPreview,
+              rawPreview: '',
               provider: profile.provider,
               model: modelLabel,
               attemptInfo: traceSteps.join(' > '),
               httpStatus: attemptRes.httpStatus,
               elapsedMs,
+              usedBackup: candidate.isBackup,
             };
+
+            if (
+              mappedReason === 'revoked_before_send' ||
+              mappedReason === 'credentials_revoked' ||
+              mappedReason === 'failover_revoked' ||
+              mappedReason === 'backup_provider_revoked' ||
+              mappedReason === 'aborted'
+            ) {
+              channelShouldFailover = false;
+              break;
+            }
 
             if (isFailoverTriggerError(mappedReason, attemptRes.httpStatus)) {
               channelShouldFailover = true;
@@ -1823,7 +1914,6 @@ async function executeWithFailoverAndRetry(config, params) {
             break;
           }
 
-          // 收到正文 -> 宽容 JSON 提取器解析 (v1.5 §2.6)
           const parsed = extractJsonPayload(attemptRes.text);
           if (!parsed.ok) {
             traceSteps.push(`${stepLabel}->${parsed.reason}`);
@@ -1831,14 +1921,14 @@ async function executeWithFailoverAndRetry(config, params) {
             lastUserMessage = undefined;
             lastDiagnostics = {
               finishReason: attemptRes.finishReason,
-              rawPreview: parsed.rawPreview,
+              rawPreview: '',
               provider: profile.provider,
               model: modelLabel,
               attemptInfo: traceSteps.join(' > '),
               httpStatus: attemptRes.httpStatus,
               elapsedMs,
+              usedBackup: candidate.isBackup,
             };
-            // JSON 格式错误不计入 VPN/503 冷却熔断，直接结束
             channelShouldFailover = false;
             break;
           }
@@ -1849,12 +1939,13 @@ async function executeWithFailoverAndRetry(config, params) {
             data: parsed.data,
             diagnostics: {
               finishReason: attemptRes.finishReason,
-              rawPreview: parsed.rawPreview,
+              rawPreview: '',
               provider: profile.provider,
               model: modelLabel,
               attemptInfo: traceSteps.join(' > '),
               httpStatus: attemptRes.httpStatus,
               elapsedMs,
+              usedBackup: candidate.isBackup,
             },
           };
         } finally {
@@ -1862,7 +1953,6 @@ async function executeWithFailoverAndRetry(config, params) {
         }
       }
 
-      // 若该渠道遇到 VPN 波动/网络断开/超时/503/429/502/504 且开启了故障转移 -> 写入 5 分钟冷却熔断
       if (plan.failoverEnabled && channelShouldFailover) {
         markChannelCooldown(profile.provider, {
           reason: lastReason === 'attempt_timeout' ? 'timeout' : lastReason,
@@ -1871,7 +1961,6 @@ async function executeWithFailoverAndRetry(config, params) {
         });
       }
 
-      // 若不是触发故障转移的错误（例如 401/403 鉴权错、invalid_json、主 API 未连接或用户主动取消），停止顺延切换
       if (!channelShouldFailover) {
         break;
       }
@@ -1893,7 +1982,7 @@ async function executeWithFailoverAndRetry(config, params) {
 }
 
 /**
- * 请求辅助模型执行 JSON 检索浓缩（自动路由离线 Mock 或 v1.5 低频故障转移调度器）
+ * 请求辅助模型执行 JSON 检索浓缩（自动路由离线 Mock 或 v1.5.1 低频故障转移调度器）
  *
  * @param {Record<string, any>} config
  * @param {{
@@ -1903,6 +1992,7 @@ async function executeWithFailoverAndRetry(config, params) {
  *   signal: AbortSignal;
  *   deadlineMs: number;
  *   ctx?: any;
+ *   beforeNetworkSend?: (target: { providerId: string; isBackup: boolean }) => boolean;
  * }} params
  * @returns {Promise<(
  *   | { ok: true; data: any; httpStatus?: number; diagnostics: RequestDiagnostics }
@@ -1944,6 +2034,7 @@ export async function requestAuxiliarySelection(config, params) {
     signal: params.signal,
     deadlineMs: params.deadlineMs,
     ctx: params.ctx,
+    beforeNetworkSend: params.beforeNetworkSend,
   });
 
   return {
@@ -1953,11 +2044,11 @@ export async function requestAuxiliarySelection(config, params) {
 }
 
 /**
- * UI「测试连接」功能：仅发送固定最小无隐私样例，失败时返回完整脱敏诊断摘要 (v1.5 §2.6 #3)
- * 包含：finishReason / rawPreview(120字) / provider / model / attemptInfo / httpStatus / elapsedMs
+ * UI「测试连接」功能：仅发送固定最小无隐私样例，与普通检索完全解耦互不阻塞 (P0-02 / P0-03 / P1-05)
+ * 失败时仅报告结构化错误码、HTTP 状态码、耗时、渠道/模型与 finishReason，严禁拼接模型原始返回文本！
  *
  * @param {Record<string, any>} config
- * @param {{ ctx?: any }} [opts]
+ * @param {{ ctx?: any; signal?: AbortSignal }} [opts]
  * @returns {Promise<{
  *   ok: boolean;
  *   statusText: string;
@@ -1974,13 +2065,15 @@ export async function testAuxiliaryConnection(config, opts = {}) {
     Number(config.advanced?.totalTimeoutMs ?? config.api?.totalTimeoutMs) || DEFAULT_TOTAL_TIMEOUT_MS,
   );
   const deadlineMs = startedAt + totalTimeoutMs;
+  const liveCtx = opts.ctx ?? getHostContext();
+  const accountHandle = getHostAccountHandle(liveCtx);
 
   if (config.stage1Mock?.enabled) {
     const res = await requestAuxiliarySelection(config, {
       systemPrompt: '只返回 JSON: {"summary":"ok","top_ids":["E001"]}',
       userPayload: '固定连接自检样例',
       candidateIds: ['E001'],
-      signal: new AbortController().signal,
+      signal: opts.signal || new AbortController().signal,
       deadlineMs,
     });
     const elapsedMs = Math.round(performance.now() - startedAt);
@@ -2003,57 +2096,76 @@ export async function testAuxiliaryConnection(config, opts = {}) {
         };
   }
 
-  // 测试连接直接探测当前选中的主渠道（不写入故障转移冷却表，避免测试污染运行态）
-  const activeProf = getActiveProfile(config);
-  const res = await executeWithFailoverAndRetry(config, {
-    systemPrompt:
-      'You are a connectivity check endpoint. Reply strictly with pure JSON: {"summary":"ok","top_ids":[]}',
-    userPayload: 'ping',
-    maxOutputTokens: Math.min(
-      1024,
-      Math.max(256, Number(activeProf.maxOutputTokens) || DEFAULT_MAX_OUTPUT_TOKENS),
-    ),
+  const activeProf = getActiveProfile(config, accountHandle);
+  const { controller: testController, cleanup: cleanupTestCtrl } = createLinkedAbortController(
+    opts.signal,
     deadlineMs,
-    ctx: opts.ctx,
-    disableFailover: true,
-  });
-
-  const elapsedMs = Math.round(performance.now() - startedAt);
-  const diag = {
-    ...res.diagnostics,
-    elapsedMs,
+  );
+  const taskRecord = {
+    taskId: ++auxTaskSeq,
+    kind: /** @type {'test'} */ ('test'),
+    providerId: activeProf.provider,
+    controller: testController,
   };
+  isolatedNonRetrievalTasks.add(taskRecord);
 
-  if (!res.ok) {
-    const extraParts = [];
-    if (diag.provider) extraParts.push(`provider=${diag.provider}`);
-    if (diag.model) extraParts.push(`model=${diag.model}`);
-    if (diag.finishReason) extraParts.push(`finishReason=${diag.finishReason}`);
-    if (diag.rawPreview) extraParts.push(`preview="${diag.rawPreview}"`);
-    const extraSuffix = extraParts.length > 0 ? ` [${extraParts.join(', ')}]` : '';
+  try {
+    const res = await executeWithFailoverAndRetry(config, {
+      systemPrompt:
+        'You are a connectivity check endpoint. Reply strictly with pure JSON: {"summary":"ok","top_ids":[]}',
+      userPayload: 'ping',
+      maxOutputTokens: Math.min(
+        1024,
+        Math.max(256, Number(activeProf.maxOutputTokens) || DEFAULT_MAX_OUTPUT_TOKENS),
+      ),
+      signal: testController.signal,
+      deadlineMs,
+      ctx: liveCtx,
+      disableFailover: true,
+    });
 
-    const baseMsg =
-      res.userMessage ||
-      (res.reason === 'empty_response' || res.reason === 'invalid_json'
-        ? `连通但响应未通过 JSON 解析 (${res.reason})`
-        : `连接失败 (${res.reason})`);
+    const elapsedMs = Math.round(performance.now() - startedAt);
+    const diag = {
+      ...res.diagnostics,
+      rawPreview: '',
+      elapsedMs,
+    };
+
+    if (!res.ok) {
+      // P1-05 (E14)：严禁拼接模型原始返回文本，仅包含结构化诊断字段
+      const extraParts = [];
+      if (diag.provider) extraParts.push(`provider=${diag.provider}`);
+      if (diag.model) extraParts.push(`model=${diag.model}`);
+      if (diag.httpStatus) extraParts.push(`HTTP ${diag.httpStatus}`);
+      if (diag.finishReason) extraParts.push(`finishReason=${diag.finishReason}`);
+      const extraSuffix = extraParts.length > 0 ? ` [${extraParts.join(', ')}]` : '';
+
+      const baseMsg =
+        res.userMessage ||
+        (res.reason === 'empty_response' || res.reason === 'invalid_json'
+          ? `连通但响应未通过 JSON 解析 (${res.reason})`
+          : `连接失败 (${res.reason})`);
+
+      return {
+        ok: false,
+        statusText: `${baseMsg}${extraSuffix}`,
+        latencyMs: elapsedMs,
+        elapsedMs,
+        httpStatus: diag.httpStatus ?? undefined,
+        diagnostics: diag,
+      };
+    }
 
     return {
-      ok: false,
-      statusText: `${baseMsg}${extraSuffix}`,
+      ok: true,
+      statusText: `连接与 JSON 解析正常 (${diag.provider} / ${diag.model})`,
       latencyMs: elapsedMs,
       elapsedMs,
-      httpStatus: diag.httpStatus ?? undefined,
+      httpStatus: diag.httpStatus ?? 200,
       diagnostics: diag,
     };
+  } finally {
+    isolatedNonRetrievalTasks.delete(taskRecord);
+    cleanupTestCtrl();
   }
-
-  return {
-    ok: true,
-    statusText: `连接与 JSON 解析正常 (${diag.provider} / ${diag.model})`,
-    latencyMs: elapsedMs,
-    elapsedMs,
-    httpStatus: diag.httpStatus ?? 200,
-    diagnostics: diag,
-  };
 }

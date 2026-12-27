@@ -1,24 +1,22 @@
 // @ts-check
 /**
- * ST-SmartRetriever 双模数据源层 (dataSources.js)
+ * ST-SmartRetriever v1.5.1 双模数据源层 (dataSources.js)
  * 支持现有世界书（Lorebook）与独立 Markdown/TXT 文档同时启用并汇总，输出不可变 StandardEntry[]。
  *
- * 严格遵循 TECH_SPEC_v1.2 §4.1：
- * 1. 世界书发送前强制过滤：
- *    - 排除已禁用词条（基准字段名为 entry.disable，兼容 entry.disabled）
- *    - 可选仅读取非蓝灯（entry.constant !== true）非常驻词条
- *    - 按宿主差异处理角色、标签、人设与生成类型限制（TT 角色条件为对象，ST 为数组）；
- *      遇到无法识别的限制默认排除（fail-closed），并统计 skippedRestrictedCount
- *    - 若任一已勾选的世界书读取失败，立即跳过本次检索并标记 source_unavailable
- * 2. Markdown / TXT 文档：
- *    - 在导入时完成拆分与字符数预统计（二级/三级标题、忽略代码围栏、保留首标题前导言、无标题整篇保留、重名标题追加序号）
- *    - 经 storage.js 持久化至 TT api.extension.store 或 ST IndexedDB，编辑/删除更新数据版本号
+ * v1.5.1 安全与稳定性加固：
+ * 1. P0-01：严格对齐 SillyTavern 1.20.1（character/tag/persona + excluded/required/oneOf）与
+ *    TauriTavern v2.5.1（文件名去扩展名 + 原始标签 ID，角色与标签分开独立判断），未知/无法核实一律 fail-closed
+ * 2. P0-04：文件与粘贴共用导入前校验（拒绝服务账号 JSON、PEM 私钥、二进制、过大或纯空白内容），
+ *    且导言/无标题段落均采用中性临时编号，绝不泄露原始文件名
+ * 3. P1-04：严格校验持久化 Markdown 文档的 docId、version、chunkCount 与块完整性，不符即整轮 source_unavailable
+ * 4. P1-05：世界书词条无标题/无关键词时使用中性临时编号兜底，绝不带书名或 UID
+ * 5. P2-12：将 AbortSignal 纳入世界书与文档异步读取外层竞争，停止生成时立即释放等待
  */
 
 import { hashStringFNV1a, mutateConfig } from './config.js';
 import {
   getActiveFilterIdentities,
-  getHostAccountHandle,
+  getHostAccountScope,
   readHostLorebook,
 } from './hostAdapter.js';
 import {
@@ -28,6 +26,8 @@ import {
   writeMarkdownDocumentRaw,
 } from './storage.js';
 import { countUnicodeChars } from './strategies/baseStrategy.js';
+
+export const MAX_MARKDOWN_IMPORT_BYTES = 5 * 1024 * 1024; // 5 MiB
 
 /** @type {ReadonlyArray<{ key: string; title: string; content: string; tags: string[] }>} */
 const STAGE1_MOCK_RAW_ENTRIES = Object.freeze([
@@ -88,6 +88,41 @@ export function abortableDelay(ms, signal) {
 }
 
 /**
+ * 将不支持原生 AbortSignal 的宿主异步读取包裹为可立即中止的 Promise（P2-12）
+ * 迟到的原 Promise 解决或拒绝会被静默吸收，不会产生未捕获异常。
+ *
+ * @template T
+ * @param {Promise<T>} targetPromise
+ * @param {AbortSignal} [signal]
+ * @returns {Promise<T>}
+ */
+export function raceWithAbortSignal(targetPromise, signal) {
+  if (!signal) {
+    return targetPromise;
+  }
+  if (signal.aborted) {
+    targetPromise.catch(() => {});
+    return Promise.reject(new DOMException('Aborted', 'AbortError'));
+  }
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      reject(new DOMException('Aborted', 'AbortError'));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    targetPromise.then(
+      (val) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(val);
+      },
+      (err) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(err);
+      },
+    );
+  });
+}
+
+/**
  * 格式化本轮临时短 ID（如 E001, E002）
  * @param {number} index 0-based
  * @returns {string}
@@ -97,24 +132,147 @@ export function formatShortEntryId(index) {
 }
 
 /**
- * 按 TECH_SPEC §4.1 规则拆分 Markdown / TXT 文档（导入期预拆分）
+ * 共享文档导入前安全校验（覆盖文件上传与文本粘贴 P0-04）：
+ * - 拒绝纯空白内容、超大内容、二进制/NUL 内容
+ * - 强制拒绝服务账号 JSON 结构与 PEM 私钥块（无视扩展名与 MIME）
+ *
+ * @param {string} rawText
+ * @param {{ sizeBytes?: number }} [meta]
+ * @returns {{ ok: true } | { ok: false; reason: string; userMessage: string }}
+ */
+export function validateMarkdownDocImportInput(rawText, meta = {}) {
+  if (typeof meta.sizeBytes === 'number' && meta.sizeBytes > MAX_MARKDOWN_IMPORT_BYTES) {
+    return {
+      ok: false,
+      reason: 'file_too_large',
+      userMessage: '文档大小超过 5 MB 限制，请拆分后再导入。',
+    };
+  }
+  if (typeof rawText !== 'string') {
+    return {
+      ok: false,
+      reason: 'empty_document',
+      userMessage: '文档内容无效或为空。',
+    };
+  }
+  const byteLen =
+    typeof TextEncoder !== 'undefined'
+      ? new TextEncoder().encode(rawText).byteLength
+      : rawText.length * 2;
+  if (byteLen > MAX_MARKDOWN_IMPORT_BYTES) {
+    return {
+      ok: false,
+      reason: 'file_too_large',
+      userMessage: '文档大小超过 5 MB 限制，请拆分后再导入。',
+    };
+  }
+
+  // 1. 二进制内容检测：包含 NUL 字节或异常比例不可打印控制字符
+  if (rawText.includes('\u0000')) {
+    return {
+      ok: false,
+      reason: 'binary_content_rejected',
+      userMessage: '检测到二进制文件内容，文档入口仅接受纯文本设定文件。',
+    };
+  }
+  const sampleLen = Math.min(rawText.length, 4096);
+  let ctrlCount = 0;
+  for (let i = 0; i < sampleLen; i += 1) {
+    const code = rawText.charCodeAt(i);
+    if ((code < 0x20 && code !== 0x09 && code !== 0x0a && code !== 0x0d) || code === 0x7f) {
+      ctrlCount += 1;
+    }
+  }
+  if (sampleLen > 0 && ctrlCount / sampleLen > 0.08) {
+    return {
+      ok: false,
+      reason: 'binary_content_rejected',
+      userMessage: '检测到非纯文本/二进制内容，已拒绝导入。',
+    };
+  }
+
+  const trimmed = rawText.trim();
+  if (!trimmed) {
+    return {
+      ok: false,
+      reason: 'empty_document',
+      userMessage: '文档内容为空，未导入。',
+    };
+  }
+
+  // 2. PEM 私钥块强制拒绝
+  if (/-----BEGIN\s+(?:[A-Z0-9 ]+\s+)?PRIVATE KEY-----/i.test(trimmed)) {
+    return {
+      ok: false,
+      reason: 'credential_content_rejected',
+      userMessage: '检测到私钥凭证内容，已拒绝导入设定文档库（请移步 Vertex AI 凭证入口）。',
+    };
+  }
+
+  // 3. 服务账号 JSON 结构强制拒绝（先做精确 JSON 解析，再做容错特征兜底）
+  if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        const isServiceAccount =
+          parsed.type === 'service_account' ||
+          (typeof parsed.private_key === 'string' &&
+            (typeof parsed.client_email === 'string' ||
+              typeof parsed.project_id === 'string' ||
+              typeof parsed.private_key_id === 'string'));
+        if (isServiceAccount) {
+          return {
+            ok: false,
+            reason: 'credential_content_rejected',
+            userMessage: '检测到 Google 服务账号凭证 JSON，已拒绝导入设定文档库（请改从 Vertex AI 凭证入口导入）。',
+          };
+        }
+      }
+    } catch {
+      // 非完整 JSON 时继续检查下方凭证特征模式
+    }
+  }
+
+  const hasSaType = /"type"\s*:\s*"service_account"/i.test(trimmed);
+  const hasSaFields =
+    /"private_key"\s*:/i.test(trimmed) &&
+    (/"client_email"\s*:/i.test(trimmed) || /"project_id"\s*:/i.test(trimmed));
+  if (hasSaType && (hasSaFields || /"client_email"\s*:/i.test(trimmed) || /"private_key"\s*:/i.test(trimmed))) {
+    return {
+      ok: false,
+      reason: 'credential_content_rejected',
+      userMessage: '检测到服务账号 JSON 凭证特征，已拒绝导入设定文档库。',
+    };
+  }
+  if (hasSaFields) {
+    return {
+      ok: false,
+      reason: 'credential_content_rejected',
+      userMessage: '检测到服务账号私钥字段特征，已拒绝导入设定文档库。',
+    };
+  }
+
+  return { ok: true };
+}
+
+/**
+ * 拆分 Markdown / TXT 文档（导入期预拆分）
  * - 按二级/三级标题 (`## ` / `### `) 拆分
  * - 忽略代码围栏 (``` 或 ~~~) 内的伪标题
- * - 首个标题前的正文单独保留为一条
- * - 无标题纯文本整篇作为一条
+ * - 首个标题前的正文单独保留为一条，使用中性标题（绝不包含原始文件名 P0-04）
+ * - 无标题纯文本整篇作为一条，使用中性标题（绝不包含原始文件名 P0-04）
  * - 重名标题按位置追加序号区分
  *
- * @param {string} docName
+ * @param {string} _docName 仅保留签名兼容，绝不写入任何词条标题
  * @param {string} rawText
  * @returns {Array<{ title: string; content: string }>}
  */
-export function splitMarkdownContent(docName, rawText) {
+export function splitMarkdownContent(_docName, rawText) {
   const normalized = String(rawText ?? '').replace(/\r\n?/g, '\n').trim();
   if (!normalized) {
     return [];
   }
 
-  const baseTitle = (docName || '未命名文档').replace(/\.(md|txt)$/i, '').trim() || '未命名文档';
   const lines = normalized.split('\n');
 
   /** @type {Array<{ rawTitle: string; bodyLines: string[] }>} */
@@ -147,7 +305,7 @@ export function splitMarkdownContent(docName, rawText) {
         const prevText = currentLines.join('\n').trim();
         if (currentTitle || prevText) {
           rawSections.push({
-            rawTitle: currentTitle || `${baseTitle}（导言）`,
+            rawTitle: currentTitle || '导言',
             bodyLines: [...currentLines],
           });
         }
@@ -163,7 +321,7 @@ export function splitMarkdownContent(docName, rawText) {
   const tailText = currentLines.join('\n').trim();
   if (currentTitle || tailText) {
     rawSections.push({
-      rawTitle: currentTitle || baseTitle,
+      rawTitle: currentTitle || '片段 1',
       bodyLines: currentLines,
     });
   }
@@ -206,17 +364,24 @@ function generateSafeDocId() {
 }
 
 /**
- * 导入（上传或粘贴）Markdown / TXT 文档，在导入期完成拆分、字符预统计与持久化 (§4.1.2)
+ * 导入（上传或粘贴）Markdown / TXT 文档，在导入期完成安全校验、拆分、字符预统计与持久化
  *
- * @param {{ name: string; rawText: string; existingDocId?: string }} input
+ * @param {{ name: string; rawText: string; sizeBytes?: number; existingDocId?: string }} input
  * @param {() => any} getContextFn
- * @returns {Promise<{ ok: true; meta: Record<string, any> } | { ok: false; reason: string }>}
+ * @returns {Promise<{ ok: true; meta: Record<string, any> } | { ok: false; reason: string; userMessage?: string }>}
  */
 export async function importAndPersistMarkdownDoc(input, getContextFn) {
+  const preCheck = validateMarkdownDocImportInput(input?.rawText, {
+    sizeBytes: input?.sizeBytes,
+  });
+  if (!preCheck.ok) {
+    return preCheck;
+  }
+
   const cleanName = String(input.name || '未命名设定.md').trim() || '未命名设定.md';
   const chunksRaw = splitMarkdownContent(cleanName, input.rawText);
   if (chunksRaw.length === 0) {
-    return { ok: false, reason: 'empty_document' };
+    return { ok: false, reason: 'empty_document', userMessage: '文档内容为空，未导入。' };
   }
 
   const docId =
@@ -239,7 +404,7 @@ export async function importAndPersistMarkdownDoc(input, getContextFn) {
   });
 
   const docVersion = hashStringFNV1a(
-    `${cleanName}|${preparedChunks.map((c) => `${c.chunkIdx}:${c.version}`).join(',')}`,
+    `${docId}|${preparedChunks.map((c) => `${c.chunkIdx}:${c.version}`).join(',')}`,
   );
   const updatedAt = new Date().toISOString();
 
@@ -254,7 +419,7 @@ export async function importAndPersistMarkdownDoc(input, getContextFn) {
 
   return runSerialDocTask(docId, async () => {
     const ctx = typeof getContextFn === 'function' ? getContextFn() : null;
-    const accountHandle = getHostAccountHandle(ctx);
+    const scope = getHostAccountScope(ctx);
 
     await writeMarkdownDocumentRaw(
       docId,
@@ -262,7 +427,7 @@ export async function importAndPersistMarkdownDoc(input, getContextFn) {
         ...meta,
         chunks: preparedChunks,
       },
-      { accountHandle },
+      { accountHandle: scope.handle, accountConfirmed: scope.confirmed },
     );
 
     mutateConfig(
@@ -282,7 +447,7 @@ export async function importAndPersistMarkdownDoc(input, getContextFn) {
 }
 
 /**
- * 删除已导入的 Markdown / TXT 文档并清理持久化存储与版本号 (§4.1.2)
+ * 删除已导入的 Markdown / TXT 文档并清理持久化存储与版本号
  *
  * @param {string} docId
  * @param {() => any} getContextFn
@@ -292,9 +457,12 @@ export async function removePersistedMarkdownDoc(docId, getContextFn) {
   if (!docId) return;
   await runSerialDocTask(docId, async () => {
     const ctx = typeof getContextFn === 'function' ? getContextFn() : null;
-    const accountHandle = getHostAccountHandle(ctx);
+    const scope = getHostAccountScope(ctx);
 
-    await deleteMarkdownDocumentRaw(docId, { accountHandle });
+    await deleteMarkdownDocumentRaw(docId, {
+      accountHandle: scope.handle,
+      accountConfirmed: scope.confirmed,
+    });
 
     mutateConfig(
       getContextFn,
@@ -311,44 +479,107 @@ export async function removePersistedMarkdownDoc(docId, getContextFn) {
 }
 
 /**
- * 检查字符串数组条件是否全部为合法字符串，并在给定身份集合上求值
+ * 检查字符串数组条件是否全部为合法字符串，并在给定精确身份集合上求值
  * @param {any[]} arr
  * @param {ReadonlySet<string>} activeTokens
  * @returns {{ recognized: true; matched: boolean } | { recognized: false }}
  */
-function matchIdentityTokenList(arr, activeTokens) {
+function matchExactStringList(arr, activeTokens) {
   let matched = false;
   for (const item of arr) {
-    if (typeof item === 'string') {
-      const trimmed = item.trim();
-      if (!trimmed) continue;
-      if (activeTokens.has(trimmed) || activeTokens.has(trimmed.toLowerCase())) {
-        matched = true;
-      }
-    } else if (item && typeof item === 'object' && !Array.isArray(item)) {
-      // 兼容部分对象元素 { name?: string, avatar?: string }
-      const candidateName = typeof item.name === 'string' ? item.name.trim() : '';
-      const candidateAvatar = typeof item.avatar === 'string' ? item.avatar.trim() : '';
-      if (!candidateName && !candidateAvatar) {
-        return { recognized: false };
-      }
-      if (
-        (candidateName && (activeTokens.has(candidateName) || activeTokens.has(candidateName.toLowerCase()))) ||
-        (candidateAvatar && (activeTokens.has(candidateAvatar) || activeTokens.has(candidateAvatar.toLowerCase())))
-      ) {
-        matched = true;
-      }
-    } else {
+    if (typeof item !== 'string') {
       return { recognized: false };
+    }
+    const trimmed = item.trim();
+    if (!trimmed) continue;
+    if (activeTokens.has(trimmed)) {
+      matched = true;
     }
   }
   return { recognized: true, matched };
 }
 
 /**
- * 评估单条世界书词条的角色、标签、人设与生成类型限制 (§4.1.1)
- * - 兼容 TauriTavern（characterFilter 为对象 { isExclude, names, tags }）与 SillyTavern（数组或对象形态）
- * - 遇到任何无法识别或当前无法核实的限制条件，默认返回 { allowed: false, reason: 'unrecognized_or_restricted' }（fail-closed）
+ * 评估 SillyTavern 1.20.1 结构化 characterFilter 规则数组：
+ * 元素形态：{ type: 'character' | 'tag' | 'persona', name: string, state: 'excluded' | 'required' | 'oneOf' }
+ *
+ * 规则（v1.5.1 P0-01）：
+ * 1. 分别独立匹配角色文件名、标签 ID、人设头像 ID
+ * 2. 任意规则字段不合法或对应当前宿主身份无法确认时，立即保守拒绝（fail-closed）
+ * 3. 命中任意 excluded 立即拒绝；所有 required 必须全部满足；存在 oneOf 时至少命中一项
+ *
+ * @param {any[]} rules
+ * @param {ReturnType<typeof getActiveFilterIdentities>} identities
+ * @returns {{ allowed: boolean; restrictedSkip: boolean }}
+ */
+function evaluateSillyTavernStructuredRules(rules, identities) {
+  let hasOneOf = false;
+  let matchedOneOf = false;
+  let allRequiredMatched = true;
+
+  for (const rule of rules) {
+    if (!rule || typeof rule !== 'object' || Array.isArray(rule)) {
+      return { allowed: false, restrictedSkip: true };
+    }
+    const ruleType = typeof rule.type === 'string' ? rule.type.trim() : '';
+    const ruleState = typeof rule.state === 'string' ? rule.state.trim() : '';
+    const ruleName = typeof rule.name === 'string' ? rule.name.trim() : '';
+
+    if (
+      !ruleName ||
+      !['character', 'tag', 'persona'].includes(ruleType) ||
+      !['excluded', 'required', 'oneOf'].includes(ruleState)
+    ) {
+      return { allowed: false, restrictedSkip: true };
+    }
+
+    let matched = false;
+    if (ruleType === 'character') {
+      if (identities.characterFileTokens.size === 0) {
+        return { allowed: false, restrictedSkip: true };
+      }
+      matched = identities.characterFileTokens.has(ruleName);
+    } else if (ruleType === 'tag') {
+      if (identities.characterTagIds === null) {
+        return { allowed: false, restrictedSkip: true };
+      }
+      matched = identities.characterTagIds.has(ruleName);
+    } else if (ruleType === 'persona') {
+      if (identities.personaIds.size === 0) {
+        return { allowed: false, restrictedSkip: true };
+      }
+      matched = identities.personaIds.has(ruleName);
+    }
+
+    if (ruleState === 'excluded') {
+      if (matched) {
+        return { allowed: false, restrictedSkip: true };
+      }
+    } else if (ruleState === 'required') {
+      if (!matched) {
+        allRequiredMatched = false;
+      }
+    } else if (ruleState === 'oneOf') {
+      hasOneOf = true;
+      if (matched) {
+        matchedOneOf = true;
+      }
+    }
+  }
+
+  if (!allRequiredMatched) {
+    return { allowed: false, restrictedSkip: true };
+  }
+  if (hasOneOf && !matchedOneOf) {
+    return { allowed: false, restrictedSkip: true };
+  }
+  return { allowed: true, restrictedSkip: false };
+}
+
+/**
+ * 评估单条世界书词条的角色、标签、人设与生成类型限制 (v1.5.1 P0-01)
+ * - 严格对齐 SillyTavern 1.20.1 与 TauriTavern v2.5.1
+ * - 遇到任何无法识别或当前无法核实的限制条件，一律 fail-closed 并计入跳过统计
  *
  * @param {Record<string, any>} entry
  * @param {{
@@ -358,6 +589,8 @@ function matchIdentityTokenList(arr, activeTokens) {
  * @returns {{ allowed: boolean; restrictedSkip: boolean }}
  */
 export function evaluateLorebookEntryRestrictions(entry, filterCtx) {
+  const { identities } = filterCtx;
+
   // 0. 未知顶层自定义限制字段防御（若存在非空的未知限制结构则保守排除）
   for (const unknownKey of ['conditions', 'restrictions', 'customFilter']) {
     const val = entry[unknownKey];
@@ -385,28 +618,37 @@ export function evaluateLorebookEntryRestrictions(entry, filterCtx) {
     }
   }
 
-  // 2. 角色与标签限制（TT 对象形态 vs ST 数组/对象形态）
+  // 2. 角色、标签与人设限制（ST 1.20.1 结构化数组 vs TT v2.5.1 对象 vs 旧版字符串数组）
   const cf = entry.characterFilter ?? entry.characters;
   if (cf !== undefined && cf !== null) {
     if (Array.isArray(cf)) {
-      // ST 数组形态：characterFilter: ['Alice', 'Bob']
       const nonEmpty = cf.filter((x) => !(typeof x === 'string' && !x.trim()));
       if (nonEmpty.length > 0) {
-        if (filterCtx.identities.characterTokens.size === 0) {
-          return { allowed: false, restrictedSkip: true };
-        }
-        const check = matchIdentityTokenList(nonEmpty, filterCtx.identities.characterTokens);
-        if (!check.recognized) {
-          return { allowed: false, restrictedSkip: true };
-        }
-        const isExclude = Boolean(entry.characterFilterExclude ?? entry.excludeCharacters ?? false);
-        const pass = isExclude ? !check.matched : check.matched;
-        if (!pass) {
-          return { allowed: false, restrictedSkip: true };
+        const hasObjects = nonEmpty.some((x) => x && typeof x === 'object');
+        if (hasObjects) {
+          // SillyTavern 1.20.1 结构化规则数组：[{ type, name, state }, ...]
+          const stRes = evaluateSillyTavernStructuredRules(nonEmpty, identities);
+          if (!stRes.allowed) {
+            return stRes;
+          }
+        } else {
+          // 传统纯字符串角色文件名数组
+          if (identities.characterFileTokens.size === 0) {
+            return { allowed: false, restrictedSkip: true };
+          }
+          const check = matchExactStringList(nonEmpty, identities.characterFileTokens);
+          if (!check.recognized) {
+            return { allowed: false, restrictedSkip: true };
+          }
+          const isExclude = Boolean(entry.characterFilterExclude ?? entry.excludeCharacters ?? false);
+          const pass = isExclude ? !check.matched : check.matched;
+          if (!pass) {
+            return { allowed: false, restrictedSkip: true };
+          }
         }
       }
     } else if (typeof cf === 'object') {
-      // TT / ST 对象形态：{ isExclude: boolean, names: [...], tags: [...] }
+      // TauriTavern v2.5.1 对象形态：{ isExclude: boolean, names: string[], tags: string[] }
       const allowedKeys = new Set(['isExclude', 'names', 'tags']);
       for (const k of Object.keys(cf)) {
         if (!allowedKeys.has(k) && cf[k] !== undefined && cf[k] !== null) {
@@ -424,53 +666,67 @@ export function evaluateLorebookEntryRestrictions(entry, filterCtx) {
       const activeTags = tagsArr.filter((x) => !(typeof x === 'string' && !x.trim()));
 
       if (activeNames.length > 0 || activeTags.length > 0) {
-        let matchedAny = false;
+        const hasNames = activeNames.length > 0;
+        const hasTags = activeTags.length > 0;
+        let nameMatched = false;
+        let tagMatched = false;
 
-        if (activeNames.length > 0) {
-          if (filterCtx.identities.characterTokens.size === 0) {
+        if (hasNames) {
+          if (!identities.characterStem && !identities.characterAvatar) {
             return { allowed: false, restrictedSkip: true };
           }
-          const nameCheck = matchIdentityTokenList(activeNames, filterCtx.identities.characterTokens);
+          const stemTokens = new Set();
+          if (identities.characterStem) stemTokens.add(identities.characterStem);
+          if (identities.characterAvatar) stemTokens.add(identities.characterAvatar);
+          const nameCheck = matchExactStringList(activeNames, stemTokens);
           if (!nameCheck.recognized) {
             return { allowed: false, restrictedSkip: true };
           }
-          if (nameCheck.matched) matchedAny = true;
+          nameMatched = nameCheck.matched;
         }
 
-        if (activeTags.length > 0) {
-          // 若宿主上下文未暴露角色标签映射，无法核实标签限制，保守排除
-          if (!filterCtx.identities.characterTags) {
+        if (hasTags) {
+          if (identities.characterTagIds === null) {
             return { allowed: false, restrictedSkip: true };
           }
-          const tagCheck = matchIdentityTokenList(activeTags, filterCtx.identities.characterTags);
+          const tagCheck = matchExactStringList(activeTags, identities.characterTagIds);
           if (!tagCheck.recognized) {
             return { allowed: false, restrictedSkip: true };
           }
-          if (tagCheck.matched) matchedAny = true;
+          tagMatched = tagCheck.matched;
         }
 
         const isExclude = Boolean(cf.isExclude);
-        const pass = isExclude ? !matchedAny : matchedAny;
-        if (!pass) {
-          return { allowed: false, restrictedSkip: true };
+        if (isExclude) {
+          // 排除模式：角色或标签任一命中即排除
+          if ((hasNames && nameMatched) || (hasTags && tagMatched)) {
+            return { allowed: false, restrictedSkip: true };
+          }
+        } else {
+          // 允许模式：角色与标签两项条件分开独立判断，所有非空条件均须满足
+          if (hasNames && !nameMatched) {
+            return { allowed: false, restrictedSkip: true };
+          }
+          if (hasTags && !tagMatched) {
+            return { allowed: false, restrictedSkip: true };
+          }
         }
       }
     } else {
-      // 非数组亦非对象的未知 characterFilter 形态
       return { allowed: false, restrictedSkip: true };
     }
   }
 
-  // 3. 人设（Persona）限制（兼容数组与对象形态）
+  // 3. 独立人设（Persona）限制（兼容数组与对象形态）
   const pf = entry.personaFilter ?? entry.personas;
   if (pf !== undefined && pf !== null) {
     if (Array.isArray(pf)) {
       const nonEmpty = pf.filter((x) => !(typeof x === 'string' && !x.trim()));
       if (nonEmpty.length > 0) {
-        if (filterCtx.identities.personaTokens.size === 0) {
+        if (identities.personaIds.size === 0) {
           return { allowed: false, restrictedSkip: true };
         }
-        const check = matchIdentityTokenList(nonEmpty, filterCtx.identities.personaTokens);
+        const check = matchExactStringList(nonEmpty, identities.personaIds);
         if (!check.recognized) {
           return { allowed: false, restrictedSkip: true };
         }
@@ -493,10 +749,10 @@ export function evaluateLorebookEntryRestrictions(entry, filterCtx) {
       }
       const nonEmpty = list.filter((x) => !(typeof x === 'string' && !x.trim()));
       if (nonEmpty.length > 0) {
-        if (filterCtx.identities.personaTokens.size === 0) {
+        if (identities.personaIds.size === 0) {
           return { allowed: false, restrictedSkip: true };
         }
-        const check = matchIdentityTokenList(nonEmpty, filterCtx.identities.personaTokens);
+        const check = matchExactStringList(nonEmpty, identities.personaIds);
         if (!check.recognized) {
           return { allowed: false, restrictedSkip: true };
         }
@@ -515,7 +771,31 @@ export function evaluateLorebookEntryRestrictions(entry, filterCtx) {
 }
 
 /**
- * 计算全体有效候选集指纹（涵盖成员、顺序、标题与正文版本），用于 §4.3 检索缓存严格核验
+ * 清洗旧版持久化文档中可能自动生成的含文件名标题，替换为中性临时编号 (P0-04)
+ * @param {string} rawTitle
+ * @param {string} docName
+ * @param {number} chunkIdx
+ * @returns {string}
+ */
+function sanitizeDocumentChunkTitle(rawTitle, docName, chunkIdx) {
+  const cleanTitle = typeof rawTitle === 'string' ? rawTitle.trim() : '';
+  if (!cleanTitle) {
+    return `片段 ${chunkIdx + 1}`;
+  }
+  const cleanDocName = typeof docName === 'string' ? docName.trim() : '';
+  const stem = cleanDocName.replace(/\.(md|txt)$/i, '').trim();
+  if (
+    cleanDocName &&
+    (cleanTitle === cleanDocName ||
+      (stem && (cleanTitle === stem || cleanTitle === `${stem}（导言）` || cleanTitle === `${stem}(导言)`)))
+  ) {
+    return cleanTitle.includes('导言') ? '导言' : `片段 ${chunkIdx + 1}`;
+  }
+  return cleanTitle;
+}
+
+/**
+ * 计算全体有效候选集指纹（涵盖成员、顺序、标题与正文版本），用于检索缓存严格核验
  * @param {ReadonlyArray<Readonly<import('./strategies/baseStrategy.js').StandardEntry>>} entries
  * @returns {string}
  */
@@ -595,15 +875,22 @@ export async function loadCandidateEntries(config, turnMeta, options) {
   /** @type {Array<Omit<import('./strategies/baseStrategy.js').StandardEntry, 'id'>>} */
   const collected = [];
 
-  // 1. 读取并强制过滤所有已勾选的世界书 (§4.1.1)
+  // 1. 读取并强制过滤所有已勾选的世界书（带 AbortSignal 竞争，停止时立即释放 P2-12）
   for (const rawName of selectedBooks) {
     if (options.signal.aborted) {
       return { ok: false, reason: 'aborted' };
     }
     const bookName = rawName.trim();
-    const bookData = await readHostLorebook(bookName);
+    let bookData = null;
+    try {
+      bookData = await raceWithAbortSignal(readHostLorebook(bookName), options.signal);
+    } catch {
+      return { ok: false, reason: options.signal.aborted ? 'aborted' : 'source_unavailable' };
+    }
+    if (options.signal.aborted) {
+      return { ok: false, reason: 'aborted' };
+    }
 
-    // 若任一已勾选的世界书读取失败，跳过本次检索并标记 source_unavailable，绝不把局部结果当完整筛选
     if (!bookData || !bookData.entries || typeof bookData.entries !== 'object') {
       return { ok: false, reason: 'source_unavailable' };
     }
@@ -613,7 +900,6 @@ export async function loadCandidateEntries(config, turnMeta, options) {
       entry: val,
     }));
 
-    // 按 uid / dictKey 确定性排序，保证候选集顺序跨轮次稳定
     rawEntries.sort((a, b) => {
       const uidA = Number(a.entry?.uid ?? a.dictKey);
       const uidB = Number(b.entry?.uid ?? b.dictKey);
@@ -626,17 +912,14 @@ export async function loadCandidateEntries(config, turnMeta, options) {
     for (const { dictKey, entry } of rawEntries) {
       if (!entry || typeof entry !== 'object') continue;
 
-      // 强制排除已禁用词条（注意基准版本字段名为 entry.disable）
       if (entry.disable === true || entry.disabled === true) {
         continue;
       }
 
-      // 非蓝灯过滤：开启时排除常驻蓝灯词条 (entry.constant === true)
       if (nonConstantOnly && entry.constant === true) {
         continue;
       }
 
-      // 角色、标签、人设与生成类型限制过滤（含未知限制默认排除与跳过计数）
       const restrictionRes = evaluateLorebookEntryRestrictions(entry, {
         normalizedType: turnMeta.normalizedType,
         identities,
@@ -662,9 +945,10 @@ export async function loadCandidateEntries(config, turnMeta, options) {
         : [];
       const tags = Array.from(new Set([...primaryKeys, ...secondaryKeys]));
 
+      // P1-05：词条无标题/注释且无关键词时，使用中性临时编号兜底，绝不带书名或 UID
       const commentTitle = typeof entry.comment === 'string' ? entry.comment.trim() : '';
       const fallbackKeyTitle = primaryKeys.slice(0, 3).join(', ');
-      const title = commentTitle || fallbackKeyTitle || `${bookName} #${uid}`;
+      const title = commentTitle || fallbackKeyTitle || formatShortEntryId(collected.length);
 
       const sourceKey = `lb:${bookName}:${uid}`;
       const version = hashStringFNV1a(`${title}\0${content}`);
@@ -680,8 +964,8 @@ export async function loadCandidateEntries(config, turnMeta, options) {
     }
   }
 
-  // 2. 读取持久化 Markdown / TXT 文档拆分词条 (§4.1.2)
-  const accountHandle = getHostAccountHandle(turnMeta.ctx);
+  // 2. 读取持久化 Markdown / TXT 文档并严格校验 docId / version / chunkCount / 块完整性 (P1-04 & P2-12)
+  const scope = getHostAccountScope(turnMeta.ctx);
   for (const docMeta of mdMetas) {
     if (options.signal.aborted) {
       return { ok: false, reason: 'aborted' };
@@ -689,36 +973,93 @@ export async function loadCandidateEntries(config, turnMeta, options) {
 
     let docRecord = null;
     try {
-      docRecord = await loadMarkdownDocument(docMeta.docId, { accountHandle });
+      docRecord = await raceWithAbortSignal(
+        loadMarkdownDocument(docMeta.docId, {
+          accountHandle: scope.handle,
+          accountConfirmed: scope.confirmed,
+          expectedVersion: typeof docMeta.version === 'string' ? docMeta.version : undefined,
+        }),
+        options.signal,
+      );
     } catch {
+      return { ok: false, reason: options.signal.aborted ? 'aborted' : 'source_unavailable' };
+    }
+    if (options.signal.aborted) {
+      return { ok: false, reason: 'aborted' };
+    }
+
+    // 严格校验文档元数据与持久化载荷一致性（用例 33）
+    if (!docRecord || typeof docRecord !== 'object') {
+      return { ok: false, reason: 'source_unavailable' };
+    }
+    if (docRecord.docId !== docMeta.docId) {
+      return { ok: false, reason: 'source_unavailable' };
+    }
+    if (
+      typeof docMeta.version !== 'string' ||
+      !docMeta.version ||
+      docRecord.version !== docMeta.version
+    ) {
+      return { ok: false, reason: 'source_unavailable' };
+    }
+    const expectedCount = Number(docMeta.chunkCount);
+    if (
+      !Array.isArray(docRecord.chunks) ||
+      !Number.isInteger(expectedCount) ||
+      expectedCount <= 0 ||
+      docRecord.chunks.length !== expectedCount
+    ) {
       return { ok: false, reason: 'source_unavailable' };
     }
 
-    if (!docRecord || !Array.isArray(docRecord.chunks)) {
-      return { ok: false, reason: 'source_unavailable' };
-    }
-
+    // 校验块索引完整性（防止缺块、重复块或空块）
+    const seenChunkIndices = new Set();
+    /** @type {Array<{ chunkIdx: number; title: string; content: string; version: string }>} */
+    const validatedChunks = [];
     for (let idx = 0; idx < docRecord.chunks.length; idx += 1) {
       const chunk = docRecord.chunks[idx];
-      if (!chunk || typeof chunk.content !== 'string' || !chunk.content.trim()) {
-        continue;
+      if (!chunk || typeof chunk !== 'object') {
+        return { ok: false, reason: 'source_unavailable' };
       }
-      const chunkIdx = typeof chunk.chunkIdx === 'number' ? chunk.chunkIdx : idx;
-      const title =
-        typeof chunk.title === 'string' && chunk.title.trim()
-          ? chunk.title.trim()
-          : `${docRecord.name || docMeta.name || '文档'} #${chunkIdx + 1}`;
+      const chunkIdx = chunk.chunkIdx;
+      if (
+        !Number.isInteger(chunkIdx) ||
+        chunkIdx < 0 ||
+        chunkIdx >= expectedCount ||
+        seenChunkIndices.has(chunkIdx)
+      ) {
+        return { ok: false, reason: 'source_unavailable' };
+      }
+      if (typeof chunk.content !== 'string' || !chunk.content.trim()) {
+        return { ok: false, reason: 'source_unavailable' };
+      }
+      seenChunkIndices.add(chunkIdx);
+
+      const safeTitle = sanitizeDocumentChunkTitle(
+        chunk.title,
+        docRecord.name || docMeta.name || '',
+        chunkIdx,
+      );
       const content = chunk.content.trim();
       const version =
         typeof chunk.version === 'string' && chunk.version
           ? chunk.version
-          : hashStringFNV1a(`${title}\0${content}`);
+          : hashStringFNV1a(`${safeTitle}\0${content}`);
 
+      validatedChunks.push({ chunkIdx, title: safeTitle, content, version });
+    }
+
+    if (seenChunkIndices.size !== expectedCount) {
+      return { ok: false, reason: 'source_unavailable' };
+    }
+
+    validatedChunks.sort((a, b) => a.chunkIdx - b.chunkIdx);
+    for (const vc of validatedChunks) {
       collected.push({
-        sourceKey: `md:${docMeta.docId}:${chunkIdx}`,
-        version,
-        title,
-        content,
+        sourceKey: `md:${docMeta.docId}:${vc.chunkIdx}`,
+        version: vc.version,
+        title: vc.title,
+        content: vc.content,
         tags: Object.freeze([]),
         source: 'markdown',
       });

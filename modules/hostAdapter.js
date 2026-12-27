@@ -35,21 +35,6 @@ let cachedPromptEnums = null;
 let cachedWorldInfoModule = null;
 let worldInfoModuleAttempted = false;
 
-/** 防止 follow_main 调用酒馆 generateQuietPrompt 时触发拦截器重入或自取消 */
-let activeFollowMainQuietCalls = 0;
-
-export function beginFollowMainQuietCall() {
-  activeFollowMainQuietCalls += 1;
-}
-
-export function endFollowMainQuietCall() {
-  activeFollowMainQuietCalls = Math.max(0, activeFollowMainQuietCalls - 1);
-}
-
-export function isFollowMainQuietCallActive() {
-  return activeFollowMainQuietCalls > 0;
-}
-
 /**
  * 安全获取宿主上下文
  * @returns {any | null}
@@ -67,18 +52,34 @@ export function getHostContext() {
 }
 
 /**
+ * 获取当前宿主账户作用域及确认状态（用于 SillyTavern IndexedDB 多账户安全隔离 P2-13）
+ * @param {any} [ctx]
+ * @returns {{ handle: string; confirmed: boolean }}
+ */
+export function getHostAccountScope(ctx = getHostContext()) {
+  const g = /** @type {any} */ (globalThis);
+  const candidates = [
+    ctx?.accountStorage?.handle,
+    ctx?.currentUser?.handle,
+    ctx?.userHandle,
+    g?.currentUser?.handle,
+    g?.accountStorage?.handle,
+  ];
+  for (const raw of candidates) {
+    if (typeof raw === 'string' && raw.trim()) {
+      return { handle: raw.trim(), confirmed: true };
+    }
+  }
+  return { handle: 'default-user', confirmed: false };
+}
+
+/**
  * 获取当前宿主账户标识（用于 SillyTavern IndexedDB 多账户隔离）
  * @param {any} [ctx]
  * @returns {string}
  */
 export function getHostAccountHandle(ctx = getHostContext()) {
-  const handle =
-    ctx?.accountStorage?.handle ||
-    ctx?.currentUser?.handle ||
-    ctx?.userHandle ||
-    (/** @type {any} */ (globalThis).currentUser?.handle) ||
-    'default-user';
-  return String(handle || 'default-user');
+  return getHostAccountScope(ctx).handle;
 }
 
 /**
@@ -310,70 +311,108 @@ export async function detectNativeLorebookOverlaps(selectedBooks, ctx = getHostC
 }
 
 /**
- * 提取当前会话中用于世界书限制条件比对的角色与人设身份集合 (§4.1.1)
+ * 去除常见头像图片扩展名，获取角色文件名主干（仅用于文件标识，绝不用显示名替代）
+ * @param {string} rawAvatar
+ * @returns {string}
+ */
+function stripAvatarExtension(rawAvatar) {
+  return rawAvatar.replace(/\.(png|webp|jpg|jpeg|gif)$/i, '');
+}
+
+/**
+ * 提取当前会话中用于世界书限制条件比对的严格身份集合 (v1.5.1 P0-01)
+ * - 角色：严格基于 activeChar.avatar 文件名及其去扩展名主干，绝不用角色显示名替代
+ * - 标签：严格使用宿主 tagMap 中的原始标签 ID，不替换为显示名
+ * - 人设：严格使用人设头像 ID（userAvatar / persona_selected），不用显示名替代
+ *
  * @param {any} [ctx]
  * @returns {{
- *   characterTokens: ReadonlySet<string>;
- *   characterTags: ReadonlySet<string> | null;
- *   personaTokens: ReadonlySet<string>;
+ *   characterAvatar: string;
+ *   characterStem: string;
+ *   characterFileTokens: ReadonlySet<string>;
+ *   characterTagIds: ReadonlySet<string> | null;
+ *   personaIds: ReadonlySet<string>;
  * }}
  */
 export function getActiveFilterIdentities(ctx = getHostContext()) {
   /** @type {Set<string>} */
-  const characterTokens = new Set();
+  const characterFileTokens = new Set();
   /** @type {Set<string>} */
-  const personaTokens = new Set();
-
-  const addIdentityToken = (/** @type {Set<string>} */ target, /** @type {any} */ val) => {
-    if (typeof val !== 'string') return;
-    const clean = val.trim();
-    if (!clean) return;
-    target.add(clean);
-    target.add(clean.toLowerCase());
-    if (clean.toLowerCase().endsWith('.png')) {
-      const stem = clean.slice(0, -4);
-      if (stem) {
-        target.add(stem);
-        target.add(stem.toLowerCase());
-      }
-    }
-  };
+  const personaIds = new Set();
 
   const activeChar =
     ctx?.characterId !== undefined && ctx?.characterId !== null
       ? ctx?.characters?.[ctx.characterId]
       : null;
 
-  addIdentityToken(characterTokens, activeChar?.avatar);
-  addIdentityToken(characterTokens, activeChar?.name);
-  addIdentityToken(characterTokens, ctx?.name2);
+  const characterAvatar =
+    typeof activeChar?.avatar === 'string' && activeChar.avatar.trim()
+      ? activeChar.avatar.trim()
+      : '';
+  const characterStem = characterAvatar ? stripAvatarExtension(characterAvatar) : '';
 
-  // 解析角色标签（若宿主上下文提供 tags 与 tagMap）
+  if (characterAvatar) {
+    characterFileTokens.add(characterAvatar);
+    if (characterStem) {
+      characterFileTokens.add(characterStem);
+    }
+  }
+
+  // 解析角色标签 ID（严格使用 tagMap 中的原始标签 ID，绝不替换为显示名）
   /** @type {Set<string> | null} */
-  let characterTags = null;
-  if (activeChar?.avatar && Array.isArray(ctx?.tags) && ctx?.tagMap && typeof ctx.tagMap === 'object') {
-    characterTags = new Set();
-    const tagIds = ctx.tagMap[activeChar.avatar];
-    if (Array.isArray(tagIds)) {
-      const idSet = new Set(tagIds);
-      for (const tagObj of ctx.tags) {
-        if (tagObj && idSet.has(tagObj.id) && typeof tagObj.name === 'string' && tagObj.name.trim()) {
-          characterTags.add(tagObj.name.trim());
-          characterTags.add(tagObj.name.trim().toLowerCase());
+  let characterTagIds = null;
+  if (characterAvatar && ctx?.tagMap && typeof ctx.tagMap === 'object') {
+    characterTagIds = new Set();
+    const rawTagIds = ctx.tagMap[characterAvatar];
+    if (Array.isArray(rawTagIds)) {
+      for (const tid of rawTagIds) {
+        if (typeof tid === 'string' && tid.trim()) {
+          characterTagIds.add(tid.trim());
+        } else if (typeof tid === 'number' && Number.isFinite(tid)) {
+          characterTagIds.add(String(tid));
         }
       }
     }
   }
 
-  addIdentityToken(personaTokens, ctx?.name1);
-  addIdentityToken(personaTokens, ctx?.userAvatar);
-  addIdentityToken(personaTokens, ctx?.powerUserSettings?.persona_selected);
+  // 解析人设头像 ID（严格基于 userAvatar 与 persona_selected，不使用 name1 显示名）
+  const personaRawCandidates = [
+    ctx?.userAvatar,
+    ctx?.powerUserSettings?.persona_selected,
+  ];
+  for (const val of personaRawCandidates) {
+    if (typeof val === 'string' && val.trim()) {
+      const clean = val.trim();
+      personaIds.add(clean);
+      const stem = stripAvatarExtension(clean);
+      if (stem && stem !== clean) {
+        personaIds.add(stem);
+      }
+    }
+  }
 
   return {
-    characterTokens,
-    characterTags,
-    personaTokens,
+    characterAvatar,
+    characterStem,
+    characterFileTokens,
+    characterTagIds,
+    personaIds,
   };
+}
+
+/**
+ * 计算当前角色/标签/人设筛选身份的确定性签名（供检查点检测身份切换 P1-04）
+ * @param {any} [ctx]
+ * @returns {string}
+ */
+export function getFilterIdentitySignature(ctx = getHostContext()) {
+  const id = getActiveFilterIdentities(ctx);
+  return JSON.stringify({
+    avatar: id.characterAvatar,
+    stem: id.characterStem,
+    tags: id.characterTagIds ? Array.from(id.characterTagIds).sort() : null,
+    personas: Array.from(id.personaIds).sort(),
+  });
 }
 
 /**
@@ -419,19 +458,22 @@ function resolveMainActiveModelName(ctx, cc, source) {
 }
 
 /**
- * 解析当前宿主内置静默生成通道（v1.5 §2.3「跟随主 API」）
+ * 解析当前宿主显式主通道连接信息（v1.5.1 P0-03「跟随主 API」）
  *
  * 严格安全约束：
- * - 严禁读取主 API 密钥或由插件前端自行拼接外部 fetch 请求！
- * - 优先透传调用酒馆内置 `generateQuietPrompt`，次选透传酒馆同源后端 `/api/backends/chat-completions/generate`，
- *   从而无痛兼容 Google Vertex AI (Service Account)、反向代理及各类特殊鉴权渠道。
+ * - 全面禁用 generateQuietPrompt（避免拼入聊天历史/附件正文及无法传递 AbortSignal）
+ * - 严禁读取主 API 密钥或向外部直连
+ * - 必须严格核验当前激活的 mainApi 为聊天补全模式（openai / chat_completion），
+ *   绝不在文本补全模式下误读遗留的 chatCompletionSettings
+ * - 仅允许通过支持显式 messages 与独立 AbortSignal 的同源后端接口
+ *   `POST /api/backends/chat-completions/generate` 透传
  *
  * @param {any} [ctx]
  * @returns {(
  *   | {
  *       available: true;
- *       canUseQuietPrompt: boolean;
- *       canUseHostBackend: boolean;
+ *       canUseHostBackend: true;
+ *       mainApi: string;
  *       source: string;
  *       activeModel: string;
  *       vertexAuthMode: string;
@@ -469,13 +511,28 @@ export function resolveFollowMainConnection(ctx = getHostContext()) {
     };
   }
 
-  const cc = ctx.chatCompletionSettings && typeof ctx.chatCompletionSettings === 'object'
-    ? ctx.chatCompletionSettings
-    : null;
-  const source = typeof cc?.chat_completion_source === 'string' ? cc.chat_completion_source.trim() : '';
-  const activeModel = resolveMainActiveModelName(ctx, cc, source);
+  // 严格核对当前激活的主 API 类型：必须是 Chat Completion（ST 中 mainApi === 'openai' 或 'chat_completion'）
+  const activeMainApi = typeof ctx.mainApi === 'string' ? ctx.mainApi.trim().toLowerCase() : '';
+  if (activeMainApi !== 'openai' && activeMainApi !== 'chat_completion') {
+    return {
+      available: false,
+      reason: 'follow_main_unsupported_main_api',
+      userMessage: FOLLOW_MAIN_NOT_CONNECTED_MESSAGE,
+    };
+  }
 
-  const canUseQuietPrompt = typeof ctx.generateQuietPrompt === 'function';
+  const cc =
+    ctx.chatCompletionSettings && typeof ctx.chatCompletionSettings === 'object'
+      ? ctx.chatCompletionSettings
+      : null;
+  const source = typeof cc?.chat_completion_source === 'string' ? cc.chat_completion_source.trim() : '';
+  if (!cc || !source) {
+    return {
+      available: false,
+      reason: 'follow_main_not_connected',
+      userMessage: FOLLOW_MAIN_NOT_CONNECTED_MESSAGE,
+    };
+  }
 
   let headers = { 'Content-Type': 'application/json' };
   let hasHostBackendBridge = false;
@@ -493,39 +550,39 @@ export function resolveFollowMainConnection(ctx = getHostContext()) {
     hasHostBackendBridge = true;
   }
 
-  const canUseHostBackend = Boolean(hasHostBackendBridge && source);
-
-  if (!canUseQuietPrompt && !canUseHostBackend) {
+  if (!hasHostBackendBridge) {
     return {
       available: false,
-      reason: 'follow_main_not_connected',
+      reason: 'follow_main_no_explicit_channel',
       userMessage: FOLLOW_MAIN_NOT_CONNECTED_MESSAGE,
     };
   }
 
-  // 若宿主处于 Chat Completion 模式但未选择任何后端来源且在线状态未确认，也提示主 API 未连接
-  if (ctx.mainApi === 'openai' && !source && !onlineStatus) {
+  const activeModel = resolveMainActiveModelName(ctx, cc, source);
+  // 对于常规官方来源，确认当前激活模型非空（custom 可允许服务端默认模型，但仍须有 custom_url 或模型）
+  const customUrl = typeof cc.custom_url === 'string' ? cc.custom_url.trim() : '';
+  if (!activeModel && !(source === 'custom' && customUrl)) {
     return {
       available: false,
-      reason: 'follow_main_not_connected',
+      reason: 'follow_main_model_unconfirmed',
       userMessage: FOLLOW_MAIN_NOT_CONNECTED_MESSAGE,
     };
   }
 
   return {
     available: true,
-    canUseQuietPrompt,
-    canUseHostBackend,
-    source: source || String(ctx.mainApi || 'main'),
+    canUseHostBackend: true,
+    mainApi: activeMainApi,
+    source,
     activeModel,
-    vertexAuthMode: typeof cc?.vertexai_auth_mode === 'string' ? cc.vertexai_auth_mode.trim() : '',
-    vertexRegion: typeof cc?.vertexai_region === 'string' ? cc.vertexai_region.trim() : '',
+    vertexAuthMode: typeof cc.vertexai_auth_mode === 'string' ? cc.vertexai_auth_mode.trim() : '',
+    vertexRegion: typeof cc.vertexai_region === 'string' ? cc.vertexai_region.trim() : '',
     vertexExpressProjectId:
-      typeof cc?.vertexai_express_project_id === 'string' ? cc.vertexai_express_project_id.trim() : '',
-    customUrl: typeof cc?.custom_url === 'string' ? cc.custom_url.trim() : '',
-    customApiFormat: typeof cc?.custom_api_format === 'string' ? cc.custom_api_format.trim() : '',
-    reverseProxy: typeof cc?.reverse_proxy === 'string' ? cc.reverse_proxy.trim() : '',
-    proxyPassword: typeof cc?.proxy_password === 'string' ? cc.proxy_password : '',
+      typeof cc.vertexai_express_project_id === 'string' ? cc.vertexai_express_project_id.trim() : '',
+    customUrl,
+    customApiFormat: typeof cc.custom_api_format === 'string' ? cc.custom_api_format.trim() : '',
+    reverseProxy: typeof cc.reverse_proxy === 'string' ? cc.reverse_proxy.trim() : '',
+    proxyPassword: typeof cc.proxy_password === 'string' ? cc.proxy_password : '',
     headers,
   };
 }
@@ -691,7 +748,21 @@ export function extractCleanVisibleText(liveMsg) {
 }
 
 /**
- * 校验拦截器入参中的目标用户消息与 getContext().chat 中的候选消息是否对应同一轮次 (§4.2)
+ * 判断消息是否携带非空时间戳
+ * @param {any} msg
+ * @returns {string}
+ */
+function normalizeSendDateToken(msg) {
+  if (!msg || msg.send_date === undefined || msg.send_date === null) {
+    return '';
+  }
+  const s = String(msg.send_date).trim();
+  return s;
+}
+
+/**
+ * 校验拦截器入参中的目标用户消息与 getContext().chat 中的候选消息是否对应同一轮次 (v1.5.1 P1-04)
+ * - 若双方均携带明确时间戳且相互冲突，立即保守拒绝（用例 36）
  * @param {any} rawUserMsg
  * @param {any} liveUserMsg
  * @returns {boolean}
@@ -704,11 +775,12 @@ function isSameUserTurnMessage(rawUserMsg, liveUserMsg) {
     return true;
   }
 
-  if (
-    rawUserMsg.send_date &&
-    liveUserMsg.send_date &&
-    String(rawUserMsg.send_date) === String(liveUserMsg.send_date)
-  ) {
+  const rawDate = normalizeSendDateToken(rawUserMsg);
+  const liveDate = normalizeSendDateToken(liveUserMsg);
+  if (rawDate && liveDate) {
+    if (rawDate !== liveDate) {
+      return false;
+    }
     return true;
   }
 
@@ -731,13 +803,82 @@ function isSameUserTurnMessage(rawUserMsg, liveUserMsg) {
 }
 
 /**
- * 检查当前实时 getContext().chat 是否仍停留在指定的 turnKey 轮次（用于多点复核）
+ * 从实时 getContext().chat 提取指定楼层对应的干净输入与参考历史快照（用于多点复核输入/历史变更 P1-04）
+ * @param {any} ctx
+ * @param {number} liveUserIdx
+ * @param {number} historyFloors
+ * @returns {{ latestInput: string; recentMessages: Array<{ role: 'user' | 'assistant'; content: string }> } | null}
+ */
+function extractLiveCleanHistorySnapshot(ctx, liveUserIdx, historyFloors) {
+  const liveChat = ctx?.chat;
+  if (!Array.isArray(liveChat) || liveUserIdx < 0 || liveUserIdx >= liveChat.length) {
+    return null;
+  }
+  const liveUserMsg = liveChat[liveUserIdx];
+  const latestInput = extractCleanVisibleText(liveUserMsg);
+  if (latestInput === null || latestInput.length === 0) {
+    return null;
+  }
+
+  const maxHistory = Math.max(0, Math.min(50, Number(historyFloors) || 0));
+  /** @type {Array<{ role: 'user' | 'assistant'; content: string }>} */
+  const collectedReverse = [];
+  for (let i = liveUserIdx - 1; i >= 0 && collectedReverse.length < maxHistory; i -= 1) {
+    const candidate = liveChat[i];
+    if (!candidate || typeof candidate !== 'object') continue;
+    if (isHiddenOrSystemMessage(candidate)) continue;
+    if (hasToolMarkers(candidate)) continue;
+    const userRole = isUserMessage(candidate);
+    const assistantRole = !userRole && isAssistantMessage(candidate);
+    if (!userRole && !assistantRole) continue;
+    const cleanText = extractCleanVisibleText(candidate);
+    if (!cleanText) continue;
+    collectedReverse.push({
+      role: userRole ? 'user' : 'assistant',
+      content: cleanText,
+    });
+  }
+  collectedReverse.reverse();
+  return { latestInput, recentMessages: collectedReverse };
+}
+
+/**
+ * 计算当前实时轮次依赖状态签名（本轮正文 + 参考历史 + 角色/标签/人设身份）
+ * @param {any} ctx
+ * @param {'normal' | 'swipe' | 'regenerate'} normalizedType
+ * @param {number} historyFloors
+ * @returns {string | null}
+ */
+export function computeLiveTurnDependencySignature(ctx, normalizedType, historyFloors) {
+  const liveChat = ctx?.chat;
+  if (!Array.isArray(liveChat) || liveChat.length === 0) {
+    return null;
+  }
+  const located = locateLiveTargetUserIndex(liveChat, normalizedType);
+  if (located < 0) {
+    return null;
+  }
+  const snap = extractLiveCleanHistorySnapshot(ctx, located, historyFloors);
+  if (!snap) {
+    return null;
+  }
+  return JSON.stringify({
+    turnKey: buildTurnKey(located, liveChat[located]),
+    latestInput: snap.latestInput,
+    recentMessages: snap.recentMessages,
+    identity: getFilterIdentitySignature(ctx),
+  });
+}
+
+/**
+ * 检查当前实时 getContext().chat 是否仍停留在指定的 turnKey 轮次，并可核验输入/历史/身份未变更（用于多点复核）
  * @param {any} ctx
  * @param {string} expectedTurnKey
  * @param {'normal' | 'swipe' | 'regenerate'} normalizedType
+ * @param {{ historyFloors?: number; expectedDependencySignature?: string }} [extraCheck]
  * @returns {boolean}
  */
-export function verifyLiveTurnStillCurrent(ctx, expectedTurnKey, normalizedType) {
+export function verifyLiveTurnStillCurrent(ctx, expectedTurnKey, normalizedType, extraCheck) {
   const liveChat = ctx?.chat;
   if (!Array.isArray(liveChat) || liveChat.length === 0) {
     return false;
@@ -747,7 +888,20 @@ export function verifyLiveTurnStillCurrent(ctx, expectedTurnKey, normalizedType)
     return false;
   }
   const currentKey = buildTurnKey(located, liveChat[located]);
-  return currentKey === expectedTurnKey;
+  if (currentKey !== expectedTurnKey) {
+    return false;
+  }
+  if (extraCheck?.expectedDependencySignature) {
+    const liveSig = computeLiveTurnDependencySignature(
+      ctx,
+      normalizedType,
+      extraCheck.historyFloors ?? 3,
+    );
+    if (!liveSig || liveSig !== extraCheck.expectedDependencySignature) {
+      return false;
+    }
+  }
+  return true;
 }
 
 /**

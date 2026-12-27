@@ -1,12 +1,12 @@
 // @ts-check
 /**
- * ST-SmartRetriever v1.5 宽容 JSON 提取器与脱敏响应诊断工具 (parser.js)
+ * ST-SmartRetriever v1.5.1 JSON 提取器与脱敏响应诊断工具 (parser.js)
  *
- * 严格遵循 v1.5 §2.6：
- * 1. 去除首尾空白，剥离 <think>...</think> 思考块与 Markdown ```json ... ``` / ``` ... ``` 代码块围栏
- * 2. 先直接 JSON.parse()；失败后定位首个 `{` 到最后一个 `}` 再次尝试解析
- * 3. 容错标准化：summary 转为字符串并截断至最多 400 字；top_ids 非数组时置为 []
- * 4. 脱敏 rawPreview（前 120 字符）：严禁泄露 API Key、Google OAuth Token、Service Account 私钥或完整聊天正文
+ * 严格遵循 v1.5.1 P1-05 & P1-06：
+ * 1. 保留思考块与 Markdown 代码围栏剥离及 `{ ... }` 宽容 JSON 提取
+ * 2. 如实传递 top_ids 类型校验结果（topIdsIsArray）与原始摘要 Unicode 码点长度（summaryCharLength），
+ *    不在解析层截断超长摘要（交由校验层在 > 400 码点时整体舍弃摘要）
+ * 3. 脱敏工具严禁回显 API Key、OAuth Token、私钥或未受信任模型正文
  */
 
 export const MAX_SUMMARY_CHARS = 400;
@@ -28,9 +28,7 @@ export function truncateUnicodeChars(text, maxChars) {
 }
 
 /**
- * 生成最多前 120 字符的脱敏原始响应摘要（用于 empty_response / invalid_json / 测试连接失败排障）
- * 严格掩码 API Key、Bearer Token、Google OAuth Token 与 PEM 私钥片段。
- *
+ * 脱敏文本辅助（仅用于显式受控脱敏场景；常规诊断日志严禁拼接未受信任的模型原始返回文本 P1-05）
  * @param {any} rawInput
  * @param {number} [maxChars]
  * @returns {string}
@@ -46,7 +44,7 @@ export function buildSanitizedRawPreview(rawInput, maxChars = RAW_PREVIEW_MAX_CH
   if (!text) return '';
 
   const scrubbed = text
-    .replace(/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/gi, '[REDACTED_PRIVATE_KEY]')
+    .replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/gi, '[REDACTED_PRIVATE_KEY]')
     .replace(/"private_key"\s*:\s*"[^"]*"/gi, '"private_key":"[REDACTED]"')
     .replace(/\s+/g, ' ')
     .replace(/\b(sk-[A-Za-z0-9_-]{8,})\b/g, '[REDACTED_KEY]')
@@ -62,21 +60,31 @@ export function buildSanitizedRawPreview(rawInput, maxChars = RAW_PREVIEW_MAX_CH
 }
 
 /**
- * 宽容 JSON 提取器 (v1.5 §2.6 extractJsonPayload)
+ * 严格 JSON 提取器 (v1.5.1 P1-06)
+ * - 剥离思考块与代码块围栏后尝试 JSON.parse()；失败时定位首个 `{` 到最后一个 `}` 再次解析
+ * - 如实传递 top_ids 类型与原始摘要码点长度，绝不在解析层截断超长摘要
+ * - 不在返回诊断对象中携带未受信任的原始模型返回文本（rawPreview 恒为空串，遵循 P1-05）
  *
  * @param {string} rawText
  * @returns {(
- *   | { ok: true; data: { summary: string; top_ids: any[]; rawSummaryTruncated: boolean }; rawPreview: string }
+ *   | {
+ *       ok: true;
+ *       data: {
+ *         summary: string;
+ *         top_ids: any;
+ *         topIdsIsArray: boolean;
+ *         summaryCharLength: number;
+ *       };
+ *       rawPreview: string;
+ *     }
  *   | { ok: false; reason: 'empty_response' | 'invalid_json'; rawPreview: string }
  * )}
  */
 export function extractJsonPayload(rawText) {
-  const rawPreview = buildSanitizedRawPreview(rawText);
   if (typeof rawText !== 'string' || !rawText.trim()) {
-    return { ok: false, reason: 'empty_response', rawPreview };
+    return { ok: false, reason: 'empty_response', rawPreview: '' };
   }
 
-  // 1. 去除首尾空白，并剥离推理模型可能前置输出的闭合 <think> / <thinking> 思考块
   let cleaned = rawText
     .trim()
     .replace(/<think>[\s\S]*?<\/think>/gi, '')
@@ -84,16 +92,14 @@ export function extractJsonPayload(rawText) {
     .trim();
 
   if (!cleaned) {
-    return { ok: false, reason: 'empty_response', rawPreview };
+    return { ok: false, reason: 'empty_response', rawPreview: '' };
   }
 
-  // 2. 若包含 Markdown 代码块围栏（```json ... ``` 或 ``` ... ```），优先提取围栏内部内容
   const fenceMatch = cleaned.match(/```(?:json)?\s*([\s\S]*?)\s*```/i);
   if (fenceMatch && fenceMatch[1].trim()) {
     cleaned = fenceMatch[1].trim();
   }
 
-  // 3. 尝试直接 JSON.parse()；若失败，定位首个 `{` 到最后一个 `}` 之间的子串再次解析
   /** @type {any} */
   let parsed = null;
   try {
@@ -106,42 +112,37 @@ export function extractJsonPayload(rawText) {
       try {
         parsed = JSON.parse(candidateSlice);
       } catch {
-        return { ok: false, reason: 'invalid_json', rawPreview };
+        return { ok: false, reason: 'invalid_json', rawPreview: '' };
       }
     } else {
-      return { ok: false, reason: 'invalid_json', rawPreview };
+      return { ok: false, reason: 'invalid_json', rawPreview: '' };
     }
   }
 
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    return { ok: false, reason: 'invalid_json', rawPreview };
+    return { ok: false, reason: 'invalid_json', rawPreview: '' };
   }
 
-  // 4. 容错归一化必要字段：
-  //    - summary：转为字符串并截断至最多 400 字
-  //    - top_ids：非数组时容错为空数组 []
+  // 如实保留原始摘要（不截断）与精确 Unicode 码点长度
   const rawSummary =
     typeof parsed.summary === 'string'
       ? parsed.summary.trim()
       : parsed.summary !== null && parsed.summary !== undefined
         ? String(parsed.summary).trim()
         : '';
+  const summaryCharLength = Array.from(rawSummary).length;
 
-  const summaryChars = Array.from(rawSummary);
-  const rawSummaryTruncated = summaryChars.length > MAX_SUMMARY_CHARS;
-  const normalizedSummary = rawSummaryTruncated
-    ? summaryChars.slice(0, MAX_SUMMARY_CHARS).join('')
-    : rawSummary;
-
-  const normalizedTopIds = Array.isArray(parsed.top_ids) ? parsed.top_ids : [];
+  // 如实传递 top_ids 类型校验结果，绝不悄悄把非数组伪装成合法结果
+  const topIdsIsArray = Array.isArray(parsed.top_ids);
 
   return {
     ok: true,
-    rawPreview,
+    rawPreview: '',
     data: {
-      summary: normalizedSummary,
-      top_ids: normalizedTopIds,
-      rawSummaryTruncated,
+      summary: rawSummary,
+      top_ids: topIdsIsArray ? parsed.top_ids : parsed.top_ids,
+      topIdsIsArray,
+      summaryCharLength,
     },
   };
 }
@@ -176,7 +177,6 @@ export function extractTextAndFinishReason(protocol, body) {
         : null;
 
     const parts = candidate?.content?.parts;
-    // 排除 Gemini 2.5 thinking part (part.thought === true)，仅拼接正文输出 part
     const text = Array.isArray(parts)
       ? parts
           .filter((p) => p && p.thought !== true && typeof p.text === 'string')

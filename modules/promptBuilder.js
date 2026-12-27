@@ -144,17 +144,8 @@ export function buildRetrievedContextPrompt(params) {
     });
   }
 
-  // 2. 处理摘要转义与单独超限判定
-  let activeSummary = '';
-  if (typeof params.summary === 'string' && params.summary.trim()) {
-    const sumGuard = guardClosingTagBreakout(params.summary.trim());
-    if (sumGuard.escaped) {
-      notes.push('escaped_closing_tag_in_summary');
-    }
-    activeSummary = sumGuard.text;
-  }
-
-  if (!activeSummary && matchedEntries.length === 0) {
+  // P1-06：若无任何有效回表命中的原文词条，禁止仅凭摘要注入
+  if (matchedEntries.length === 0) {
     return {
       status: 'empty',
       prompt: '',
@@ -165,6 +156,16 @@ export function buildRetrievedContextPrompt(params) {
       estimatedTokens: 0,
       notes: Object.freeze(notes),
     };
+  }
+
+  // 2. 处理摘要转义与单独超限判定
+  let activeSummary = '';
+  if (typeof params.summary === 'string' && params.summary.trim()) {
+    const sumGuard = guardClosingTagBreakout(params.summary.trim());
+    if (sumGuard.escaped) {
+      notes.push('escaped_closing_tag_in_summary');
+    }
+    activeSummary = sumGuard.text;
   }
 
   // 规则 1：若摘要 + 包装单独超限，拒绝该摘要

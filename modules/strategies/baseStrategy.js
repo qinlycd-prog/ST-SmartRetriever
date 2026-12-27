@@ -105,11 +105,10 @@ export function countUnicodeChars(text) {
 }
 
 /**
- * 对辅助模型返回的 JSON 对象做本地严格校验与容错归一化 (§4.5 & v1.3 §5.2)
- * - 将短 ID 映射为稳定 (sourceKey, version)
- * - 按首次出现顺序去重并限制 maxEntries
- * - top_ids 非数组时容错为空数组 []
- * - summary 超过 400 字时自动截断至 400 字；若 top_ids 包含快照外未知短 ID，则舍弃摘要防幻觉（校验通过的有效原文仍保留）
+ * 对辅助模型返回的 JSON 对象做本地严格校验 (v1.5.1 P1-06)
+ * - top_ids 缺失、非数组、为空或无任何有效短 ID 时直接返回 { status: 'empty' }，严禁仅凭摘要注入（用例 15–17）
+ * - summary 超过 400 Unicode 码点（严格区分 400 与 401）时整体舍弃摘要，保留合法原文（用例 18）
+ * - top_ids 包含快照外未知短 ID 时整体舍弃摘要防幻觉，保留合法原文（用例 19）
  *
  * @param {any} rawJson
  * @param {ReadonlyArray<Readonly<StandardEntry>>} entries
@@ -122,7 +121,14 @@ export function validateAndMapModelSelection(rawJson, entries, maxEntries, diagn
     return { status: 'error', reason: 'invalid_json_shape', diagnostics };
   }
 
-  const rawTopIds = Array.isArray(rawJson.top_ids) ? rawJson.top_ids : [];
+  // top_ids 必须为真实数组且非空；缺失或非数组直接返回 empty（禁止仅凭摘要注入）
+  if (!Array.isArray(rawJson.top_ids) || rawJson.top_ids.length === 0) {
+    return {
+      status: 'empty',
+      warnings: Object.freeze(['no_valid_top_ids']),
+      diagnostics,
+    };
+  }
 
   /** @type {Map<string, Readonly<StandardEntry>>} */
   const byShortId = new Map();
@@ -140,7 +146,7 @@ export function validateAndMapModelSelection(rawJson, entries, maxEntries, diagn
   const ranked = [];
   const limit = Math.max(1, Number(maxEntries) || 8);
 
-  for (const rawId of rawTopIds) {
+  for (const rawId of rawJson.top_ids) {
     if (typeof rawId !== 'string') {
       hasUnknownId = true;
       continue;
@@ -161,8 +167,14 @@ export function validateAndMapModelSelection(rawJson, entries, maxEntries, diagn
     }
   }
 
-  if (hasUnknownId) {
-    warnings.push('summary_dropped_unknown_id');
+  // 若无任何合法命中的有效原文词条，一律返回 empty（绝不仅凭摘要注入）
+  if (ranked.length === 0) {
+    if (hasUnknownId) {
+      warnings.push('summary_dropped_unknown_id');
+    }
+    return warnings.length > 0
+      ? { status: 'empty', warnings: Object.freeze(warnings), diagnostics }
+      : { status: 'empty', diagnostics };
   }
 
   let summary =
@@ -172,19 +184,21 @@ export function validateAndMapModelSelection(rawJson, entries, maxEntries, diagn
         ? String(rawJson.summary).trim()
         : '';
 
-  if (summary && countUnicodeChars(summary) > MAX_SUMMARY_CHARS) {
-    summary = truncateUnicodeChars(summary, MAX_SUMMARY_CHARS);
-    warnings.push('summary_truncated_to_400_chars');
-  }
+  const summaryLen =
+    typeof rawJson.summaryCharLength === 'number' && Number.isFinite(rawJson.summaryCharLength)
+      ? Math.max(rawJson.summaryCharLength, countUnicodeChars(summary))
+      : countUnicodeChars(summary);
 
-  if (hasUnknownId && summary) {
+  // 严格按 Unicode 码点区分 400 与 401：超 400 码点整体舍弃摘要，保留合法原文（用例 18）
+  if (summary && summaryLen > MAX_SUMMARY_CHARS) {
     summary = '';
+    warnings.push('summary_dropped_over_400_chars');
   }
 
-  if (!summary && ranked.length === 0) {
-    return warnings.length > 0
-      ? { status: 'empty', warnings: Object.freeze(warnings), diagnostics }
-      : { status: 'empty', diagnostics };
+  // 包含未知 ID 时整体舍弃摘要防幻觉，保留合法原文（用例 19）
+  if (hasUnknownId) {
+    warnings.push('summary_dropped_unknown_id');
+    summary = '';
   }
 
   return {
