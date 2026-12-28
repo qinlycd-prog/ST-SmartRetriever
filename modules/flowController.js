@@ -20,6 +20,7 @@
 import { DEFAULT_TOTAL_TIMEOUT_MS } from './constants.js';
 import {
   EXT_PROMPT_KEY,
+  EXT_TRIGGER_KEY,
   getActiveProfile,
   getConfig,
   getConfigVersion,
@@ -31,6 +32,7 @@ import {
 import { bumpDataVersion, getDataVersion, subscribeDataInvalidation } from './storage.js';
 import {
   computeLiveTurnDependencySignature,
+  getActiveDocumentScopeContext,
   getHostAccountHandle,
   getHostContext,
   getHostPromptEnumsSync,
@@ -58,6 +60,7 @@ let activeAbortController = null;
  * @type {{
  *   seq: number;
  *   prompt: string;
+ *   triggerPrompt: string;
  *   chatId: string;
  *   chatLengthAtInject: number;
  *   normalizedType: 'normal' | 'swipe' | 'regenerate';
@@ -105,6 +108,11 @@ function createInitialDebugState() {
     provider: '',
     model: '',
     attemptInfo: '',
+    inputMode: /** @type {'index' | 'full'} */ ('index'),
+    injectionMode: /** @type {'cache_first' | 'native_trigger'} */ ('cache_first'),
+    activeDocCount: 0,
+    triggerKeys: /** @type {ReadonlyArray<string>} */ (Object.freeze([])),
+    nativeFallbackCount: 0,
     latencyMs: 0,
     elapsedMs: 0,
     estimatedTokens: 0,
@@ -150,15 +158,11 @@ function notifyDebugListeners() {
 }
 
 /**
- * 唯一宿主提示词写入出口（同步执行，强制 IN_CHAT、显式 role、scan = false）
- * P1-09：返回布尔值明确反映写入是否成功；写入失败或抛错时绝不设置 promptKeyActive = true！
- *
- * @param {string} value
- * @param {number} [depth]
- * @param {'system' | 'user'} [roleName]
+ * 同步清空本扩展占用的双宿主提示键（EXT_TRIGGER_KEY 与 EXT_PROMPT_KEY）(v1.6 §2.3 & P1-09)
+ * 绝不遗留任一提示键残留。
  * @returns {boolean}
  */
-function writeHostExtensionPromptSync(value, depth = 1, roleName = 'system') {
+function clearAllHostPromptKeysSync() {
   const ctx = getHostContext();
   if (!ctx || typeof ctx.setExtensionPrompt !== 'function') {
     if (memoryDebugState.promptKeyActive) {
@@ -168,19 +172,84 @@ function writeHostExtensionPromptSync(value, depth = 1, roleName = 'system') {
     return false;
   }
   const { types, roles } = getHostPromptEnumsSync();
-  const safeValue = typeof value === 'string' ? value : '';
-  const safeDepth = Number.isFinite(Number(depth)) ? Math.max(0, Math.round(Number(depth))) : 1;
-  const roleEnum = roleName === 'user' ? roles.USER : roles.SYSTEM;
-
-  let wroteOk = false;
+  let ok = true;
   try {
-    ctx.setExtensionPrompt(EXT_PROMPT_KEY, safeValue, types.IN_CHAT, safeDepth, false, roleEnum);
-    wroteOk = true;
+    ctx.setExtensionPrompt(EXT_TRIGGER_KEY, '', types.IN_CHAT, 1, false, roles.SYSTEM);
   } catch {
-    wroteOk = false;
+    ok = false;
+  }
+  try {
+    ctx.setExtensionPrompt(EXT_PROMPT_KEY, '', types.IN_CHAT, 1, false, roles.SYSTEM);
+  } catch {
+    ok = false;
+  }
+  if (memoryDebugState.promptKeyActive) {
+    memoryDebugState = { ...memoryDebugState, promptKeyActive: false };
+    notifyDebugListeners();
+  }
+  return ok;
+}
+
+/**
+ * 唯一宿主提示词双轨写入出口（同步执行，v1.6 §2.3 & P1-09）
+ * - EXT_PROMPT_KEY：强制 IN_CHAT、显式 depth/role、scan = false
+ * - EXT_TRIGGER_KEY：仅在 native_trigger 有有效触发词时写入 IN_CHAT、depth = 1、scan = true、显式 role
+ * - 任一写入失败均回滚清空双键并返回 false，绝不宣称成功！
+ *
+ * @param {{
+ *   prompt: string;
+ *   triggerPrompt?: string;
+ *   depth?: number;
+ *   roleName?: 'system' | 'user';
+ * }} payload
+ * @returns {boolean}
+ */
+function writeHostDualPromptsSync(payload) {
+  const ctx = getHostContext();
+  if (!ctx || typeof ctx.setExtensionPrompt !== 'function') {
+    if (memoryDebugState.promptKeyActive) {
+      memoryDebugState = { ...memoryDebugState, promptKeyActive: false };
+      notifyDebugListeners();
+    }
+    return false;
+  }
+  const { types, roles } = getHostPromptEnumsSync();
+  const safePrompt = typeof payload.prompt === 'string' ? payload.prompt : '';
+  const safeTrigger = typeof payload.triggerPrompt === 'string' ? payload.triggerPrompt : '';
+  const safeDepth = Number.isFinite(Number(payload.depth))
+    ? Math.max(0, Math.round(Number(payload.depth)))
+    : 1;
+  const roleEnum = payload.roleName === 'user' ? roles.USER : roles.SYSTEM;
+
+  if (!safePrompt && !safeTrigger) {
+    return clearAllHostPromptKeysSync();
   }
 
-  const nextActive = wroteOk && safeValue.length > 0;
+  let wroteOk = true;
+  try {
+    if (safeTrigger) {
+      // 原生触发模式：先同步 EXT_PROMPT_KEY（含摘要或回退词条，或清空），再写入 EXT_TRIGGER_KEY (scan = true)
+      ctx.setExtensionPrompt(EXT_PROMPT_KEY, safePrompt, types.IN_CHAT, safeDepth, false, roleEnum);
+      ctx.setExtensionPrompt(EXT_TRIGGER_KEY, safeTrigger, types.IN_CHAT, 1, true, roleEnum);
+    } else {
+      // 缓存优先模式（或无原生触发词回退）：EXT_TRIGGER_KEY 已在入口清空，最后写入 EXT_PROMPT_KEY (scan = false)
+      ctx.setExtensionPrompt(EXT_PROMPT_KEY, safePrompt, types.IN_CHAT, safeDepth, false, roleEnum);
+    }
+  } catch {
+    wroteOk = false;
+    try {
+      ctx.setExtensionPrompt(EXT_TRIGGER_KEY, '', types.IN_CHAT, 1, false, roles.SYSTEM);
+    } catch {
+      // ignore rollback error
+    }
+    try {
+      ctx.setExtensionPrompt(EXT_PROMPT_KEY, '', types.IN_CHAT, 1, false, roles.SYSTEM);
+    } catch {
+      // ignore rollback error
+    }
+  }
+
+  const nextActive = wroteOk && (safePrompt.length > 0 || safeTrigger.length > 0);
   if (memoryDebugState.promptKeyActive !== nextActive) {
     memoryDebugState = {
       ...memoryDebugState,
@@ -202,6 +271,11 @@ function writeHostExtensionPromptSync(value, depth = 1, roleName = 'system') {
  *   provider?: string;
  *   model?: string;
  *   attemptInfo?: string;
+ *   inputMode?: 'index' | 'full';
+ *   injectionMode?: 'cache_first' | 'native_trigger';
+ *   activeDocCount?: number;
+ *   triggerKeys?: ReadonlyArray<string>;
+ *   nativeFallbackCount?: number;
  *   latencyMs: number;
  *   estimatedTokens?: number;
  *   skippedRestrictedCount?: number;
@@ -219,6 +293,14 @@ function commitSanitizedDebugStateSync(update) {
   const provider = typeof update.provider === 'string' ? update.provider : '';
   const model = typeof update.model === 'string' ? update.model : '';
   const attemptInfo = typeof update.attemptInfo === 'string' ? update.attemptInfo : '';
+  const inputMode = update.inputMode === 'full' ? 'full' : (update.inputMode ?? memoryDebugState.inputMode ?? 'index');
+  const injectionMode =
+    update.injectionMode === 'native_trigger'
+      ? 'native_trigger'
+      : (update.injectionMode ?? memoryDebugState.injectionMode ?? 'cache_first');
+  const activeDocCount = Math.max(0, Number(update.activeDocCount ?? 0) || 0);
+  const triggerKeys = Object.freeze([...(update.triggerKeys || [])]);
+  const nativeFallbackCount = Math.max(0, Number(update.nativeFallbackCount ?? 0) || 0);
   const elapsedMs = Math.max(0, Math.round(update.latencyMs));
 
   const logEntry = Object.freeze({
@@ -231,6 +313,11 @@ function commitSanitizedDebugStateSync(update) {
     provider,
     model,
     attemptInfo,
+    inputMode,
+    injectionMode,
+    activeDocCount,
+    triggerCount: triggerKeys.length,
+    nativeFallbackCount,
     skippedRestrictedCount: skippedRestricted,
     latencyMs: elapsedMs,
     elapsedMs,
@@ -250,6 +337,11 @@ function commitSanitizedDebugStateSync(update) {
     provider,
     model,
     attemptInfo,
+    inputMode,
+    injectionMode,
+    activeDocCount,
+    triggerKeys,
+    nativeFallbackCount,
     latencyMs: elapsedMs,
     elapsedMs,
     estimatedTokens: update.estimatedTokens ?? 0,
@@ -301,6 +393,9 @@ export function clearMemoryDebugPreview(options = {}) {
     provider: '',
     model: '',
     attemptInfo: '',
+    activeDocCount: 0,
+    triggerKeys: Object.freeze([]),
+    nativeFallbackCount: 0,
     latencyMs: 0,
     elapsedMs: 0,
     estimatedTokens: 0,
@@ -338,7 +433,7 @@ export function invalidateAllInFlightAndClearKey(reason, opts = {}) {
   currentGenSeq += 1;
   activeInjection = null;
   cancelActiveInFlightTask(reason);
-  writeHostExtensionPromptSync('');
+  clearAllHostPromptKeysSync();
 
   if (opts.clearCache) {
     retrievalCache = null;
@@ -354,6 +449,9 @@ export function invalidateAllInFlightAndClearKey(reason, opts = {}) {
       provider: '',
       model: '',
       attemptInfo: '',
+      activeDocCount: 0,
+      triggerKeys: Object.freeze([]),
+      nativeFallbackCount: 0,
       latencyMs: 0,
       elapsedMs: 0,
       estimatedTokens: 0,
@@ -368,34 +466,38 @@ export function invalidateAllInFlightAndClearKey(reason, opts = {}) {
 }
 
 /**
- * 宿主完成本次真实生成的提示词组装后，立即释放本扩展专用提示键
+ * 宿主完成本次真实生成的提示词组装后，立即释放本扩展占用的全部提示键（双键同清）
  * @param {string} _triggerEvent
  */
 export function releaseConsumedPromptKey(_triggerEvent) {
   activeInjection = null;
-  writeHostExtensionPromptSync('');
+  clearAllHostPromptKeysSync();
 }
 
 /**
- * 检查 CHAT_COMPLETION_PROMPT_READY 的 chat 载荷是否确实包含了本轮注入块（P1-09 用例 24 & E12）
+ * 检查 CHAT_COMPLETION_PROMPT_READY 的 chat 载荷是否确实包含了本轮注入块或触发注释（P1-09 & v1.6 §2.3）
  * @param {any} payload
- * @param {string} injectedPrompt
+ * @param {{ prompt: string; triggerPrompt?: string } | null} injection
  * @returns {boolean}
  */
-function payloadConsumedInjectedPrompt(payload, injectedPrompt) {
-  if (!injectedPrompt) return false;
+function payloadConsumedInjectedPrompt(payload, injection) {
+  if (!injection) return false;
+  const targets = [injection.prompt, injection.triggerPrompt].filter(
+    (s) => typeof s === 'string' && s.length > 0,
+  );
+  if (targets.length === 0) return false;
   if (!payload || typeof payload !== 'object') {
     return false;
   }
   if (Array.isArray(payload.chat)) {
     for (const msg of payload.chat) {
       if (!msg || typeof msg !== 'object') continue;
-      if (typeof msg.content === 'string' && msg.content.includes(injectedPrompt)) {
+      if (typeof msg.content === 'string' && targets.some((t) => msg.content.includes(t))) {
         return true;
       }
       if (Array.isArray(msg.content)) {
         for (const part of msg.content) {
-          if (part && typeof part.text === 'string' && part.text.includes(injectedPrompt)) {
+          if (part && typeof part.text === 'string' && targets.some((t) => part.text.includes(t))) {
             return true;
           }
         }
@@ -404,7 +506,7 @@ function payloadConsumedInjectedPrompt(payload, injectedPrompt) {
     return false;
   }
   if (typeof payload.prompt === 'string') {
-    return payload.prompt.includes(injectedPrompt);
+    return targets.some((t) => payload.prompt.includes(t));
   }
   return false;
 }
@@ -485,10 +587,12 @@ function isExecutionGuardValid(guard, opts = {}) {
 }
 
 /**
- * 计算检索结果缓存唯一键
+ * 计算检索结果缓存唯一键（纳入会话/角色作用域绑定键防串台 v1.6 §2.1）
  * @param {{
  *   chatId: string;
  *   characterKey: string;
+ *   chatScopeKey: string;
+ *   charScopeKey: string;
  *   turnKey: string;
  *   retrievalContext: import('./strategies/baseStrategy.js').RetrievalContext;
  *   candidateFingerprint: string;
@@ -500,6 +604,8 @@ function buildRetrievalCacheKey(input) {
   const raw = JSON.stringify({
     chatId: input.chatId,
     characterKey: input.characterKey,
+    chatScopeKey: input.chatScopeKey,
+    charScopeKey: input.charScopeKey,
     turnKey: input.turnKey,
     recentMessages: input.retrievalContext.recentMessages,
     latestInput: input.retrievalContext.latestInput,
@@ -629,14 +735,14 @@ export function bindFlowLifecycleHandlers() {
 
   if (eventSource && typeof eventSource.on === 'function' && eventTypes) {
     const onPromptReady = (/** @type {any} */ payload) => {
-      // P1-09：忽略 dryRun，且必须核验载荷确实消费了当前注入块，防止无关 raw 请求误清待消费提示！
+      // P1-09：忽略 dryRun，且必须核验载荷确实消费了当前注入块或触发注释，防止无关 raw 请求误清待消费提示！
       if (payload && payload.dryRun === true) {
         return;
       }
-      if (!activeInjection || !activeInjection.prompt) {
+      if (!activeInjection || (!activeInjection.prompt && !activeInjection.triggerPrompt)) {
         return;
       }
-      if (!payloadConsumedInjectedPrompt(payload, activeInjection.prompt)) {
+      if (!payloadConsumedInjectedPrompt(payload, activeInjection)) {
         return;
       }
       activeInjection.consumed = true;
@@ -647,14 +753,14 @@ export function bindFlowLifecycleHandlers() {
       if (payload && payload.dryRun === true) {
         return;
       }
-      if (!activeInjection || !activeInjection.prompt) {
+      if (!activeInjection || (!activeInjection.prompt && !activeInjection.triggerPrompt)) {
         return;
       }
       if (
         payload &&
         typeof payload === 'object' &&
         typeof payload.prompt === 'string' &&
-        !payload.prompt.includes(activeInjection.prompt)
+        !payloadConsumedInjectedPrompt(payload, activeInjection)
       ) {
         return;
       }
@@ -754,11 +860,11 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
 
   const startedAt = performance.now();
 
-  // ================= 1. 入口即重置 =================
+  // ================= 1. 入口即重置（双提示键同清） =================
   const mySeq = ++currentGenSeq;
   activeInjection = null;
   cancelActiveInFlightTask('superseded_by_new_interceptor_call');
-  writeHostExtensionPromptSync('');
+  clearAllHostPromptKeysSync();
 
   const ctx = getHostContext();
   if (!ctx || isExtensionDisabledInHost(ctx)) {
@@ -766,11 +872,21 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
   }
 
   const configSnapshot = JSON.parse(JSON.stringify(getConfig(getHostContext)));
+  const inputMode =
+    configSnapshot.retrieval?.retrievalInputMode === 'full' ? 'full' : 'index';
+  const indexPreviewChars = Number(configSnapshot.retrieval?.indexPreviewChars) || 80;
+  const injectionMode =
+    configSnapshot.retrieval?.injectionMode === 'native_trigger'
+      ? 'native_trigger'
+      : 'cache_first';
+
   if (!configSnapshot.enabled) {
     commitSanitizedDebugStateSync({
       seq: mySeq,
       status: 'skipped',
       reason: 'extension_disabled',
+      inputMode,
+      injectionMode,
       latencyMs: performance.now() - startedAt,
     });
     return;
@@ -779,6 +895,7 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
   const configVerAtStart = getConfigVersion();
   const dataVerAtStart = getDataVersion();
   const sessionAtStart = getSessionIdentity(ctx);
+  const scopeAtStart = getActiveDocumentScopeContext(ctx);
   const historyFloors = configSnapshot.retrieval?.historyFloors ?? 3;
 
   // ================= 2. 生成类型、工具续轮与本轮干净上下文提取 =================
@@ -790,6 +907,8 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
         seq: mySeq,
         status: 'skipped',
         reason: turnCheck.reason,
+        inputMode,
+        injectionMode,
         latencyMs: performance.now() - startedAt,
       });
     }
@@ -807,6 +926,8 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
         seq: mySeq,
         status: 'skipped',
         reason: 'live_dependency_unverified',
+        inputMode,
+        injectionMode,
         latencyMs: performance.now() - startedAt,
       });
     }
@@ -885,7 +1006,7 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
 
       if (wasStillCurrentTurn) {
         activeInjection = null;
-        writeHostExtensionPromptSync('');
+        clearAllHostPromptKeysSync();
         commitSanitizedDebugStateSync({
           seq: mySeq,
           status: 'timeout',
@@ -895,6 +1016,8 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
           provider: lastDiagnostics?.provider ?? configSnapshot.activeProvider ?? '',
           model: lastDiagnostics?.model ?? '',
           attemptInfo: lastDiagnostics?.attemptInfo ?? '',
+          inputMode,
+          injectionMode,
           latencyMs: performance.now() - startedAt,
         });
       }
@@ -903,7 +1026,7 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
   });
 
   const pipelinePromise = (async () => {
-    // 阶段 A：读取并过滤候选数据源（内部已支持 AbortSignal 即时中止）
+    // 阶段 A：读取并过滤候选数据源（内部已支持 AbortSignal 即时中止与文档作用域隔离）
     const sourceRes = await loadCandidateEntries(
       configSnapshot,
       { normalizedType: turnCheck.normalizedType, ctx },
@@ -921,6 +1044,8 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
         seq: mySeq,
         status: 'skipped',
         reason: sourceRes.reason || 'source_unavailable',
+        inputMode,
+        injectionMode,
         latencyMs: performance.now() - startedAt,
       });
       return;
@@ -928,19 +1053,23 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
 
     const entries = sourceRes.entries;
     const skippedRestrictedCount = sourceRes.skippedRestrictedCount ?? 0;
+    const activeDocCount = sourceRes.activeDocCount ?? 0;
     if (entries.length === 0) {
       settled = true;
       commitSanitizedDebugStateSync({
         seq: mySeq,
         status: 'empty',
         reason: 'no_candidate_entries',
+        inputMode,
+        injectionMode,
+        activeDocCount,
         skippedRestrictedCount,
         latencyMs: performance.now() - startedAt,
       });
       return;
     }
 
-    // 阶段 B：计算同轮检索缓存键（含 P2-11 follow_main 实时路由指纹）并检查 Swipe / Regenerate 可复用性
+    // 阶段 B：计算同轮检索缓存键（含 P2-11 follow_main 实时路由指纹 + v1.6 作用域绑定键）并检查 Swipe / Regenerate 可复用性
     const accountHandle = getHostAccountHandle(ctx);
     let followMainRoute = {};
     if (configSnapshot.activeProvider === 'follow_main') {
@@ -958,6 +1087,8 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
     const cacheKey = buildRetrievalCacheKey({
       chatId: guard.chatId,
       characterKey: guard.characterKey,
+      chatScopeKey: scopeAtStart.chatScopeKey,
+      charScopeKey: scopeAtStart.charScopeKey,
       turnKey: guard.turnKey,
       retrievalContext: turnCheck.retrievalContext,
       candidateFingerprint,
@@ -1017,6 +1148,8 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
         Object.freeze({
           maxEntries: Number(configSnapshot.retrieval?.maxEntries) || 8,
           systemPrompt: configSnapshot.retrieval?.systemPrompt || '',
+          retrievalInputMode: inputMode,
+          indexPreviewChars,
         }),
         Object.freeze({
           signal: controller.signal,
@@ -1052,6 +1185,9 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
           provider: diag?.provider ?? configSnapshot.activeProvider ?? '',
           model: diag?.model ?? '',
           attemptInfo: diag?.attemptInfo ?? '',
+          inputMode,
+          injectionMode,
+          activeDocCount,
           skippedRestrictedCount,
           latencyMs: performance.now() - startedAt,
         });
@@ -1075,12 +1211,16 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
       };
     }
 
-    // 阶段 C：本地回表与主注入 Token 预算裁剪（同步纯函数）
+    // 阶段 C：本地回表、双轨注入组装与主注入 Token 预算裁剪（同步纯函数）
     const built =
       resolvedStatus === 'empty'
         ? {
             status: /** @type {'empty'} */ ('empty'),
             prompt: '',
+            triggerPrompt: '',
+            triggerKeys: /** @type {ReadonlyArray<string>} */ (Object.freeze([])),
+            nativeTriggeredCount: 0,
+            nativeFallbackCount: 0,
             includedTitles: /** @type {ReadonlyArray<string>} */ (Object.freeze([])),
             includedCount: 0,
             droppedByBudgetCount: 0,
@@ -1093,21 +1233,23 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
             ranked: resolvedRanked,
             entries,
             mainInjectBudget: Number(configSnapshot.retrieval?.mainInjectBudget) || 3000,
+            injectionMode,
           });
 
     // 【检查点 ③】：本地回表与预算计数完成后、写入宿主前最终复核！
-    // 此检查与 writeHostExtensionPromptSync 之间绝无任何 await！
+    // 此检查与 writeHostDualPromptsSync 之间绝无任何 await！
     if (settled || !isExecutionGuardValid(guard)) {
       return;
     }
     settled = true;
 
-    if (built.status === 'ok' && built.prompt) {
-      const wroteOk = writeHostExtensionPromptSync(
-        built.prompt,
-        configSnapshot.retrieval?.injectDepth ?? 1,
-        configSnapshot.retrieval?.injectRole === 'user' ? 'user' : 'system',
-      );
+    if (built.status === 'ok' && (built.prompt || built.triggerPrompt)) {
+      const wroteOk = writeHostDualPromptsSync({
+        prompt: built.prompt,
+        triggerPrompt: built.triggerPrompt,
+        depth: configSnapshot.retrieval?.injectDepth ?? 1,
+        roleName: configSnapshot.retrieval?.injectRole === 'user' ? 'user' : 'system',
+      });
 
       // P1-09 (用例 23)：宿主 setExtensionPrompt 失败或抛错时绝不宣称成功，标记 status='error' 且不登记持有者
       if (!wroteOk) {
@@ -1121,6 +1263,9 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
           provider: fromCache ? '' : lastDiagnostics?.provider ?? configSnapshot.activeProvider ?? '',
           model: fromCache ? '' : lastDiagnostics?.model ?? '',
           attemptInfo: fromCache ? 'cache_reuse' : lastDiagnostics?.attemptInfo ?? '',
+          inputMode,
+          injectionMode,
+          activeDocCount,
           skippedRestrictedCount,
           latencyMs: performance.now() - startedAt,
         });
@@ -1131,6 +1276,7 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
       activeInjection = {
         seq: mySeq,
         prompt: built.prompt,
+        triggerPrompt: built.triggerPrompt,
         chatId: guard.chatId,
         chatLengthAtInject: liveChatLen,
         normalizedType: guard.normalizedType,
@@ -1146,6 +1292,11 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
         provider: fromCache ? '' : lastDiagnostics?.provider ?? configSnapshot.activeProvider ?? '',
         model: fromCache ? '' : lastDiagnostics?.model ?? '',
         attemptInfo: fromCache ? 'cache_reuse' : lastDiagnostics?.attemptInfo ?? '',
+        inputMode,
+        injectionMode,
+        activeDocCount,
+        triggerKeys: built.triggerKeys,
+        nativeFallbackCount: built.nativeFallbackCount,
         latencyMs: performance.now() - startedAt,
         estimatedTokens: built.estimatedTokens,
         skippedRestrictedCount,
@@ -1154,7 +1305,7 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
       });
     } else if (built.status === 'budget_skipped') {
       activeInjection = null;
-      writeHostExtensionPromptSync('');
+      clearAllHostPromptKeysSync();
       commitSanitizedDebugStateSync({
         seq: mySeq,
         status: 'budget_skipped',
@@ -1164,12 +1315,15 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
         provider: fromCache ? '' : lastDiagnostics?.provider ?? configSnapshot.activeProvider ?? '',
         model: fromCache ? '' : lastDiagnostics?.model ?? '',
         attemptInfo: fromCache ? 'cache_reuse' : lastDiagnostics?.attemptInfo ?? '',
+        inputMode,
+        injectionMode,
+        activeDocCount,
         skippedRestrictedCount,
         latencyMs: performance.now() - startedAt,
       });
     } else {
       activeInjection = null;
-      writeHostExtensionPromptSync('');
+      clearAllHostPromptKeysSync();
       commitSanitizedDebugStateSync({
         seq: mySeq,
         status: fromCache ? 'cache_hit' : 'empty',
@@ -1179,6 +1333,9 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
         provider: fromCache ? '' : lastDiagnostics?.provider ?? configSnapshot.activeProvider ?? '',
         model: fromCache ? '' : lastDiagnostics?.model ?? '',
         attemptInfo: fromCache ? 'cache_reuse' : lastDiagnostics?.attemptInfo ?? '',
+        inputMode,
+        injectionMode,
+        activeDocCount,
         skippedRestrictedCount,
         latencyMs: performance.now() - startedAt,
       });
@@ -1194,12 +1351,14 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
     if (!settled && isExecutionGuardValid(guard, { ignoreAbort: true })) {
       settled = true;
       activeInjection = null;
-      writeHostExtensionPromptSync('');
+      clearAllHostPromptKeysSync();
       commitSanitizedDebugStateSync({
         seq: mySeq,
         status: 'error',
         reason: 'internal_pipeline_exception',
         httpStatus: lastHttpStatus,
+        inputMode,
+        injectionMode,
         latencyMs: performance.now() - startedAt,
       });
     }

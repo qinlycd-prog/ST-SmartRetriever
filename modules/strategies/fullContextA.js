@@ -1,31 +1,78 @@
 // @ts-check
 /**
- * 策略 A（MVP 实现）：全文交由辅助模型筛选、局势浓缩与本地严格校验
- * 注意：仅发送清洗后的对话正文与词条的 id / title / content，严禁外发 sourceKey、version 或元数据。
+ * 策略 A（v1.6 升级版）：支持轻量目录路由（index）与完整原文（full）两种辅助输入模式
+ * 隐私边界：仅发送清洗后的对话正文与词条的最小公开字段（id / title / tags前6个 / preview 或 content），
+ * 严禁外发 sourceKey、version、书名、UID、文件名或历史角色名。
  */
 
 import { validateAndMapModelSelection } from './baseStrategy.js';
 import { estimateTokensConservative } from '../promptBuilder.js';
+import { buildEntryPreview } from '../dataSources.js';
 
 /**
- * 构造仅含最小外发字段的辅助模型用户载荷 (§4.2)
+ * 构造单条紧凑目录路由行（v1.6 §2.2）
+ * 格式：`[E001] {title} | 关键词: {tags前6个, 逗号分隔，无则省略} | 预览: {preview}`
+ *
+ * @param {Readonly<import('./baseStrategy.js').StandardEntry>} entry
+ * @param {number} [previewChars]
+ * @returns {string}
+ */
+export function formatIndexCandidateLine(entry, previewChars = 80) {
+  const parts = [`[${entry.id}] ${entry.title}`];
+  const topTags = Array.isArray(entry.tags)
+    ? entry.tags.filter((t) => typeof t === 'string' && t.trim()).map((t) => t.trim()).slice(0, 6)
+    : [];
+  if (topTags.length > 0) {
+    parts.push(`关键词: ${topTags.join(', ')}`);
+  }
+  const preview =
+    typeof entry.preview === 'string' && entry.preview.length > 0
+      ? entry.preview
+      : buildEntryPreview(entry.content, previewChars);
+  parts.push(`预览: ${preview}`);
+  return parts.join(' | ');
+}
+
+/**
+ * 构造仅含最小外发字段的辅助模型用户载荷 (§4.2 & v1.6 §2.2)
  * @param {import('./baseStrategy.js').RetrievalContext} context
  * @param {ReadonlyArray<Readonly<import('./baseStrategy.js').StandardEntry>>} entries
  * @param {number} maxEntries
+ * @param {{ retrievalInputMode?: 'index' | 'full'; indexPreviewChars?: number }} [modeOpts]
  * @returns {string}
  */
-export function buildStrategyAUserPayload(context, entries, maxEntries) {
-  const minimalCandidates = entries.map((e) => ({
-    id: e.id,
-    title: e.title,
-    content: e.content,
-  }));
+export function buildStrategyAUserPayload(context, entries, maxEntries, modeOpts = {}) {
+  const inputMode = modeOpts.retrievalInputMode === 'full' ? 'full' : 'index';
+  const previewChars = Number(modeOpts.indexPreviewChars) || 80;
 
   // P1-05：外发历史仅拼接角色与正文，严禁附带角色名/人名
   const historyLines = context.recentMessages.map(
     (m, idx) => `[#${idx + 1} ${m.role === 'user' ? 'User' : 'Assistant'}]:\n${m.content}`,
   );
 
+  if (inputMode === 'full') {
+    const minimalCandidates = entries.map((e) => ({
+      id: e.id,
+      title: e.title,
+      content: e.content,
+    }));
+
+    return [
+      `【检索数量上限】：最多选择 ${maxEntries} 条最相关词条（宁缺毋滥）。`,
+      '',
+      '【近期对话历史】：',
+      historyLines.length > 0 ? historyLines.join('\n\n') : '（无更早历史）',
+      '',
+      '【本轮最新用户输入】：',
+      context.latestInput,
+      '',
+      '【候选设定库（仅允许从以下 id 中选择）】：',
+      JSON.stringify(minimalCandidates),
+    ].join('\n');
+  }
+
+  // 默认 index 模式：紧凑目录清单，大幅节省辅助模型输入 Token
+  const catalogLines = entries.map((e) => formatIndexCandidateLine(e, previewChars));
   return [
     `【检索数量上限】：最多选择 ${maxEntries} 条最相关词条（宁缺毋滥）。`,
     '',
@@ -35,8 +82,8 @@ export function buildStrategyAUserPayload(context, entries, maxEntries) {
     '【本轮最新用户输入】：',
     context.latestInput,
     '',
-    '【候选设定库（仅允许从以下 id 中选择）】：',
-    JSON.stringify(minimalCandidates),
+    '【候选设定目录（仅允许从以下 [id] 中选择）】：',
+    catalogLines.join('\n'),
   ].join('\n');
 }
 
@@ -75,7 +122,10 @@ export function createFullContextStrategyA(deps) {
         return { status: 'skipped', reason: 'aux_over_budget' };
       }
 
-      const userPayload = buildStrategyAUserPayload(context, entries, config.maxEntries);
+      const userPayload = buildStrategyAUserPayload(context, entries, config.maxEntries, {
+        retrievalInputMode: config.retrievalInputMode === 'full' ? 'full' : 'index',
+        indexPreviewChars: config.indexPreviewChars || 80,
+      });
       const estimatedInputTokens =
         estimateTokensConservative(config.systemPrompt) + estimateTokensConservative(userPayload);
 

@@ -9,14 +9,26 @@ import { MAX_SUMMARY_CHARS, truncateUnicodeChars } from '../parser.js';
 export { MAX_SUMMARY_CHARS };
 
 /**
+ * @typedef {Object} StandardEntryMeta
+ * @property {[number, number]} [floorRange]
+ * @property {number} [timestamp]
+ * @property {number} [importance]
+ * @property {string} [category]
+ */
+
+/**
  * @typedef {Object} StandardEntry
  * @property {string} id        仅限本轮请求内有效的临时短 ID（如 "E001"）
- * @property {string} sourceKey 跨轮次稳定唯一键（`lb:${bookName}:${uid}` 或 `md:${docId}:${chunkIdx}`）
+ * @property {string} sourceKey 跨轮次稳定唯一键（`lb:${bookName}:${uid}`、`md:${docId}:${chunkIdx}` 或 `mem:...`）
  * @property {string} version   数据版本/内容哈希，用于缓存失效与未来 B/C 索引更新
  * @property {string} title     词条标题 / 注释名
  * @property {string} content   词条完整原文
- * @property {ReadonlyArray<string>} tags 关键词或标签（预留给策略 B/C）
- * @property {'lorebook' | 'markdown'} source 数据源类型
+ * @property {ReadonlyArray<string>} tags 关键词或标签（预留给策略 B/C 与目录路由）
+ * @property {'lorebook' | 'markdown' | 'memory'} source 数据源类型
+ * @property {'chat' | 'character' | 'global'} [scope] 作用域隔离标记
+ * @property {string} [primaryKey] 世界书首个非空主触发词（供 native_trigger 模式使用）
+ * @property {string} [preview] 自动生成的单行轻量预览文本（供 index 模式使用）
+ * @property {StandardEntryMeta} [meta] 未来记忆模块与粗召回漏斗扩展元数据
  */
 
 /**
@@ -36,6 +48,8 @@ export { MAX_SUMMARY_CHARS };
  * @typedef {Object} RetrievalConfig
  * @property {number} maxEntries
  * @property {string} systemPrompt
+ * @property {'index' | 'full'} [retrievalInputMode]
+ * @property {number} [indexPreviewChars]
  */
 
 /**

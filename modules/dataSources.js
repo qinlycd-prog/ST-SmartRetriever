@@ -13,13 +13,20 @@
  * 5. P2-12：将 AbortSignal 纳入世界书与文档异步读取外层竞争，停止生成时立即释放等待
  */
 
-import { hashStringFNV1a, mutateConfig } from './config.js';
 import {
+  getConfig,
+  hashStringFNV1a,
+  mutateConfig,
+  normalizeMarkdownDocMeta,
+} from './config.js';
+import {
+  getActiveDocumentScopeContext,
   getActiveFilterIdentities,
   getHostAccountScope,
   readHostLorebook,
 } from './hostAdapter.js';
 import {
+  bumpDataVersion,
   deleteMarkdownDocumentRaw,
   loadMarkdownDocument,
   runSerialDocTask,
@@ -355,6 +362,207 @@ export function splitMarkdownContent(_docName, rawText) {
 }
 
 /**
+ * 自动生成词条单行轻量预览文本（v1.6 §2.2 目录路由模式）
+ * 纯函数：剥离代码块围栏、Markdown 语法符号、常见 XML/HTML 标签与多余空白换行，
+ * 压缩为单行纯文本后按 Unicode 码点安全截取前 maxChars 字符（超出追加 `…`）。
+ * 注意：保留标识符内部的下划线（如 snake_case / UPPER_SNAKE_CASE），仅剥离配对的 Markdown 强调符号。
+ *
+ * @param {string} content
+ * @param {number} [maxChars]
+ * @returns {string}
+ */
+export function buildEntryPreview(content, maxChars = 80) {
+  if (typeof content !== 'string' || !content) {
+    return '';
+  }
+  const limit = Math.max(1, Math.round(Number(maxChars) || 80));
+  let text = content.replace(/\r\n?/g, '\n');
+
+  // 1. 剥离代码块围栏行（```lang / ~~~lang）
+  text = text.replace(/^\s*(?:`{3,}|~{3,})[^\n]*$/gm, ' ');
+  // 2. 剥离 HTML 注释与常见 XML/HTML 标签
+  text = text.replace(/<!--[\s\S]*?-->/g, ' ');
+  text = text.replace(/<\/?[a-zA-Z][a-zA-Z0-9:_-]*(?:\s[^<>]*?)?\/?>/g, ' ');
+  // 3. 剥离 Markdown 图片与链接语法，保留可读文本
+  text = text.replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1');
+  text = text.replace(/\[([^\]]+)\]\([^)]*\)/g, '$1');
+  // 4. 剥离行首标题、引用、列表与水平分隔线标记
+  text = text.replace(/^\s*(?:[-*_]\s*){3,}$/gm, ' ');
+  text = text.replace(/^\s*#{1,6}\s+/gm, '');
+  text = text.replace(/^\s*>\s?/gm, '');
+  text = text.replace(/^\s*[-*+]\s+/gm, '');
+  text = text.replace(/^\s*\d+[.)]\s+/gm, '');
+  // 5. 剥离行内代码反引号、配对粗体/斜体/删除线与表格竖线（不破坏标识符内部下划线）
+  text = text.replace(/`+([^`]*)`+/g, '$1');
+  text = text.replace(/\*\*([^*]+)\*\*/g, '$1');
+  text = text.replace(/(^|[\s\p{P}])__([^_]+)__(?=$|[\s\p{P}])/gu, '$1$2');
+  text = text.replace(/~~([^~]+)~~/g, '$1');
+  text = text.replace(/\*([^*\n]+)\*/g, '$1');
+  text = text.replace(/(^|\s)_([^_\n]+)_(?=$|\s|[.,!?;:，。！？；：])/g, '$1$2');
+  text = text.replace(/\|/g, ' ');
+  // 6. 压缩多余空白与换行为单行纯文本
+  text = text.replace(/\s+/g, ' ').trim();
+  if (!text) {
+    return '';
+  }
+
+  // 7. 按 Unicode 码点安全截取前 maxChars 字符，超出追加 `…`
+  const chars = Array.from(text);
+  if (chars.length <= limit) {
+    return text;
+  }
+  return `${chars.slice(0, limit).join('').trimEnd()}…`;
+}
+
+/**
+ * 判断一条独立 Markdown 文档在当前宿主作用域上下文下是否应当参与检索 (v1.6 §2.1)
+ * - 必须同时满足 enabled === true 且作用域匹配
+ * - scope === 'character' / 'chat' 时若当前身份不可确认或绑定键缺失，严格保守跳过 (fail-closed)
+ *
+ * @param {any} docMeta
+ * @param {{ chatScopeKey?: string; charScopeKey?: string } | null | undefined} scopeCtx
+ * @returns {boolean}
+ */
+export function isMarkdownDocActiveInScope(docMeta, scopeCtx) {
+  if (!docMeta || typeof docMeta !== 'object') {
+    return false;
+  }
+  const enabled = typeof docMeta.enabled === 'boolean' ? docMeta.enabled : true;
+  if (!enabled) {
+    return false;
+  }
+
+  const rawScope = typeof docMeta.scope === 'string' ? docMeta.scope.trim() : '';
+  const scope =
+    rawScope === 'chat' || rawScope === 'character' || rawScope === 'global'
+      ? rawScope
+      : 'global';
+
+  if (scope === 'global') {
+    return true;
+  }
+  if (scope === 'character') {
+    const currentChar = typeof scopeCtx?.charScopeKey === 'string' ? scopeCtx.charScopeKey.trim() : '';
+    const targetChar = typeof docMeta.charScopeKey === 'string' ? docMeta.charScopeKey.trim() : '';
+    if (!currentChar || !targetChar) {
+      return false;
+    }
+    return currentChar === targetChar;
+  }
+  if (scope === 'chat') {
+    const currentChat = typeof scopeCtx?.chatScopeKey === 'string' ? scopeCtx.chatScopeKey.trim() : '';
+    const targetChat = typeof docMeta.chatScopeKey === 'string' ? docMeta.chatScopeKey.trim() : '';
+    if (!currentChat || !targetChat) {
+      return false;
+    }
+    return currentChat === targetChat;
+  }
+  return false;
+}
+
+/**
+ * 为旧版未保存 rawText 的持久化文档重建可编辑的 Markdown 正文
+ * @param {Array<{ title?: string; content?: string }>} chunks
+ * @returns {string}
+ */
+function reconstructMarkdownFromChunks(chunks) {
+  if (!Array.isArray(chunks) || chunks.length === 0) {
+    return '';
+  }
+  return chunks
+    .map((chunk) => {
+      const body = typeof chunk?.content === 'string' ? chunk.content.trim() : '';
+      const title = typeof chunk?.title === 'string' ? chunk.title.trim() : '';
+      if (!body) return '';
+      if (!title || title === '导言' || /^片段 \d+(?: \(\d+\))?$/.test(title)) {
+        return body;
+      }
+      return `## ${title}\n${body}`;
+    })
+    .filter(Boolean)
+    .join('\n\n');
+}
+
+/**
+ * 解析文档目标作用域与绑定键（自动对齐当前宿主上下文，缺少对应身份时明确报错）
+ * @param {{
+ *   requestedScope?: string;
+ *   explicitChatScopeKey?: string;
+ *   explicitCharScopeKey?: string;
+ *   existingMeta?: Record<string, any> | null;
+ *   rebindToCurrent?: boolean;
+ * }} params
+ * @param {ReturnType<typeof getActiveDocumentScopeContext>} activeScopeCtx
+ * @returns {(
+ *   | { ok: true; scope: 'chat' | 'character' | 'global'; chatScopeKey: string; charScopeKey: string }
+ *   | { ok: false; reason: string; userMessage: string }
+ * )}
+ */
+function resolveDocScopeBinding(params, activeScopeCtx) {
+  const reqRaw = typeof params.requestedScope === 'string' ? params.requestedScope.trim() : '';
+  /** @type {'chat' | 'character' | 'global'} */
+  const scope =
+    reqRaw === 'chat' || reqRaw === 'character' || reqRaw === 'global'
+      ? reqRaw
+      : params.existingMeta?.scope === 'chat' ||
+          params.existingMeta?.scope === 'character' ||
+          params.existingMeta?.scope === 'global'
+        ? params.existingMeta.scope
+        : activeScopeCtx.defaultImportScope;
+
+  if (scope === 'global') {
+    return { ok: true, scope: 'global', chatScopeKey: '', charScopeKey: '' };
+  }
+
+  if (scope === 'character') {
+    let key =
+      typeof params.explicitCharScopeKey === 'string' ? params.explicitCharScopeKey.trim() : '';
+    if (
+      !key &&
+      !params.rebindToCurrent &&
+      params.existingMeta?.scope === 'character' &&
+      typeof params.existingMeta.charScopeKey === 'string'
+    ) {
+      key = params.existingMeta.charScopeKey.trim();
+    }
+    if (!key) {
+      key = activeScopeCtx.charScopeKey;
+    }
+    if (!key) {
+      return {
+        ok: false,
+        reason: 'scope_identity_unavailable',
+        userMessage: '当前未检测到激活角色，无法绑定到“当前角色”，请改选“当前聊天”或“全局”。',
+      };
+    }
+    return { ok: true, scope: 'character', chatScopeKey: '', charScopeKey: key };
+  }
+
+  // scope === 'chat'
+  let key =
+    typeof params.explicitChatScopeKey === 'string' ? params.explicitChatScopeKey.trim() : '';
+  if (
+    !key &&
+    !params.rebindToCurrent &&
+    params.existingMeta?.scope === 'chat' &&
+    typeof params.existingMeta.chatScopeKey === 'string'
+  ) {
+    key = params.existingMeta.chatScopeKey.trim();
+  }
+  if (!key) {
+    key = activeScopeCtx.chatScopeKey;
+  }
+  if (!key) {
+    return {
+      ok: false,
+      reason: 'scope_identity_unavailable',
+      userMessage: '当前未检测到激活聊天，无法绑定到“当前聊天”，请改选“当前角色”或“全局”。',
+    };
+  }
+  return { ok: true, scope: 'chat', chatScopeKey: key, charScopeKey: '' };
+}
+
+/**
  * 生成符合 TauriTavern api.extension.store 命名约束 `[A-Za-z0-9_.-]` 的文档唯一 ID
  * @returns {string}
  */
@@ -364,30 +572,23 @@ function generateSafeDocId() {
 }
 
 /**
- * 导入（上传或粘贴）Markdown / TXT 文档，在导入期完成安全校验、拆分、字符预统计与持久化
- *
- * @param {{ name: string; rawText: string; sizeBytes?: number; existingDocId?: string }} input
- * @param {() => any} getContextFn
- * @returns {Promise<{ ok: true; meta: Record<string, any> } | { ok: false; reason: string; userMessage?: string }>}
+ * 构建拆分词条与新版本元数据（v1.6：递增 revision 并附带内容哈希）
+ * @param {{
+ *   docId: string;
+ *   name: string;
+ *   rawText: string;
+ *   prevRevision?: number;
+ *   enabled: boolean;
+ *   scope: 'chat' | 'character' | 'global';
+ *   chatScopeKey: string;
+ *   charScopeKey: string;
+ * }} params
  */
-export async function importAndPersistMarkdownDoc(input, getContextFn) {
-  const preCheck = validateMarkdownDocImportInput(input?.rawText, {
-    sizeBytes: input?.sizeBytes,
-  });
-  if (!preCheck.ok) {
-    return preCheck;
-  }
-
-  const cleanName = String(input.name || '未命名设定.md').trim() || '未命名设定.md';
-  const chunksRaw = splitMarkdownContent(cleanName, input.rawText);
+function prepareMarkdownDocPayload(params) {
+  const chunksRaw = splitMarkdownContent(params.name, params.rawText);
   if (chunksRaw.length === 0) {
-    return { ok: false, reason: 'empty_document', userMessage: '文档内容为空，未导入。' };
+    return null;
   }
-
-  const docId =
-    typeof input.existingDocId === 'string' && /^[A-Za-z0-9][A-Za-z0-9_.-]*$/.test(input.existingDocId)
-      ? input.existingDocId
-      : generateSafeDocId();
 
   let totalChars = 0;
   const preparedChunks = chunksRaw.map((chunk, idx) => {
@@ -403,31 +604,114 @@ export async function importAndPersistMarkdownDoc(input, getContextFn) {
     };
   });
 
-  const docVersion = hashStringFNV1a(
-    `${docId}|${preparedChunks.map((c) => `${c.chunkIdx}:${c.version}`).join(',')}`,
+  const nextRevision =
+    Number.isInteger(params.prevRevision) && Number(params.prevRevision) >= 1
+      ? Number(params.prevRevision) + 1
+      : 1;
+  const contentHash = hashStringFNV1a(
+    `${params.docId}|${preparedChunks.map((c) => `${c.chunkIdx}:${c.version}`).join(',')}`,
   );
+  const docVersion = `v${nextRevision}_${contentHash}`;
   const updatedAt = new Date().toISOString();
 
   const meta = {
-    docId,
-    name: cleanName,
+    docId: params.docId,
+    name: params.name,
     version: docVersion,
+    revision: nextRevision,
     chunkCount: preparedChunks.length,
     charCount: totalChars,
     updatedAt,
+    enabled: Boolean(params.enabled),
+    scope: params.scope,
+    chatScopeKey: params.scope === 'chat' ? params.chatScopeKey : '',
+    charScopeKey: params.scope === 'character' ? params.charScopeKey : '',
   };
+
+  return { meta, preparedChunks };
+}
+
+/**
+ * 导入（上传或粘贴）Markdown / TXT 文档，在导入期完成安全校验、作用域绑定、拆分、字符预统计与持久化
+ *
+ * @param {{
+ *   name: string;
+ *   rawText: string;
+ *   sizeBytes?: number;
+ *   existingDocId?: string;
+ *   scope?: 'chat' | 'character' | 'global';
+ *   chatScopeKey?: string;
+ *   charScopeKey?: string;
+ *   enabled?: boolean;
+ * }} input
+ * @param {() => any} getContextFn
+ * @returns {Promise<{ ok: true; meta: Record<string, any> } | { ok: false; reason: string; userMessage?: string }>}
+ */
+export async function importAndPersistMarkdownDoc(input, getContextFn) {
+  const preCheck = validateMarkdownDocImportInput(input?.rawText, {
+    sizeBytes: input?.sizeBytes,
+  });
+  if (!preCheck.ok) {
+    return preCheck;
+  }
+
+  const cleanName = String(input.name || '未命名设定.md').trim() || '未命名设定.md';
+  const docId =
+    typeof input.existingDocId === 'string' && /^[A-Za-z0-9][A-Za-z0-9_.-]*$/.test(input.existingDocId)
+      ? input.existingDocId
+      : generateSafeDocId();
 
   return runSerialDocTask(docId, async () => {
     const ctx = typeof getContextFn === 'function' ? getContextFn() : null;
-    const scope = getHostAccountScope(ctx);
+    const accountScope = getHostAccountScope(ctx);
+    const activeScopeCtx = getActiveDocumentScopeContext(ctx);
+    const currentCfg = getConfig(getContextFn);
+    const existingMeta = (currentCfg.dataSources?.markdownDocsMeta || []).find(
+      (/** @type {any} */ m) => m && m.docId === docId,
+    );
+
+    const scopeBinding = resolveDocScopeBinding(
+      {
+        requestedScope: input.scope,
+        explicitChatScopeKey: input.chatScopeKey,
+        explicitCharScopeKey: input.charScopeKey,
+        existingMeta: existingMeta || null,
+      },
+      activeScopeCtx,
+    );
+    if (!scopeBinding.ok) {
+      return scopeBinding;
+    }
+
+    const enabled =
+      typeof input.enabled === 'boolean'
+        ? input.enabled
+        : existingMeta
+          ? Boolean(existingMeta.enabled)
+          : true;
+
+    const prepared = prepareMarkdownDocPayload({
+      docId,
+      name: cleanName,
+      rawText: input.rawText,
+      prevRevision: existingMeta ? Number(existingMeta.revision) || 1 : 0,
+      enabled,
+      scope: scopeBinding.scope,
+      chatScopeKey: scopeBinding.chatScopeKey,
+      charScopeKey: scopeBinding.charScopeKey,
+    });
+    if (!prepared) {
+      return { ok: false, reason: 'empty_document', userMessage: '文档内容为空，未导入。' };
+    }
 
     await writeMarkdownDocumentRaw(
       docId,
       {
-        ...meta,
-        chunks: preparedChunks,
+        ...prepared.meta,
+        rawText: input.rawText,
+        chunks: prepared.preparedChunks,
       },
-      { accountHandle: scope.handle, accountConfirmed: scope.confirmed },
+      { accountHandle: accountScope.handle, accountConfirmed: accountScope.confirmed },
     );
 
     mutateConfig(
@@ -436,14 +720,238 @@ export async function importAndPersistMarkdownDoc(input, getContextFn) {
         const list = Array.isArray(draft.dataSources.markdownDocsMeta)
           ? draft.dataSources.markdownDocsMeta.filter((m) => m && m.docId !== docId)
           : [];
-        list.push(meta);
+        list.push(prepared.meta);
         draft.dataSources.markdownDocsMeta = list;
       },
       { reason: 'markdown_doc_imported', bumpVersion: true },
     );
 
-    return { ok: /** @type {const} */ (true), meta };
+    return { ok: /** @type {const} */ (true), meta: prepared.meta };
   });
+}
+
+/**
+ * 按需从持久化存储异步加载单条文档的完整原始正文供在线查看与编辑（大文档正文绝不写入 extension_settings）
+ *
+ * @param {string} docId
+ * @param {() => any} getContextFn
+ * @returns {Promise<(
+ *   | { ok: true; meta: NonNullable<ReturnType<typeof normalizeMarkdownDocMeta>>; rawText: string }
+ *   | { ok: false; reason: string; userMessage: string }
+ * )>}
+ */
+export async function loadMarkdownDocForEditing(docId, getContextFn) {
+  if (typeof docId !== 'string' || !docId.trim()) {
+    return { ok: false, reason: 'invalid_doc_id', userMessage: '文档标识无效。' };
+  }
+  const cleanId = docId.trim();
+  const cfg = getConfig(getContextFn);
+  const rawMeta = (cfg.dataSources?.markdownDocsMeta || []).find(
+    (/** @type {any} */ m) => m && m.docId === cleanId,
+  );
+  const meta = normalizeMarkdownDocMeta(rawMeta);
+  if (!meta) {
+    return { ok: false, reason: 'doc_not_found', userMessage: '未在文档列表中找到目标文档。' };
+  }
+
+  const ctx = typeof getContextFn === 'function' ? getContextFn() : null;
+  const accountScope = getHostAccountScope(ctx);
+  let record = null;
+  try {
+    record = await loadMarkdownDocument(cleanId, {
+      accountHandle: accountScope.handle,
+      accountConfirmed: accountScope.confirmed,
+      expectedVersion: meta.version || undefined,
+    });
+  } catch {
+    return { ok: false, reason: 'storage_read_failed', userMessage: '读取文档存储失败，请稍后重试。' };
+  }
+
+  if (!record || typeof record !== 'object' || record.docId !== cleanId) {
+    return {
+      ok: false,
+      reason: 'doc_storage_missing',
+      userMessage: '未在本地存储中找到该文档正文，建议删除后重新导入。',
+    };
+  }
+
+  const rawText =
+    typeof record.rawText === 'string' && record.rawText.length > 0
+      ? record.rawText
+      : reconstructMarkdownFromChunks(record.chunks);
+
+  return { ok: true, meta, rawText };
+}
+
+/**
+ * 在线修改独立 Markdown 文档（标题 / 作用域 / 完整正文 / 启用状态）(v1.6 §2.1)
+ * - 修改正文时强制复用 validateMarkdownDocImportInput，拦截服务账号 JSON / PEM 私钥 / 二进制 / 超限 / 空白且绝不破坏原文档
+ * - 按 docId 串行提交，触发数据版本递增、旧缓存失效与在途任务取消
+ *
+ * @param {string} docId
+ * @param {{
+ *   name?: string;
+ *   rawText?: string;
+ *   scope?: 'chat' | 'character' | 'global';
+ *   chatScopeKey?: string;
+ *   charScopeKey?: string;
+ *   rebindToCurrent?: boolean;
+ *   enabled?: boolean;
+ * }} updates
+ * @param {() => any} getContextFn
+ * @returns {Promise<{ ok: true; meta: Record<string, any> } | { ok: false; reason: string; userMessage: string }>}
+ */
+export async function updatePersistedMarkdownDoc(docId, updates, getContextFn) {
+  if (typeof docId !== 'string' || !docId.trim()) {
+    return { ok: false, reason: 'invalid_doc_id', userMessage: '文档标识无效。' };
+  }
+  const cleanId = docId.trim();
+
+  // 修改正文前先做前置校验：不合规直接拒绝，绝不触碰原文档
+  if (updates && updates.rawText !== undefined) {
+    const preCheck = validateMarkdownDocImportInput(updates.rawText);
+    if (!preCheck.ok) {
+      return preCheck;
+    }
+  }
+
+  return runSerialDocTask(cleanId, async () => {
+    const ctx = typeof getContextFn === 'function' ? getContextFn() : null;
+    const accountScope = getHostAccountScope(ctx);
+    const activeScopeCtx = getActiveDocumentScopeContext(ctx);
+    const currentCfg = getConfig(getContextFn);
+    const rawExisting = (currentCfg.dataSources?.markdownDocsMeta || []).find(
+      (/** @type {any} */ m) => m && m.docId === cleanId,
+    );
+    const existingMeta = normalizeMarkdownDocMeta(rawExisting);
+    if (!existingMeta) {
+      return { ok: false, reason: 'doc_not_found', userMessage: '未找到目标文档，可能已被删除。' };
+    }
+
+    const nextName =
+      typeof updates?.name === 'string' && updates.name.trim()
+        ? updates.name.trim()
+        : existingMeta.name;
+    const nextEnabled =
+      typeof updates?.enabled === 'boolean' ? updates.enabled : existingMeta.enabled;
+
+    const scopeBinding = resolveDocScopeBinding(
+      {
+        requestedScope: updates?.scope,
+        explicitChatScopeKey: updates?.chatScopeKey,
+        explicitCharScopeKey: updates?.charScopeKey,
+        existingMeta,
+        rebindToCurrent: Boolean(updates?.rebindToCurrent),
+      },
+      activeScopeCtx,
+    );
+    if (!scopeBinding.ok) {
+      return scopeBinding;
+    }
+
+    // 情况 A：包含正文更新 -> 重新拆分、递增 revision & version、写入存储并更新元数据
+    if (updates && updates.rawText !== undefined) {
+      const prepared = prepareMarkdownDocPayload({
+        docId: cleanId,
+        name: nextName,
+        rawText: updates.rawText,
+        prevRevision: existingMeta.revision,
+        enabled: nextEnabled,
+        scope: scopeBinding.scope,
+        chatScopeKey: scopeBinding.chatScopeKey,
+        charScopeKey: scopeBinding.charScopeKey,
+      });
+      if (!prepared) {
+        return { ok: false, reason: 'empty_document', userMessage: '文档内容为空，未保存修改。' };
+      }
+
+      await writeMarkdownDocumentRaw(
+        cleanId,
+        {
+          ...prepared.meta,
+          rawText: updates.rawText,
+          chunks: prepared.preparedChunks,
+        },
+        { accountHandle: accountScope.handle, accountConfirmed: accountScope.confirmed },
+      );
+
+      mutateConfig(
+        getContextFn,
+        (draft) => {
+          const list = Array.isArray(draft.dataSources.markdownDocsMeta)
+            ? draft.dataSources.markdownDocsMeta.map((/** @type {any} */ m) =>
+                m && m.docId === cleanId ? prepared.meta : m,
+              )
+            : [prepared.meta];
+          draft.dataSources.markdownDocsMeta = list;
+        },
+        { reason: 'markdown_doc_updated', bumpVersion: true },
+      );
+
+      return { ok: /** @type {const} */ (true), meta: prepared.meta };
+    }
+
+    // 情况 B：仅修改启用开关、作用域或标题 -> 保留持久化正文与 version，递增数据版本并立即失效缓存与在途任务
+    const nextMeta = {
+      ...existingMeta,
+      name: nextName,
+      enabled: nextEnabled,
+      scope: scopeBinding.scope,
+      chatScopeKey: scopeBinding.chatScopeKey,
+      charScopeKey: scopeBinding.charScopeKey,
+      updatedAt: new Date().toISOString(),
+    };
+
+    bumpDataVersion('markdown_doc_meta_updated', `md:${cleanId}:`);
+
+    mutateConfig(
+      getContextFn,
+      (draft) => {
+        if (Array.isArray(draft.dataSources.markdownDocsMeta)) {
+          draft.dataSources.markdownDocsMeta = draft.dataSources.markdownDocsMeta.map(
+            (/** @type {any} */ m) => (m && m.docId === cleanId ? nextMeta : m),
+          );
+        }
+      },
+      { reason: 'markdown_doc_meta_updated', bumpVersion: true },
+    );
+
+    return { ok: /** @type {const} */ (true), meta: nextMeta };
+  });
+}
+
+/**
+ * 切换单条 Markdown 文档的启用/停用状态（绝不删除原文档；立即递增数据版本、失效缓存并取消在途任务）
+ *
+ * @param {string} docId
+ * @param {boolean} enabled
+ * @param {() => any} getContextFn
+ * @returns {Promise<{ ok: true; meta: Record<string, any> } | { ok: false; reason: string; userMessage: string }>}
+ */
+export function setMarkdownDocEnabled(docId, enabled, getContextFn) {
+  return updatePersistedMarkdownDoc(docId, { enabled: Boolean(enabled) }, getContextFn);
+}
+
+/**
+ * 切换单条 Markdown 文档的作用域绑定（当前角色 / 当前聊天 / 全局）
+ *
+ * @param {string} docId
+ * @param {'chat' | 'character' | 'global'} scope
+ * @param {() => any} getContextFn
+ * @param {{ rebindToCurrent?: boolean; chatScopeKey?: string; charScopeKey?: string }} [opts]
+ * @returns {Promise<{ ok: true; meta: Record<string, any> } | { ok: false; reason: string; userMessage: string }>}
+ */
+export function setMarkdownDocScope(docId, scope, getContextFn, opts = {}) {
+  return updatePersistedMarkdownDoc(
+    docId,
+    {
+      scope,
+      rebindToCurrent: opts.rebindToCurrent !== false,
+      chatScopeKey: opts.chatScopeKey,
+      charScopeKey: opts.charScopeKey,
+    },
+    getContextFn,
+  );
 }
 
 /**
@@ -805,13 +1313,30 @@ export function computeCandidateManifestFingerprint(entries) {
 }
 
 /**
- * 读取并过滤本轮可用词条（现有世界书 + 持久化 Markdown 文档），输出不可变 StandardEntry[] 快照
+ * 未来情景记忆模块（v1.8）数据源合并钩子占位函数 (v1.6 §2.4)
+ * 按当前会话/角色作用域上下文读取情景记忆词条；v1.6 默认返回空数组。
+ *
+ * @param {ReturnType<typeof getActiveDocumentScopeContext>} _scopeContext
+ * @param {{ signal?: AbortSignal; config?: Record<string, any> }} [_options]
+ * @returns {Promise<ReadonlyArray<Omit<import('./strategies/baseStrategy.js').StandardEntry, 'id'>>>}
+ */
+export async function loadMemoryEntries(_scopeContext, _options = {}) {
+  return Object.freeze([]);
+}
+
+/**
+ * 读取并过滤本轮可用词条（现有世界书 + 启用且命中作用域的 Markdown 文档 + 预留记忆模块），输出不可变 StandardEntry[] 快照
  *
  * @param {Record<string, any>} config
  * @param {{ normalizedType: 'normal' | 'swipe' | 'regenerate'; ctx: any }} turnMeta
  * @param {{ signal: AbortSignal }} options
  * @returns {Promise<(
- *   | { ok: true; entries: ReadonlyArray<Readonly<import('./strategies/baseStrategy.js').StandardEntry>>; skippedRestrictedCount: number }
+ *   | {
+ *       ok: true;
+ *       entries: ReadonlyArray<Readonly<import('./strategies/baseStrategy.js').StandardEntry>>;
+ *       skippedRestrictedCount: number;
+ *       activeDocCount: number;
+ *     }
  *   | { ok: false; reason: string }
  * )>}
  */
@@ -819,6 +1344,11 @@ export async function loadCandidateEntries(config, turnMeta, options) {
   if (options.signal.aborted) {
     return { ok: false, reason: 'aborted' };
   }
+
+  const rawPreviewChars = Number(config.retrieval?.indexPreviewChars);
+  const previewChars = Number.isFinite(rawPreviewChars)
+    ? Math.min(160, Math.max(40, Math.round(rawPreviewChars)))
+    : 80;
 
   // 离线 Mock 演练模式
   if (config.stage1Mock?.enabled) {
@@ -833,6 +1363,7 @@ export async function loadCandidateEntries(config, turnMeta, options) {
 
     const entries = STAGE1_MOCK_RAW_ENTRIES.map((item, idx) => {
       const version = hashStringFNV1a(`${item.title}\0${item.content}`);
+      const isLorebook = item.key.startsWith('lb:');
       /** @type {Readonly<import('./strategies/baseStrategy.js').StandardEntry>} */
       const entry = Object.freeze({
         id: formatShortEntryId(idx),
@@ -841,7 +1372,10 @@ export async function loadCandidateEntries(config, turnMeta, options) {
         title: item.title,
         content: item.content,
         tags: Object.freeze([...item.tags]),
-        source: item.key.startsWith('lb:') ? 'lorebook' : 'markdown',
+        source: isLorebook ? 'lorebook' : 'markdown',
+        scope: 'global',
+        primaryKey: isLorebook ? item.tags[0] || '' : '',
+        preview: buildEntryPreview(item.content, previewChars),
       });
       return entry;
     });
@@ -850,6 +1384,7 @@ export async function loadCandidateEntries(config, turnMeta, options) {
       ok: true,
       entries: Object.freeze(entries),
       skippedRestrictedCount: 0,
+      activeDocCount: 1,
     };
   }
 
@@ -857,15 +1392,26 @@ export async function loadCandidateEntries(config, turnMeta, options) {
     ? config.dataSources.lorebooks.filter((b) => typeof b === 'string' && b.trim())
     : [];
   const nonConstantOnly = Boolean(config.dataSources?.nonConstantOnly);
-  const mdMetas = Array.isArray(config.dataSources?.markdownDocsMeta)
-    ? config.dataSources.markdownDocsMeta.filter((m) => m && typeof m.docId === 'string')
-    : [];
+  const activeScopeCtx = getActiveDocumentScopeContext(turnMeta.ctx);
 
-  if (selectedBooks.length === 0 && mdMetas.length === 0) {
+  // v1.6 §2.1：读取外挂文档前强制过滤 enabled === true 且严格匹配当前作用域
+  const allMdMetas = Array.isArray(config.dataSources?.markdownDocsMeta)
+    ? config.dataSources.markdownDocsMeta
+        .map((m) => normalizeMarkdownDocMeta(m))
+        .filter((m) => m !== null)
+    : [];
+  const activeMdMetas = allMdMetas.filter((docMeta) =>
+    isMarkdownDocActiveInScope(docMeta, activeScopeCtx),
+  );
+
+  const memoryEnabled = Boolean(config.memoryConfig?.enabled);
+
+  if (selectedBooks.length === 0 && activeMdMetas.length === 0 && !memoryEnabled) {
     return {
       ok: true,
       entries: Object.freeze([]),
       skippedRestrictedCount: 0,
+      activeDocCount: 0,
     };
   }
 
@@ -944,6 +1490,7 @@ export async function loadCandidateEntries(config, turnMeta, options) {
         ? entry.keysecondary.filter((k) => typeof k === 'string' && k.trim()).map((k) => k.trim())
         : [];
       const tags = Array.from(new Set([...primaryKeys, ...secondaryKeys]));
+      const primaryKey = primaryKeys[0] || '';
 
       // P1-05：词条无标题/注释且无关键词时，使用中性临时编号兜底，绝不带书名或 UID
       const commentTitle = typeof entry.comment === 'string' ? entry.comment.trim() : '';
@@ -960,13 +1507,16 @@ export async function loadCandidateEntries(config, turnMeta, options) {
         content,
         tags: Object.freeze(tags),
         source: 'lorebook',
+        scope: 'global',
+        primaryKey,
+        preview: buildEntryPreview(content, previewChars),
       });
     }
   }
 
-  // 2. 读取持久化 Markdown / TXT 文档并严格校验 docId / version / chunkCount / 块完整性 (P1-04 & P2-12)
-  const scope = getHostAccountScope(turnMeta.ctx);
-  for (const docMeta of mdMetas) {
+  // 2. 读取启用且命中作用域的持久化 Markdown / TXT 文档并严格校验 docId / version / chunkCount / 块完整性 (P1-04 & P2-12)
+  const accountScope = getHostAccountScope(turnMeta.ctx);
+  for (const docMeta of activeMdMetas) {
     if (options.signal.aborted) {
       return { ok: false, reason: 'aborted' };
     }
@@ -975,8 +1525,8 @@ export async function loadCandidateEntries(config, turnMeta, options) {
     try {
       docRecord = await raceWithAbortSignal(
         loadMarkdownDocument(docMeta.docId, {
-          accountHandle: scope.handle,
-          accountConfirmed: scope.confirmed,
+          accountHandle: accountScope.handle,
+          accountConfirmed: accountScope.confirmed,
           expectedVersion: typeof docMeta.version === 'string' ? docMeta.version : undefined,
         }),
         options.signal,
@@ -1062,11 +1612,47 @@ export async function loadCandidateEntries(config, turnMeta, options) {
         content: vc.content,
         tags: Object.freeze([]),
         source: 'markdown',
+        scope: docMeta.scope,
+        primaryKey: '',
+        preview: buildEntryPreview(vc.content, previewChars),
       });
     }
   }
 
-  // 3. 分配仅限本轮请求内有效的临时短 ID (E001, E002...) 并冻结整个快照
+  // 3. 预留记忆模块数据源合并钩子 (v1.6 §2.4，默认返回 [])
+  if (memoryEnabled) {
+    if (options.signal.aborted) {
+      return { ok: false, reason: 'aborted' };
+    }
+    let memEntries = [];
+    try {
+      memEntries = Array.from(
+        await raceWithAbortSignal(
+          loadMemoryEntries(activeScopeCtx, { signal: options.signal, config }),
+          options.signal,
+        ),
+      );
+    } catch {
+      return { ok: false, reason: options.signal.aborted ? 'aborted' : 'source_unavailable' };
+    }
+    for (const mem of memEntries) {
+      if (!mem || typeof mem.content !== 'string' || !mem.content.trim()) continue;
+      collected.push({
+        sourceKey: mem.sourceKey,
+        version: mem.version || hashStringFNV1a(`${mem.title || ''}\0${mem.content}`),
+        title: mem.title || formatShortEntryId(collected.length),
+        content: mem.content.trim(),
+        tags: Object.freeze(Array.isArray(mem.tags) ? [...mem.tags] : []),
+        source: 'memory',
+        scope: mem.scope || config.memoryConfig?.defaultScope || 'chat',
+        primaryKey: '',
+        preview: mem.preview || buildEntryPreview(mem.content, previewChars),
+        meta: mem.meta,
+      });
+    }
+  }
+
+  // 4. 分配仅限本轮请求内有效的临时短 ID (E001, E002...) 并冻结整个快照
   const frozenEntries = collected.map((item, idx) =>
     Object.freeze({
       id: formatShortEntryId(idx),
@@ -1076,6 +1662,10 @@ export async function loadCandidateEntries(config, turnMeta, options) {
       content: item.content,
       tags: item.tags,
       source: item.source,
+      scope: item.scope,
+      primaryKey: item.primaryKey || '',
+      preview: item.preview || '',
+      ...(item.meta ? { meta: Object.freeze({ ...item.meta }) } : {}),
     }),
   );
 
@@ -1083,5 +1673,6 @@ export async function loadCandidateEntries(config, turnMeta, options) {
     ok: true,
     entries: Object.freeze(frozenEntries),
     skippedRestrictedCount,
+    activeDocCount: activeMdMetas.length,
   };
 }

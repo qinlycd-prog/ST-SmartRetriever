@@ -34,6 +34,7 @@ import {
   inferModelCapacityHint,
   maskClientEmail,
   mutateConfig,
+  normalizeMarkdownDocMeta,
   parseAndValidateVertexServiceAccount,
   restoreMigratedLegacyProfile,
   selectActiveProvider,
@@ -43,6 +44,7 @@ import {
 } from './modules/config.js';
 import {
   detectNativeLorebookOverlaps,
+  getActiveDocumentScopeContext,
   getHostAccountHandle,
   getHostContext,
   listAvailableLorebooks,
@@ -51,7 +53,10 @@ import {
 import {
   MAX_MARKDOWN_IMPORT_BYTES,
   importAndPersistMarkdownDoc,
+  loadMarkdownDocForEditing,
   removePersistedMarkdownDoc,
+  setMarkdownDocEnabled,
+  updatePersistedMarkdownDoc,
 } from './modules/dataSources.js';
 import {
   clearVertexTokenCache,
@@ -95,6 +100,11 @@ let mountInProgress = false;
 
 /** 会话 UI 世代号：切聊/切角色递增，阻止过期异步回调回填已清空界面 (P1-05) */
 let uiSessionGeneration = 1;
+
+/** 在线文档编辑态内存缓冲（关闭编辑器或切聊/切角色时立即清空 v1.6 §2.1） */
+/** @type {{ docId: string; originalScope: 'chat' | 'character' | 'global'; isOutOfScope: boolean } | null} */
+let editingDocState = null;
+let editorLoadToken = 0;
 
 /** 按渠道缓存已拉取的模型列表，切换渠道时无损保留各自下拉选项 */
 /** @type {Map<string, string[]>} */
@@ -613,72 +623,338 @@ async function renderLorebookChecklistUI(opts = {}) {
 }
 
 /**
- * 纯文本渲染已导入的 Markdown / TXT 文档列表
+ * 同步导入/粘贴区的作用域绑定下拉框与当前上下文提示 (v1.6 §2.1)
+ * @param {{ resetSelection?: boolean }} [opts]
  */
-function renderMarkdownDocsListUI() {
-  const listEl = queryPanelEl('st_sr_md_doc_list');
-  if (!listEl) return;
+function syncImportScopeSelectorUI(opts = {}) {
+  const scopeSelect = /** @type {HTMLSelectElement | null} */ (queryPanelEl('st_sr_md_import_scope'));
+  const hintEl = queryPanelEl('st_sr_md_scope_context_hint');
+  const scopeCtx = getActiveDocumentScopeContext(getHostContext());
 
-  const cfg = getConfig(getHostContext);
-  const docs = Array.isArray(cfg.dataSources?.markdownDocsMeta)
-    ? cfg.dataSources.markdownDocsMeta
-    : [];
+  if (scopeSelect && (opts.resetSelection || !scopeSelect.dataset.userTouched)) {
+    scopeSelect.value = scopeCtx.defaultImportScope;
+  }
 
-  listEl.replaceChildren();
+  if (hintEl) {
+    if (scopeCtx.isGroup) {
+      hintEl.textContent = '当前为群聊环境（本扩展仅单聊生效），可先选“全局”管理通用文档。';
+    } else {
+      const charPart = scopeCtx.charScopeKey ? `当前角色：${scopeCtx.charScopeKey}` : '未检测到激活角色';
+      const chatPart = scopeCtx.chatScopeKey ? '已绑定当前聊天会话' : '未检测到当前聊天';
+      hintEl.textContent = `${charPart} · ${chatPart}`;
+    }
+  }
+}
 
-  if (docs.length === 0) {
-    const emptyLi = document.createElement('li');
-    emptyLi.className = 'st-sr-hint';
-    emptyLi.textContent = '（尚未导入独立 Markdown / TXT 设定文档）';
-    listEl.appendChild(emptyLi);
+/**
+ * 关闭并彻底清空在线文档编辑面板的内存缓冲（关闭/取消/保存/切聊时必调 v1.6 §2.1）
+ */
+function closeMarkdownDocEditorUI() {
+  editorLoadToken += 1;
+  editingDocState = null;
+
+  const panel = queryPanelEl('st_sr_md_editor_panel');
+  const nameInput = /** @type {HTMLInputElement | null} */ (queryPanelEl('st_sr_md_edit_name'));
+  const scopeSelect = /** @type {HTMLSelectElement | null} */ (queryPanelEl('st_sr_md_edit_scope'));
+  const scopeHint = queryPanelEl('st_sr_md_edit_scope_hint');
+  const contentArea = /** @type {HTMLTextAreaElement | null} */ (queryPanelEl('st_sr_md_edit_content'));
+  const feedbackEl = queryPanelEl('st_sr_md_edit_feedback');
+  const saveBtn = /** @type {HTMLButtonElement | null} */ (queryPanelEl('st_sr_md_edit_save_btn'));
+
+  if (nameInput) nameInput.value = '';
+  if (contentArea) {
+    contentArea.value = '';
+    contentArea.disabled = false;
+  }
+  if (scopeHint) scopeHint.textContent = '';
+  if (feedbackEl) feedbackEl.textContent = '';
+  if (saveBtn) saveBtn.disabled = false;
+  if (scopeSelect) {
+    const keepOpt = scopeSelect.querySelector('option[value="keep"]');
+    if (keepOpt) keepOpt.remove();
+  }
+  if (panel) panel.hidden = true;
+}
+
+/**
+ * 判断一条规范化文档元数据的作用域是否命中当前会话（不考虑 enabled 开关，用于 UI 分组展示）
+ * @param {NonNullable<ReturnType<typeof normalizeMarkdownDocMeta>>} doc
+ * @param {ReturnType<typeof getActiveDocumentScopeContext>} scopeCtx
+ * @returns {boolean}
+ */
+function isDocScopeMatchingCurrentSession(doc, scopeCtx) {
+  if (doc.scope === 'global') return true;
+  if (doc.scope === 'character') {
+    return Boolean(scopeCtx.charScopeKey && doc.charScopeKey && scopeCtx.charScopeKey === doc.charScopeKey);
+  }
+  if (doc.scope === 'chat') {
+    return Boolean(scopeCtx.chatScopeKey && doc.chatScopeKey && scopeCtx.chatScopeKey === doc.chatScopeKey);
+  }
+  return false;
+}
+
+/**
+ * 打开移动端友好在线查看 / 编辑面板并按需异步加载持久化正文 (v1.6 §2.1)
+ * @param {string} docId
+ */
+async function openMarkdownDocEditorUI(docId) {
+  const panel = queryPanelEl('st_sr_md_editor_panel');
+  const headingEl = queryPanelEl('st_sr_md_editor_heading');
+  const nameInput = /** @type {HTMLInputElement | null} */ (queryPanelEl('st_sr_md_edit_name'));
+  const scopeSelect = /** @type {HTMLSelectElement | null} */ (queryPanelEl('st_sr_md_edit_scope'));
+  const scopeHint = queryPanelEl('st_sr_md_edit_scope_hint');
+  const contentArea = /** @type {HTMLTextAreaElement | null} */ (queryPanelEl('st_sr_md_edit_content'));
+  const feedbackEl = queryPanelEl('st_sr_md_edit_feedback');
+  const saveBtn = /** @type {HTMLButtonElement | null} */ (queryPanelEl('st_sr_md_edit_save_btn'));
+  if (!panel || !nameInput || !scopeSelect || !contentArea) return;
+
+  const myToken = ++editorLoadToken;
+  const genAtStart = uiSessionGeneration;
+
+  panel.hidden = false;
+  if (headingEl) headingEl.textContent = '正在加载文档正文...';
+  nameInput.value = '';
+  contentArea.value = '';
+  contentArea.disabled = true;
+  if (saveBtn) saveBtn.disabled = true;
+  if (feedbackEl) feedbackEl.textContent = '按需从本地持久化存储加载中...';
+
+  const res = await loadMarkdownDocForEditing(docId, getHostContext);
+  if (myToken !== editorLoadToken || genAtStart !== uiSessionGeneration) {
     return;
   }
 
-  for (const doc of docs) {
-    if (!doc || typeof doc.docId !== 'string') continue;
-
-    const li = document.createElement('li');
-    li.className = 'st-sr-doc-item';
-
-    const infoDiv = document.createElement('div');
-    infoDiv.className = 'st-sr-doc-info';
-
-    const nameSpan = document.createElement('span');
-    nameSpan.className = 'st-sr-doc-name';
-    nameSpan.textContent = String(doc.name || doc.docId);
-
-    const metaSpan = document.createElement('span');
-    metaSpan.className = 'st-sr-doc-meta';
-    metaSpan.textContent = `已拆分为 ${Number(doc.chunkCount) || 0} 条词条 · 共 ${Number(doc.charCount) || 0} 字`;
-
-    infoDiv.appendChild(nameSpan);
-    infoDiv.appendChild(metaSpan);
-
-    const delBtn = document.createElement('button');
-    delBtn.type = 'button';
-    delBtn.className = 'menu_button st-sr-chip';
-    delBtn.textContent = '删除';
-    delBtn.addEventListener('click', async () => {
-      delBtn.disabled = true;
-      const statusEl = queryPanelEl('st_sr_md_status');
-      try {
-        await removePersistedMarkdownDoc(doc.docId, getHostContext);
-        if (statusEl) {
-          statusEl.textContent = `已删除文档：${doc.name}`;
-        }
-        renderMarkdownDocsListUI();
-      } catch {
-        if (statusEl) {
-          statusEl.textContent = '删除文档时发生存储错误';
-        }
-        delBtn.disabled = false;
-      }
-    });
-
-    li.appendChild(infoDiv);
-    li.appendChild(delBtn);
-    listEl.appendChild(li);
+  if (!res.ok) {
+    if (headingEl) headingEl.textContent = '加载失败';
+    if (feedbackEl) feedbackEl.textContent = res.userMessage;
+    contentArea.disabled = true;
+    if (saveBtn) saveBtn.disabled = true;
+    return;
   }
+
+  const scopeCtx = getActiveDocumentScopeContext(getHostContext());
+  const isOutOfScope = !isDocScopeMatchingCurrentSession(res.meta, scopeCtx);
+  editingDocState = {
+    docId: res.meta.docId,
+    originalScope: res.meta.scope,
+    isOutOfScope,
+  };
+
+  if (headingEl) headingEl.textContent = `查看 / 编辑：${res.meta.name}`;
+  nameInput.value = res.meta.name;
+
+  const oldKeep = scopeSelect.querySelector('option[value="keep"]');
+  if (oldKeep) oldKeep.remove();
+  if (isOutOfScope) {
+    const keepOpt = document.createElement('option');
+    keepOpt.value = 'keep';
+    keepOpt.textContent =
+      res.meta.scope === 'character'
+        ? '保持原绑定（其他角色）'
+        : '保持原绑定（其他聊天）';
+    scopeSelect.insertBefore(keepOpt, scopeSelect.firstChild);
+    scopeSelect.value = 'keep';
+  } else {
+    scopeSelect.value = res.meta.scope;
+  }
+
+  if (scopeHint) {
+    scopeHint.textContent = isOutOfScope
+      ? '该文档当前归属其他角色/会话；下拉改选“当前角色 / 当前聊天 / 全局”即可立即切换绑定。'
+      : '切换作用域后将在保存修改时生效；仅本地存储标题与正文，不向模型泄露文件名。';
+  }
+
+  contentArea.value = res.rawText;
+  contentArea.disabled = false;
+  if (saveBtn) saveBtn.disabled = false;
+  if (feedbackEl) {
+    feedbackEl.textContent = `当前版本 ${res.meta.version || 'v1'} · ${res.meta.chunkCount} 条词条`;
+  }
+
+  try {
+    panel.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  } catch {
+    // ignore
+  }
+}
+
+/**
+ * 构建单条独立文档卡片 DOM（纯文本渲染，含启用勾选、作用域徽标、词条数、查看/编辑、删除）
+ * @param {NonNullable<ReturnType<typeof normalizeMarkdownDocMeta>>} doc
+ * @param {boolean} isOutOfScope
+ * @returns {HTMLLIElement}
+ */
+function createMarkdownDocCardElement(doc, isOutOfScope) {
+  const li = document.createElement('li');
+  li.className = doc.enabled ? 'st-sr-doc-item' : 'st-sr-doc-item st-sr-doc-item-disabled';
+
+  const leftDiv = document.createElement('div');
+  leftDiv.className = 'st-sr-doc-left';
+
+  const toggleCb = document.createElement('input');
+  toggleCb.type = 'checkbox';
+  toggleCb.className = 'st-sr-doc-toggle';
+  toggleCb.checked = Boolean(doc.enabled);
+  toggleCb.setAttribute('aria-label', `启用文档 ${doc.name}`);
+  toggleCb.addEventListener('change', async () => {
+    toggleCb.disabled = true;
+    const statusEl = queryPanelEl('st_sr_md_status');
+    try {
+      const res = await setMarkdownDocEnabled(doc.docId, toggleCb.checked, getHostContext);
+      if (statusEl) {
+        statusEl.textContent = res.ok
+          ? toggleCb.checked
+            ? `已启用文档「${doc.name}」`
+            : `已停用文档「${doc.name}」（保留原文档，不参与检索）`
+          : res.userMessage;
+      }
+      renderMarkdownDocsListUI();
+    } catch {
+      toggleCb.checked = !toggleCb.checked;
+      toggleCb.disabled = false;
+      if (statusEl) statusEl.textContent = '切换文档启用状态失败。';
+    }
+  });
+
+  const infoDiv = document.createElement('div');
+  infoDiv.className = 'st-sr-doc-info';
+
+  const titleRow = document.createElement('div');
+  titleRow.className = 'st-sr-doc-title-row';
+
+  const nameSpan = document.createElement('span');
+  nameSpan.className = 'st-sr-doc-name';
+  nameSpan.textContent = String(doc.name || doc.docId);
+
+  const scopeBadge = document.createElement('span');
+  scopeBadge.className = 'st-sr-scope-badge';
+  if (isOutOfScope) {
+    scopeBadge.dataset.scope = 'other';
+    scopeBadge.textContent = doc.scope === 'character' ? '其他角色' : '其他聊天';
+  } else {
+    scopeBadge.dataset.scope = doc.scope;
+    scopeBadge.textContent =
+      doc.scope === 'character' ? '当前角色' : doc.scope === 'chat' ? '当前聊天' : '全局';
+  }
+
+  titleRow.appendChild(nameSpan);
+  titleRow.appendChild(scopeBadge);
+
+  const metaSpan = document.createElement('span');
+  metaSpan.className = 'st-sr-doc-meta';
+  const disabledTag = doc.enabled ? '' : ' · 已停用';
+  metaSpan.textContent = `已拆分为 ${Number(doc.chunkCount) || 0} 条词条 · 共 ${Number(doc.charCount) || 0} 字${disabledTag}`;
+
+  infoDiv.appendChild(titleRow);
+  infoDiv.appendChild(metaSpan);
+
+  leftDiv.appendChild(toggleCb);
+  leftDiv.appendChild(infoDiv);
+
+  const actionsDiv = document.createElement('div');
+  actionsDiv.className = 'st-sr-doc-actions';
+
+  const editBtn = document.createElement('button');
+  editBtn.type = 'button';
+  editBtn.className = 'menu_button st-sr-chip';
+  editBtn.textContent = '查看 / 编辑';
+  editBtn.addEventListener('click', () => {
+    void openMarkdownDocEditorUI(doc.docId);
+  });
+
+  const delBtn = document.createElement('button');
+  delBtn.type = 'button';
+  delBtn.className = 'menu_button st-sr-chip';
+  delBtn.textContent = '删除';
+  delBtn.addEventListener('click', async () => {
+    delBtn.disabled = true;
+    const statusEl = queryPanelEl('st_sr_md_status');
+    try {
+      await removePersistedMarkdownDoc(doc.docId, getHostContext);
+      if (editingDocState && editingDocState.docId === doc.docId) {
+        closeMarkdownDocEditorUI();
+      }
+      if (statusEl) {
+        statusEl.textContent = `已删除文档：${doc.name}`;
+      }
+      renderMarkdownDocsListUI();
+    } catch {
+      if (statusEl) {
+        statusEl.textContent = '删除文档时发生存储错误';
+      }
+      delBtn.disabled = false;
+    }
+  });
+
+  actionsDiv.appendChild(editBtn);
+  actionsDiv.appendChild(delBtn);
+
+  li.appendChild(leftDiv);
+  li.appendChild(actionsDiv);
+  return li;
+}
+
+/**
+ * 纯文本渲染已导入的 Markdown / TXT 文档分组列表（当前会话生效文档 vs 其他角色/会话折叠组 v1.6 §2.1）
+ */
+function renderMarkdownDocsListUI() {
+  const listEl = queryPanelEl('st_sr_md_doc_list');
+  const otherDetails = queryPanelEl('st_sr_md_other_docs_details');
+  const otherSummary = queryPanelEl('st_sr_md_other_docs_summary');
+  const otherListEl = queryPanelEl('st_sr_md_other_doc_list');
+  if (!listEl) return;
+
+  const cfg = getConfig(getHostContext);
+  const scopeCtx = getActiveDocumentScopeContext(getHostContext());
+  const rawDocs = Array.isArray(cfg.dataSources?.markdownDocsMeta)
+    ? cfg.dataSources.markdownDocsMeta
+    : [];
+  const docs = rawDocs
+    .map((item) => normalizeMarkdownDocMeta(item))
+    .filter((item) => item !== null);
+
+  /** @type {Array<NonNullable<ReturnType<typeof normalizeMarkdownDocMeta>>>} */
+  const activeScopeDocs = [];
+  /** @type {Array<NonNullable<ReturnType<typeof normalizeMarkdownDocMeta>>>} */
+  const otherScopeDocs = [];
+
+  for (const doc of docs) {
+    if (isDocScopeMatchingCurrentSession(doc, scopeCtx)) {
+      activeScopeDocs.push(doc);
+    } else {
+      otherScopeDocs.push(doc);
+    }
+  }
+
+  listEl.replaceChildren();
+  if (activeScopeDocs.length === 0) {
+    const emptyLi = document.createElement('li');
+    emptyLi.className = 'st-sr-hint';
+    emptyLi.textContent =
+      otherScopeDocs.length > 0
+        ? '（当前会话暂无匹配作用域的文档，可在下方折叠分组中查看其他角色/会话文档）'
+        : '（尚未导入独立 Markdown / TXT 设定文档）';
+    listEl.appendChild(emptyLi);
+  } else {
+    for (const doc of activeScopeDocs) {
+      listEl.appendChild(createMarkdownDocCardElement(doc, false));
+    }
+  }
+
+  if (otherDetails && otherListEl && otherSummary) {
+    otherListEl.replaceChildren();
+    if (otherScopeDocs.length === 0) {
+      otherDetails.hidden = true;
+    } else {
+      otherDetails.hidden = false;
+      otherSummary.textContent = `其他角色 / 会话文档（${otherScopeDocs.length}）`;
+      for (const doc of otherScopeDocs) {
+        otherListEl.appendChild(createMarkdownDocCardElement(doc, true));
+      }
+    }
+  }
+
+  syncImportScopeSelectorUI();
 }
 
 /**
@@ -778,6 +1054,7 @@ function syncFormFromConfig() {
       ? cfg.advanced.thinkingBudget
       : '',
   );
+  setVal('st_sr_index_preview_chars', cfg.retrieval?.indexPreviewChars ?? 80);
 
   const geminiThinkingField = queryPanelEl('st_sr_gemini_thinking_field');
   if (geminiThinkingField) {
@@ -793,6 +1070,17 @@ function syncFormFromConfig() {
   setCheck('st_sr_non_constant_only', cfg.dataSources?.nonConstantOnly ?? true);
 
   setVal('st_sr_strategy', cfg.strategy || 'full_context_a');
+  const inputMode = cfg.retrieval?.retrievalInputMode === 'full' ? 'full' : 'index';
+  const injectionMode =
+    cfg.retrieval?.injectionMode === 'native_trigger' ? 'native_trigger' : 'cache_first';
+  setVal('st_sr_retrieval_input_mode', inputMode);
+  setVal('st_sr_injection_mode', injectionMode);
+
+  const nativeWarningEl = queryPanelEl('st_sr_native_trigger_warning');
+  if (nativeWarningEl) {
+    nativeWarningEl.hidden = injectionMode !== 'native_trigger';
+  }
+
   setVal('st_sr_history_floors', cfg.retrieval?.historyFloors ?? 3);
   setVal('st_sr_max_entries', cfg.retrieval?.maxEntries ?? 8);
   setVal('st_sr_main_inject_budget', cfg.retrieval?.mainInjectBudget ?? 3000);
@@ -814,7 +1102,7 @@ function syncFormFromConfig() {
 }
 
 /**
- * 纯文本渲染严格脱敏调试面板（仅展示结构化错误码、HTTP 状态、耗时与 finishReason，严禁展示模型未受信任原文 P1-05）
+ * 纯文本渲染严格脱敏调试面板（仅展示结构化错误码、HTTP 状态、耗时、模式、触发词与 finishReason，严禁展示模型未受信任原文 P1-05）
  * @param {ReturnType<import('./modules/flowController.js').getDebugStateSnapshot>} state
  */
 function renderSanitizedDebugPanel(state) {
@@ -836,6 +1124,11 @@ function renderSanitizedDebugPanel(state) {
   setText('st_sr_dbg_tokens', `${state.estimatedTokens} tok`);
   setText('st_sr_dbg_key_state', state.promptKeyActive ? '已写入 (待消费)' : '已释放 (空)');
   setText(
+    'st_sr_dbg_modes',
+    `${state.inputMode || 'index'} / ${state.injectionMode || 'cache_first'}`,
+  );
+  setText('st_sr_dbg_active_docs', String(state.activeDocCount ?? 0));
+  setText(
     'st_sr_dbg_provider_model',
     state.provider || state.model ? `${state.provider || '-'} / ${state.model || '-'}` : '-',
   );
@@ -849,6 +1142,22 @@ function renderSanitizedDebugPanel(state) {
     `${state.skippedRestrictedCount ?? 0} / ${state.totalAuxRequests}`,
   );
   setText('st_sr_dbg_attempt_info', state.attemptInfo || '-');
+
+  const triggersBlock = queryPanelEl('st_sr_dbg_triggers_block');
+  const triggersEl = queryPanelEl('st_sr_dbg_triggers');
+  const keys = Array.isArray(state.triggerKeys) ? state.triggerKeys : [];
+  const fallbackCount = Number(state.nativeFallbackCount) || 0;
+  if (triggersBlock && triggersEl) {
+    triggersBlock.hidden = state.injectionMode !== 'native_trigger' && keys.length === 0;
+    if (keys.length > 0) {
+      const fbNote = fallbackCount > 0 ? `（另有 ${fallbackCount} 条无主关键词词条回退原文注入）` : '';
+      triggersEl.textContent = `${keys.join(', ')}${fbNote}`;
+    } else if (state.injectionMode === 'native_trigger' && fallbackCount > 0) {
+      triggersEl.textContent = `（无主关键词可触发，${fallbackCount} 条世界书词条已回退原文注入）`;
+    } else {
+      triggersEl.textContent = '（当前未触发原生关键词）';
+    }
+  }
 
   const titlesList = queryPanelEl('st_sr_dbg_titles');
   if (titlesList) {
@@ -881,6 +1190,7 @@ function renderSanitizedDebugPanel(state) {
       for (const item of state.recentLogs) {
         const li = document.createElement('li');
         const provPart = item.provider || item.model ? ` [${item.provider || '-'}/${item.model || '-'}]` : '';
+        const modePart = item.inputMode || item.injectionMode ? ` [${item.inputMode || 'index'}/${item.injectionMode || 'cache_first'}]` : '';
         const codePart = item.httpStatus ? ` [HTTP ${item.httpStatus}]` : '';
         const finishPart = item.finishReason ? ` [finish:${item.finishReason}]` : '';
         const attemptPart = item.attemptInfo ? ` [${item.attemptInfo}]` : '';
@@ -888,7 +1198,7 @@ function renderSanitizedDebugPanel(state) {
           item.skippedRestrictedCount && item.skippedRestrictedCount > 0
             ? ` [条件过滤:${item.skippedRestrictedCount}]`
             : '';
-        li.textContent = `[${item.timestamp}] #${item.seq} | ${item.status} | ${item.reason}${provPart}${codePart}${finishPart}${attemptPart}${filterPart} | ${item.elapsedMs ?? item.latencyMs}ms`;
+        li.textContent = `[${item.timestamp}] #${item.seq} | ${item.status} | ${item.reason}${modePart}${provPart}${codePart}${finishPart}${attemptPart}${filterPart} | ${item.elapsedMs ?? item.latencyMs}ms`;
         logsList.appendChild(li);
       }
     }
@@ -1315,6 +1625,14 @@ function bindPanelControls() {
     d.advanced.thinkingBudget = v.trim() === '' ? null : Number(v);
   });
 
+  bindValue(
+    'st_sr_index_preview_chars',
+    (d, _ch, v) => {
+      d.retrieval.indexPreviewChars = Number(v);
+    },
+    { reason: 'change_index_preview_chars' },
+  );
+
   bindCheckbox('st_sr_force_json_mode', (d, _ch, v) => {
     d.advanced.forceJsonMode = v;
   });
@@ -1383,7 +1701,7 @@ function bindPanelControls() {
     });
   }
 
-  // 3. 数据源管理（P0-04：单文件隔离、前置大小校验、共享防凭证误收、finally 必清 value）
+  // 3. 数据源管理（P0-04：单文件隔离、前置大小校验、共享防凭证误收、finally 必清 value；v1.6 作用域绑定与在线编辑）
   bindCheckbox('st_sr_non_constant_only', (d, _ch, v) => {
     d.dataSources.nonConstantOnly = v;
   });
@@ -1402,6 +1720,23 @@ function bindPanelControls() {
     });
   }
 
+  const importScopeSelect = /** @type {HTMLSelectElement | null} */ (
+    queryPanelEl('st_sr_md_import_scope')
+  );
+  if (importScopeSelect) {
+    importScopeSelect.addEventListener('change', () => {
+      importScopeSelect.dataset.userTouched = '1';
+    });
+  }
+
+  const getSelectedImportScope = () => {
+    const val = importScopeSelect?.value;
+    if (val === 'character' || val === 'chat' || val === 'global') {
+      return val;
+    }
+    return getActiveDocumentScopeContext(getHostContext()).defaultImportScope;
+  };
+
   const mdFileInput = /** @type {HTMLInputElement | null} */ (queryPanelEl('st_sr_md_file_input'));
   if (mdFileInput) {
     mdFileInput.addEventListener('change', async () => {
@@ -1410,11 +1745,13 @@ function bindPanelControls() {
         const files = mdFileInput.files ? Array.from(mdFileInput.files) : [];
         if (files.length === 0) return;
 
+        const targetScope = getSelectedImportScope();
         if (statusEl) statusEl.textContent = `正在校验并导入 ${files.length} 个文件...`;
 
         let importedCount = 0;
         let rejectedCount = 0;
         let credentialRejectedCount = 0;
+        let scopeErrorMsg = '';
 
         for (const file of files) {
           try {
@@ -1424,7 +1761,7 @@ function bindPanelControls() {
             }
             const rawText = await file.text();
             const res = await importAndPersistMarkdownDoc(
-              { name: file.name, rawText, sizeBytes: file.size },
+              { name: file.name, rawText, sizeBytes: file.size, scope: targetScope },
               getHostContext,
             );
             if (res.ok) {
@@ -1433,6 +1770,8 @@ function bindPanelControls() {
               rejectedCount += 1;
               if (res.reason === 'credential_content_rejected') {
                 credentialRejectedCount += 1;
+              } else if (res.reason === 'scope_identity_unavailable' && res.userMessage) {
+                scopeErrorMsg = res.userMessage;
               }
             }
           } catch {
@@ -1453,6 +1792,8 @@ function bindPanelControls() {
           } else if (credentialRejectedCount > 0) {
             statusEl.textContent =
               '已拒绝导入：检测到服务账号 JSON 或私钥内容（请移步 Vertex AI 凭证入口）。';
+          } else if (scopeErrorMsg) {
+            statusEl.textContent = scopeErrorMsg;
           } else {
             statusEl.textContent = '导入失败：文件为空、过大、非纯文本或存储不可用。';
           }
@@ -1482,9 +1823,13 @@ function bindPanelControls() {
       }
 
       const docName = nameEl?.value?.trim() || `粘贴设定_${new Date().toLocaleTimeString()}.md`;
+      const targetScope = getSelectedImportScope();
       mdPasteBtn.disabled = true;
       try {
-        const res = await importAndPersistMarkdownDoc({ name: docName, rawText }, getHostContext);
+        const res = await importAndPersistMarkdownDoc(
+          { name: docName, rawText, scope: targetScope },
+          getHostContext,
+        );
         if (res.ok) {
           if (nameEl) nameEl.value = '';
           if (contentEl) contentEl.value = '';
@@ -1508,10 +1853,99 @@ function bindPanelControls() {
     });
   }
 
+  // 在线查看 / 编辑面板按钮绑定 (v1.6 §2.1)
+  const editorCloseBtn = queryPanelEl('st_sr_md_editor_close_btn');
+  if (editorCloseBtn) {
+    editorCloseBtn.addEventListener('click', () => {
+      closeMarkdownDocEditorUI();
+    });
+  }
+
+  const editorCancelBtn = queryPanelEl('st_sr_md_edit_cancel_btn');
+  if (editorCancelBtn) {
+    editorCancelBtn.addEventListener('click', () => {
+      closeMarkdownDocEditorUI();
+    });
+  }
+
+  const editorSaveBtn = /** @type {HTMLButtonElement | null} */ (
+    queryPanelEl('st_sr_md_edit_save_btn')
+  );
+  if (editorSaveBtn) {
+    editorSaveBtn.addEventListener('click', async () => {
+      if (!editingDocState) return;
+      const nameInput = /** @type {HTMLInputElement | null} */ (queryPanelEl('st_sr_md_edit_name'));
+      const scopeSelect = /** @type {HTMLSelectElement | null} */ (
+        queryPanelEl('st_sr_md_edit_scope')
+      );
+      const contentArea = /** @type {HTMLTextAreaElement | null} */ (
+        queryPanelEl('st_sr_md_edit_content')
+      );
+      const feedbackEl = queryPanelEl('st_sr_md_edit_feedback');
+      const statusEl = queryPanelEl('st_sr_md_status');
+
+      const docId = editingDocState.docId;
+      const nextName = nameInput?.value?.trim() || '';
+      const rawScopeChoice = scopeSelect?.value || 'global';
+      const nextRawText = contentArea?.value ?? '';
+
+      /** @type {{ name?: string; rawText: string; scope?: 'chat' | 'character' | 'global'; rebindToCurrent?: boolean }} */
+      const patch = {
+        name: nextName || undefined,
+        rawText: nextRawText,
+      };
+      if (rawScopeChoice === 'character' || rawScopeChoice === 'chat' || rawScopeChoice === 'global') {
+        patch.scope = rawScopeChoice;
+        // 若文档原本归属其他作用域或用户显式切换了作用域，则绑定至当前会话/角色
+        patch.rebindToCurrent =
+          editingDocState.isOutOfScope || rawScopeChoice !== editingDocState.originalScope;
+      }
+
+      editorSaveBtn.disabled = true;
+      if (feedbackEl) feedbackEl.textContent = '正在校验并保存修改...';
+
+      try {
+        const res = await updatePersistedMarkdownDoc(docId, patch, getHostContext);
+        if (!res.ok) {
+          if (feedbackEl) feedbackEl.textContent = res.userMessage;
+          if (res.reason === 'credential_content_rejected') {
+            notifyToast('warning', res.userMessage);
+          }
+          editorSaveBtn.disabled = false;
+          return;
+        }
+        closeMarkdownDocEditorUI();
+        renderMarkdownDocsListUI();
+        if (statusEl) {
+          statusEl.textContent = `已保存修改「${res.meta.name}」（版本 ${res.meta.version} · ${res.meta.chunkCount} 条词条）。`;
+        }
+      } catch {
+        if (feedbackEl) feedbackEl.textContent = '保存修改时发生持久化错误。';
+        editorSaveBtn.disabled = false;
+      }
+    });
+  }
+
   // 4. 检索与注入参数
   bindValue('st_sr_strategy', (d, _ch, v) => {
     d.strategy = v;
   });
+
+  bindValue(
+    'st_sr_retrieval_input_mode',
+    (d, _ch, v) => {
+      d.retrieval.retrievalInputMode = v === 'full' ? 'full' : 'index';
+    },
+    { reason: 'change_retrieval_input_mode' },
+  );
+
+  bindValue(
+    'st_sr_injection_mode',
+    (d, _ch, v) => {
+      d.retrieval.injectionMode = v === 'native_trigger' ? 'native_trigger' : 'cache_first';
+    },
+    { reason: 'change_injection_mode' },
+  );
 
   bindValue('st_sr_history_floors', (d, _ch, v) => {
     d.retrieval.historyFloors = Number(v);
@@ -1675,11 +2109,17 @@ async function initExtension() {
         bindFlowLifecycleHandlers();
         void mountSettingsPanelIfPossible();
         void renderLorebookChecklistUI({ forceHostRefresh: false });
+        renderMarkdownDocsListUI();
       });
     }
     if (evTypes.CHAT_CHANGED) {
       evSrc.on(evTypes.CHAT_CHANGED, () => {
         uiSessionGeneration += 1;
+        closeMarkdownDocEditorUI();
+        const importScopeEl = queryPanelEl('st_sr_md_import_scope');
+        if (importScopeEl) delete importScopeEl.dataset.userTouched;
+        syncImportScopeSelectorUI({ resetSelection: true });
+        renderMarkdownDocsListUI();
         const testStatus = queryPanelEl('st_sr_test_conn_status');
         if (testStatus) testStatus.textContent = '';
         void refreshOverlapWarningUI();

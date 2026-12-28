@@ -94,17 +94,36 @@ function renderRetrievedContextBlock(cleanSummary, resolvedEntries) {
 }
 
 /**
- * 本地回表并按主注入预算拼装最终提示词 (§4.4 & §4.6)
+ * 清洗原生触发关键词（移除可能破坏 HTML 注释闭合的 `-->` 与多余换行控制符）
+ * @param {string} rawKey
+ * @returns {string}
+ */
+export function sanitizeTriggerKeyword(rawKey) {
+  if (typeof rawKey !== 'string') return '';
+  return rawKey
+    .replace(/-->/g, '')
+    .replace(/<!--/g, '')
+    .replace(/[\r\n\t]+/g, ' ')
+    .trim();
+}
+
+/**
+ * 本地回表并按主注入预算与双轨注入模式拼装最终提示词 (§4.4, §4.6 & v1.6 §2.3)
  *
  * @param {{
  *   summary: string;
  *   ranked: ReadonlyArray<import('./strategies/baseStrategy.js').RankedEntryRef>;
  *   entries: ReadonlyArray<Readonly<import('./strategies/baseStrategy.js').StandardEntry>>;
  *   mainInjectBudget: number;
+ *   injectionMode?: 'cache_first' | 'native_trigger';
  * }} params
  * @returns {{
  *   status: 'ok' | 'empty' | 'budget_skipped';
  *   prompt: string;
+ *   triggerPrompt: string;
+ *   triggerKeys: ReadonlyArray<string>;
+ *   nativeTriggeredCount: number;
+ *   nativeFallbackCount: number;
  *   includedTitles: ReadonlyArray<string>;
  *   includedCount: number;
  *   droppedByBudgetCount: number;
@@ -115,6 +134,7 @@ function renderRetrievedContextBlock(cleanSummary, resolvedEntries) {
  */
 export function buildRetrievedContextPrompt(params) {
   const budget = Math.max(1, Number(params.mainInjectBudget) || 3000);
+  const injectionMode = params.injectionMode === 'native_trigger' ? 'native_trigger' : 'cache_first';
   /** @type {string[]} */
   const notes = [];
 
@@ -126,29 +146,59 @@ export function buildRetrievedContextPrompt(params) {
   }
 
   /** @type {Array<{ title: string; content: string }>} */
-  const matchedEntries = [];
+  const directEntries = [];
+  /** @type {string[]} */
+  const nativeTriggeredTitles = [];
+  /** @type {string[]} */
+  const triggerKeys = [];
+  /** @type {Set<string>} */
+  const seenTriggerKeys = new Set();
+  let nativeTriggeredCount = 0;
+  let nativeFallbackCount = 0;
+
   for (const ref of params.ranked || []) {
     const found = snapshotMap.get(ref.sourceKey);
     if (!found || found.version !== ref.version) {
       notes.push(`version_mismatch_or_missing:${ref.sourceKey}`);
       continue;
     }
+
+    if (injectionMode === 'native_trigger' && found.source === 'lorebook') {
+      const cleanKey = sanitizeTriggerKeyword(found.primaryKey || '');
+      if (cleanKey) {
+        nativeTriggeredCount += 1;
+        nativeTriggeredTitles.push(found.title);
+        if (!seenTriggerKeys.has(cleanKey)) {
+          seenTriggerKeys.add(cleanKey);
+          triggerKeys.push(cleanKey);
+        }
+        continue;
+      }
+      // 兜底保护：无有效 primaryKey 的世界书词条自动回退至 <retrieved_context> 原文注入
+      nativeFallbackCount += 1;
+      notes.push('native_trigger_fallback_no_primary_key');
+    }
+
     const titleGuard = guardClosingTagBreakout(found.title);
     const contentGuard = guardClosingTagBreakout(found.content);
     if (titleGuard.escaped || contentGuard.escaped) {
       notes.push('escaped_closing_tag_in_entry');
     }
-    matchedEntries.push({
+    directEntries.push({
       title: titleGuard.text,
       content: contentGuard.text,
     });
   }
 
-  // P1-06：若无任何有效回表命中的原文词条，禁止仅凭摘要注入
-  if (matchedEntries.length === 0) {
+  // P1-06：若无任何有效回表命中的词条，禁止仅凭摘要注入
+  if (nativeTriggeredCount === 0 && directEntries.length === 0) {
     return {
       status: 'empty',
       prompt: '',
+      triggerPrompt: '',
+      triggerKeys: Object.freeze([]),
+      nativeTriggeredCount: 0,
+      nativeFallbackCount: 0,
       includedTitles: Object.freeze([]),
       includedCount: 0,
       droppedByBudgetCount: 0,
@@ -157,6 +207,9 @@ export function buildRetrievedContextPrompt(params) {
       notes: Object.freeze(notes),
     };
   }
+
+  const triggerPrompt =
+    triggerKeys.length > 0 ? `<!-- st-sr-triggers: ${triggerKeys.join(', ')} -->` : '';
 
   // 2. 处理摘要转义与单独超限判定
   let activeSummary = '';
@@ -178,25 +231,54 @@ export function buildRetrievedContextPrompt(params) {
   }
 
   // 规则 2：绝不截断单条原文，从排名末尾逐条移除完整词条直至满足预算
-  const hadOriginalEntries = matchedEntries.length > 0;
-  const keptEntries = [...matchedEntries];
+  const hadDirectEntries = directEntries.length > 0;
+  const keptDirectEntries = [...directEntries];
   let droppedByBudgetCount = 0;
 
-  while (keptEntries.length > 0) {
-    const candidatePrompt = renderRetrievedContextBlock(activeSummary, keptEntries);
+  while (keptDirectEntries.length > 0) {
+    const candidatePrompt = renderRetrievedContextBlock(activeSummary, keptDirectEntries);
     if (estimateTokensConservative(candidatePrompt) <= budget) {
       break;
     }
-    keptEntries.pop();
+    keptDirectEntries.pop();
     droppedByBudgetCount += 1;
   }
 
-  // 规则 3：若原本命中了原文词条，但所有原文均因预算被移除，一并放弃摘要并标 budget_skipped
-  if (hadOriginalEntries && keptEntries.length === 0) {
+  // 规则 3：若原本命中了直注原文词条，但所有原文均因预算被移除，一并放弃摘要
+  if (hadDirectEntries && keptDirectEntries.length === 0) {
     notes.push('all_entries_dropped_by_budget');
+    activeSummary = '';
+    if (!triggerPrompt) {
+      return {
+        status: 'budget_skipped',
+        prompt: '',
+        triggerPrompt: '',
+        triggerKeys: Object.freeze([]),
+        nativeTriggeredCount: 0,
+        nativeFallbackCount,
+        includedTitles: Object.freeze([]),
+        includedCount: 0,
+        droppedByBudgetCount,
+        summaryIncluded: false,
+        estimatedTokens: 0,
+        notes: Object.freeze(notes),
+      };
+    }
+  }
+
+  const finalPrompt =
+    activeSummary || keptDirectEntries.length > 0
+      ? renderRetrievedContextBlock(activeSummary, keptDirectEntries)
+      : '';
+
+  if (!finalPrompt && !triggerPrompt) {
     return {
       status: 'budget_skipped',
       prompt: '',
+      triggerPrompt: '',
+      triggerKeys: Object.freeze([]),
+      nativeTriggeredCount: 0,
+      nativeFallbackCount,
       includedTitles: Object.freeze([]),
       includedCount: 0,
       droppedByBudgetCount,
@@ -206,30 +288,24 @@ export function buildRetrievedContextPrompt(params) {
     };
   }
 
-  // 若既无原文，摘要也因超预算被拒绝
-  if (!activeSummary && keptEntries.length === 0) {
-    return {
-      status: 'budget_skipped',
-      prompt: '',
-      includedTitles: Object.freeze([]),
-      includedCount: 0,
-      droppedByBudgetCount,
-      summaryIncluded: false,
-      estimatedTokens: 0,
-      notes: Object.freeze(notes),
-    };
-  }
-
-  const finalPrompt = renderRetrievedContextBlock(activeSummary, keptEntries);
-  const estimatedTokens = estimateTokensConservative(finalPrompt);
+  const estimatedTokens =
+    estimateTokensConservative(finalPrompt) + estimateTokensConservative(triggerPrompt);
+  const includedTitles = [
+    ...nativeTriggeredTitles,
+    ...keptDirectEntries.map((e) => e.title),
+  ];
 
   return {
     status: 'ok',
     prompt: finalPrompt,
-    includedTitles: Object.freeze(keptEntries.map((e) => e.title)),
-    includedCount: keptEntries.length,
+    triggerPrompt,
+    triggerKeys: Object.freeze(triggerKeys),
+    nativeTriggeredCount,
+    nativeFallbackCount,
+    includedTitles: Object.freeze(includedTitles),
+    includedCount: nativeTriggeredCount + keptDirectEntries.length,
     droppedByBudgetCount,
-    summaryIncluded: Boolean(activeSummary),
+    summaryIncluded: Boolean(activeSummary && finalPrompt),
     estimatedTokens,
     notes: Object.freeze(notes),
   };

@@ -30,14 +30,15 @@ export const EXT_FOLDER_NAME = 'ST-SmartRetriever';
 export const EXT_FULL_NAME = `third-party/${EXT_FOLDER_NAME}`;
 export const SETTINGS_KEY = 'st_smart_retriever';
 export const EXT_PROMPT_KEY = 'st_smart_retriever_context';
-export const CONFIG_SCHEMA_VERSION = 5;
+export const EXT_TRIGGER_KEY = 'st_smart_retriever_triggers';
+export const CONFIG_SCHEMA_VERSION = 6;
 
 export const DEFAULT_SYSTEM_PROMPT = [
   '你是角色扮演设定检索与局势浓缩助手。',
-  '请根据【近期对话上下文】与【最新用户输入】，从【候选设定库】中挑选本轮回复最需要参考的词条短 ID，并生成一段 200~400 字的客观局势与设定浓缩摘要。',
+  '请根据【近期对话上下文】与【最新用户输入】，从【候选设定目录】或【候选设定库】（可能是带关键词与预览的紧凑目录，也可能是完整原文）中挑选本轮回复最需要参考的词条短 ID，并生成一段 200~400 字的客观局势与设定浓缩摘要。',
   '严格要求：',
   '1. 只输出合法纯 JSON 对象，不要附加任何解释或代码块标记，格式为：{"summary": "200~400字客观浓缩", "top_ids": ["E001", "E002"]}',
-  '2. top_ids 只能填写候选设定库中真实存在的短 ID，按重要度从高到低排序，宁缺毋滥；无相关词条时返回 {"summary": "", "top_ids": []}。',
+  '2. top_ids 只能填写候选列表中真实存在的短 ID，按重要度从高到低排序，宁缺毋滥；无相关词条时返回 {"summary": "", "top_ids": []}。',
   '3. summary 必须客观忠于候选设定与对话事实，禁止编造未出现的设定，字数严格不超过 400 字。',
 ].join('\n');
 
@@ -515,7 +516,61 @@ function buildNormalizedChannelStates(rawMap) {
 }
 
 /**
- * 生成默认配置副本 (v1.5.1)
+ * 规范化单条独立 Markdown 文档元数据（兼容 v1.5.1 旧版无 scope/enabled 字段的平滑迁移）
+ * @param {any} raw
+ * @returns {{
+ *   docId: string;
+ *   name: string;
+ *   version: string;
+ *   revision: number;
+ *   chunkCount: number;
+ *   charCount: number;
+ *   updatedAt: string;
+ *   enabled: boolean;
+ *   scope: 'chat' | 'character' | 'global';
+ *   chatScopeKey: string;
+ *   charScopeKey: string;
+ * } | null}
+ */
+export function normalizeMarkdownDocMeta(raw) {
+  if (!raw || typeof raw !== 'object' || typeof raw.docId !== 'string' || !raw.docId.trim()) {
+    return null;
+  }
+  const rawScope = typeof raw.scope === 'string' ? raw.scope.trim() : '';
+  /** @type {'chat' | 'character' | 'global'} */
+  const scope =
+    rawScope === 'chat' || rawScope === 'character' || rawScope === 'global'
+      ? rawScope
+      : 'global';
+  const enabled = typeof raw.enabled === 'boolean' ? raw.enabled : true;
+  const chatScopeKey =
+    scope === 'chat' && typeof raw.chatScopeKey === 'string' ? raw.chatScopeKey.trim() : '';
+  const charScopeKey =
+    scope === 'character' && typeof raw.charScopeKey === 'string' ? raw.charScopeKey.trim() : '';
+  const rawRevision = Number(raw.revision);
+  const revision = Number.isInteger(rawRevision) && rawRevision >= 1 ? rawRevision : 1;
+  const rawChunkCount = Number(raw.chunkCount);
+  const chunkCount = Number.isInteger(rawChunkCount) ? rawChunkCount : 0;
+  const rawCharCount = Number(raw.charCount);
+  const charCount = Number.isFinite(rawCharCount) && rawCharCount >= 0 ? Math.round(rawCharCount) : 0;
+
+  return {
+    docId: raw.docId.trim(),
+    name: typeof raw.name === 'string' && raw.name.trim() ? raw.name.trim() : raw.docId.trim(),
+    version: typeof raw.version === 'string' ? raw.version : '',
+    revision,
+    chunkCount,
+    charCount,
+    updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : '',
+    enabled,
+    scope,
+    chatScopeKey,
+    charScopeKey,
+  };
+}
+
+/**
+ * 生成默认配置副本 (v1.6.0)
  * @returns {Record<string, any>}
  */
 export function createDefaultConfig() {
@@ -568,6 +623,16 @@ export function createDefaultConfig() {
       model: 'text-embedding-3-small',
       dimensions: 0,
     },
+    funnelConfig: {
+      enabled: false,
+      mode: 'none',
+      autoThreshold: 250,
+      preFilterTopK: 40,
+    },
+    memoryConfig: {
+      enabled: false,
+      defaultScope: 'chat',
+    },
     dataSources: {
       lorebooks: [],
       nonConstantOnly: true,
@@ -579,6 +644,9 @@ export function createDefaultConfig() {
       mainInjectBudget: 3000,
       injectDepth: 1,
       injectRole: 'system',
+      retrievalInputMode: 'index',
+      indexPreviewChars: 80,
+      injectionMode: 'cache_first',
       systemPrompt: DEFAULT_SYSTEM_PROMPT,
     },
     stage1Mock: {
@@ -1028,7 +1096,7 @@ export function migrateAndNormalizeConfig(raw) {
     ),
   };
 
-  // 4. Embedding 预留配置校验
+  // 4. Embedding / 粗召回漏斗 / 记忆模块预留配置校验 (v1.6 §2.4)
   const embBaseUrl = typeof embRaw.baseUrl === 'string' ? embRaw.baseUrl.trim() : '';
   const embOrigin = extractNormalizedOrigin(embBaseUrl);
   let embKey = typeof embRaw.apiKey === 'string' ? embRaw.apiKey : '';
@@ -1037,6 +1105,28 @@ export function migrateAndNormalizeConfig(raw) {
     embKey = '';
   }
   embKeyOrigin = embOrigin;
+
+  const funnelRaw = raw.funnelConfig && typeof raw.funnelConfig === 'object' ? raw.funnelConfig : {};
+  const memRaw = raw.memoryConfig && typeof raw.memoryConfig === 'object' ? raw.memoryConfig : {};
+
+  // 5. 独立 Markdown 文档元数据迁移与规范化（v1.5.1 旧版无 scope 字段默认迁移为 global、enabled: true）
+  const normalizedDocsMeta = Array.isArray(dsRaw.markdownDocsMeta)
+    ? dsRaw.markdownDocsMeta
+        .map((item) => normalizeMarkdownDocMeta(item))
+        .filter((item) => item !== null)
+    : [];
+
+  // 6. v1.6 轻量目录路由与双轨注入模式配置项
+  const rawInputMode = retRaw.retrievalInputMode ?? raw.retrievalInputMode;
+  const retrievalInputMode = rawInputMode === 'full' ? 'full' : 'index';
+  const indexPreviewChars = clampInt(
+    retRaw.indexPreviewChars ?? raw.indexPreviewChars,
+    40,
+    160,
+    defaults.retrieval.indexPreviewChars,
+  );
+  const rawInjectionMode = retRaw.injectionMode ?? raw.injectionMode;
+  const injectionMode = rawInjectionMode === 'native_trigger' ? 'native_trigger' : 'cache_first';
 
   return {
     schemaVersion: CONFIG_SCHEMA_VERSION,
@@ -1078,12 +1168,26 @@ export function migrateAndNormalizeConfig(raw) {
       model: typeof embRaw.model === 'string' ? embRaw.model.trim() : defaults.embeddingConfig.model,
       dimensions: clampInt(embRaw.dimensions, 0, 8192, 0),
     },
+    funnelConfig: {
+      enabled: Boolean(funnelRaw.enabled),
+      mode: ['none', 'bm25', 'embedding', 'hybrid'].includes(funnelRaw.mode)
+        ? funnelRaw.mode
+        : 'none',
+      autoThreshold: clampInt(funnelRaw.autoThreshold, 20, 5000, defaults.funnelConfig.autoThreshold),
+      preFilterTopK: clampInt(funnelRaw.preFilterTopK, 5, 200, defaults.funnelConfig.preFilterTopK),
+    },
+    memoryConfig: {
+      enabled: Boolean(memRaw.enabled),
+      defaultScope: ['chat', 'character', 'global'].includes(memRaw.defaultScope)
+        ? memRaw.defaultScope
+        : 'chat',
+    },
     dataSources: {
       lorebooks: Array.isArray(dsRaw.lorebooks)
         ? dsRaw.lorebooks.filter((x) => typeof x === 'string' && x.trim())
         : [],
       nonConstantOnly: typeof dsRaw.nonConstantOnly === 'boolean' ? dsRaw.nonConstantOnly : true,
-      markdownDocsMeta: Array.isArray(dsRaw.markdownDocsMeta) ? dsRaw.markdownDocsMeta : [],
+      markdownDocsMeta: normalizedDocsMeta,
     },
     retrieval: {
       historyFloors: clampInt(retRaw.historyFloors, 0, 50, defaults.retrieval.historyFloors),
@@ -1091,6 +1195,9 @@ export function migrateAndNormalizeConfig(raw) {
       mainInjectBudget: clampInt(retRaw.mainInjectBudget, 100, 100000, defaults.retrieval.mainInjectBudget),
       injectDepth: clampInt(retRaw.injectDepth, 0, 999, defaults.retrieval.injectDepth),
       injectRole: retRaw.injectRole === 'user' ? 'user' : 'system',
+      retrievalInputMode,
+      indexPreviewChars,
+      injectionMode,
       systemPrompt:
         typeof retRaw.systemPrompt === 'string' && retRaw.systemPrompt.trim()
           ? retRaw.systemPrompt
@@ -1498,8 +1605,8 @@ export function setFailoverEnabled(getContextFn, enabled) {
 
 /**
  * 计算影响“辅助模型检索结果”的配置指纹（不含任何密钥 P2-11）。
- * 注意：故意不包含 mainInjectBudget / injectDepth / injectRole，
- * 以支持仅调整主注入预算/深度/角色时复用同轮检索缓存并在本地重拼。
+ * 注意：故意不包含 mainInjectBudget / injectDepth / injectRole / injectionMode，
+ * 以支持仅调整主注入预算/深度/角色或切换注入模式时复用同轮检索缓存并在本地重拼。
  *
  * @param {Record<string, any>} cfg
  * @param {{ followMainSource?: string; followMainModel?: string }} [runtimeRoute]
@@ -1523,6 +1630,8 @@ export function getRetrievalConfigFingerprint(cfg, runtimeRoute = {}) {
     auxContextLimit: cfg.advanced?.auxContextLimit ?? cfg.api?.auxContextLimit,
     historyFloors: cfg.retrieval?.historyFloors,
     maxEntries: cfg.retrieval?.maxEntries,
+    retrievalInputMode: cfg.retrieval?.retrievalInputMode ?? 'index',
+    indexPreviewChars: cfg.retrieval?.indexPreviewChars ?? 80,
     systemPrompt: cfg.retrieval?.systemPrompt,
     nonConstantOnly: Boolean(cfg.dataSources?.nonConstantOnly),
     lorebooks: cfg.dataSources?.lorebooks || [],

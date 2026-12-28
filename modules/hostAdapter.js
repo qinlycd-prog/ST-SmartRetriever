@@ -12,7 +12,7 @@
  * 权限边界：本模块绝不调用 setExtensionPrompt，宿主写入权仅归属 flowController.js。
  */
 
-import { EXT_FULL_NAME } from './config.js';
+import { EXT_FULL_NAME, SETTINGS_KEY } from './config.js';
 import { FOLLOW_MAIN_NOT_CONNECTED_MESSAGE } from './constants.js';
 
 const FALLBACK_PROMPT_TYPES = Object.freeze({
@@ -843,7 +843,80 @@ function extractLiveCleanHistorySnapshot(ctx, liveUserIdx, historyFloors) {
 }
 
 /**
- * 计算当前实时轮次依赖状态签名（本轮正文 + 参考历史 + 角色/标签/人设身份）
+ * 提取当前宿主会话的独立文档作用域上下文 (v1.6 §2.1)
+ * - charScopeKey 严格沿用角色文件名主干 (characterStem)，绝不依赖易变显示名
+ * - chatScopeKey 严格使用规范化当前聊天标识
+ * - 群聊或身份无法确认时对应键返回空字符串（保守隔离）
+ *
+ * @param {any} [ctx]
+ * @returns {{
+ *   chatScopeKey: string;
+ *   charScopeKey: string;
+ *   isGroup: boolean;
+ *   defaultImportScope: 'character' | 'chat' | 'global';
+ * }}
+ */
+export function getActiveDocumentScopeContext(ctx = getHostContext()) {
+  const session = getSessionIdentity(ctx);
+  if (!ctx || session.isGroup) {
+    return {
+      chatScopeKey: '',
+      charScopeKey: '',
+      isGroup: Boolean(session.isGroup),
+      defaultImportScope: 'global',
+    };
+  }
+  const identities = getActiveFilterIdentities(ctx);
+  const charScopeKey = identities.characterStem ? identities.characterStem.trim() : '';
+  const chatScopeKey = typeof session.chatId === 'string' ? session.chatId.trim() : '';
+  /** @type {'character' | 'chat' | 'global'} */
+  const defaultImportScope = charScopeKey ? 'character' : chatScopeKey ? 'chat' : 'global';
+  return {
+    chatScopeKey,
+    charScopeKey,
+    isGroup: false,
+    defaultImportScope,
+  };
+}
+
+/**
+ * 计算当前宿主上下文中已启用且命中作用域的有效外挂文档集合签名 (v1.6 §2.1)
+ * @param {any} ctx
+ * @param {ReturnType<typeof getActiveDocumentScopeContext>} [scopeCtx]
+ * @returns {string[]}
+ */
+function computeActiveScopedDocsTokens(ctx, scopeCtx = getActiveDocumentScopeContext(ctx)) {
+  const rawList = ctx?.extensionSettings?.[SETTINGS_KEY]?.dataSources?.markdownDocsMeta;
+  if (!Array.isArray(rawList) || rawList.length === 0) {
+    return [];
+  }
+  /** @type {string[]} */
+  const activeTokens = [];
+  for (const doc of rawList) {
+    if (!doc || typeof doc !== 'object' || typeof doc.docId !== 'string' || !doc.docId.trim()) {
+      continue;
+    }
+    const enabled = typeof doc.enabled === 'boolean' ? doc.enabled : true;
+    if (!enabled) continue;
+    const rawScope = typeof doc.scope === 'string' ? doc.scope.trim() : '';
+    const scope =
+      rawScope === 'chat' || rawScope === 'character' || rawScope === 'global'
+        ? rawScope
+        : 'global';
+    if (scope === 'character') {
+      const target = typeof doc.charScopeKey === 'string' ? doc.charScopeKey.trim() : '';
+      if (!scopeCtx.charScopeKey || !target || target !== scopeCtx.charScopeKey) continue;
+    } else if (scope === 'chat') {
+      const target = typeof doc.chatScopeKey === 'string' ? doc.chatScopeKey.trim() : '';
+      if (!scopeCtx.chatScopeKey || !target || target !== scopeCtx.chatScopeKey) continue;
+    }
+    activeTokens.push(`${doc.docId.trim()}@${String(doc.version || '')}:${scope}`);
+  }
+  return activeTokens;
+}
+
+/**
+ * 计算当前实时轮次依赖状态签名（本轮正文 + 参考历史 + 角色/标签/人设身份 + 作用域绑定键与有效文档集合）
  * @param {any} ctx
  * @param {'normal' | 'swipe' | 'regenerate'} normalizedType
  * @param {number} historyFloors
@@ -862,11 +935,15 @@ export function computeLiveTurnDependencySignature(ctx, normalizedType, historyF
   if (!snap) {
     return null;
   }
+  const scopeCtx = getActiveDocumentScopeContext(ctx);
   return JSON.stringify({
     turnKey: buildTurnKey(located, liveChat[located]),
     latestInput: snap.latestInput,
     recentMessages: snap.recentMessages,
     identity: getFilterIdentitySignature(ctx),
+    chatScopeKey: scopeCtx.chatScopeKey,
+    charScopeKey: scopeCtx.charScopeKey,
+    activeDocs: computeActiveScopedDocsTokens(ctx, scopeCtx),
   });
 }
 
