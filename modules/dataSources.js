@@ -23,6 +23,7 @@ import {
   getActiveDocumentScopeContext,
   getActiveFilterIdentities,
   getHostAccountScope,
+  getHostActiveBoundLorebooks,
   readHostLorebook,
 } from './hostAdapter.js';
 import {
@@ -415,29 +416,35 @@ export function buildEntryPreview(content, maxChars = 80) {
 }
 
 /**
- * 判断一条独立 Markdown 文档在当前宿主作用域上下文下是否应当参与检索 (v1.6 §2.1)
- * - 必须同时满足 enabled === true 且作用域匹配
- * - scope === 'character' / 'chat' 时若当前身份不可确认或绑定键缺失，严格保守跳过 (fail-closed)
+ * 判断一条独立 Markdown 文档在当前宿主作用域上下文下是否应当参与检索 (v1.6.1 §2.1)
+ * - 必须同时满足 enabled === true、!needsRebind 且作用域严格匹配
+ * - 若传入 accountScope，则要求账号已确认（confirmed === true）且 accountScopeKey 不冲突
+ * - scope === 'chat' 必须同时匹配 charScopeKey 与 chatScopeKey
+ * - scope === 'character' 必须匹配 charScopeKey
+ * - 未识别 scope 或绑定键缺失一律保守跳过 (fail-closed)
  *
  * @param {any} docMeta
  * @param {{ chatScopeKey?: string; charScopeKey?: string } | null | undefined} scopeCtx
+ * @param {{ handle?: string; confirmed?: boolean } | null | undefined} [accountScope]
  * @returns {boolean}
  */
-export function isMarkdownDocActiveInScope(docMeta, scopeCtx) {
+export function isMarkdownDocActiveInScope(docMeta, scopeCtx, accountScope) {
   if (!docMeta || typeof docMeta !== 'object') {
     return false;
   }
-  const enabled = typeof docMeta.enabled === 'boolean' ? docMeta.enabled : true;
-  if (!enabled) {
+  if (docMeta.enabled !== true || docMeta.needsRebind === true) {
+    return false;
+  }
+  if (accountScope && accountScope.confirmed !== true) {
+    return false;
+  }
+  const targetAccount =
+    typeof docMeta.accountScopeKey === 'string' ? docMeta.accountScopeKey.trim() : '';
+  if (accountScope && targetAccount && targetAccount !== String(accountScope.handle || '').trim()) {
     return false;
   }
 
-  const rawScope = typeof docMeta.scope === 'string' ? docMeta.scope.trim() : '';
-  const scope =
-    rawScope === 'chat' || rawScope === 'character' || rawScope === 'global'
-      ? rawScope
-      : 'global';
-
+  const scope = typeof docMeta.scope === 'string' ? docMeta.scope.trim() : '';
   if (scope === 'global') {
     return true;
   }
@@ -450,12 +457,14 @@ export function isMarkdownDocActiveInScope(docMeta, scopeCtx) {
     return currentChar === targetChar;
   }
   if (scope === 'chat') {
+    const currentChar = typeof scopeCtx?.charScopeKey === 'string' ? scopeCtx.charScopeKey.trim() : '';
+    const targetChar = typeof docMeta.charScopeKey === 'string' ? docMeta.charScopeKey.trim() : '';
     const currentChat = typeof scopeCtx?.chatScopeKey === 'string' ? scopeCtx.chatScopeKey.trim() : '';
     const targetChat = typeof docMeta.chatScopeKey === 'string' ? docMeta.chatScopeKey.trim() : '';
-    if (!currentChat || !targetChat) {
+    if (!currentChar || !targetChar || !currentChat || !targetChat) {
       return false;
     }
-    return currentChat === targetChat;
+    return currentChar === targetChar && currentChat === targetChat;
   }
   return false;
 }
@@ -484,7 +493,10 @@ function reconstructMarkdownFromChunks(chunks) {
 }
 
 /**
- * 解析文档目标作用域与绑定键（自动对齐当前宿主上下文，缺少对应身份时明确报错）
+ * 解析文档目标作用域与绑定键 (v1.6.1 §2.1)
+ * - chat 作用域必须同时写入并校验 charScopeKey 与 chatScopeKey
+ * - 待重绑文档（existingMeta.needsRebind）绝不在普通保存/编辑/启停时自动认领当前会话，必须显式 rebindToCurrent=true
+ *
  * @param {{
  *   requestedScope?: string;
  *   explicitChatScopeKey?: string;
@@ -499,67 +511,105 @@ function reconstructMarkdownFromChunks(chunks) {
  * )}
  */
 function resolveDocScopeBinding(params, activeScopeCtx) {
+  const existing = params.existingMeta || null;
+  const rebindToCurrent = Boolean(params.rebindToCurrent);
   const reqRaw = typeof params.requestedScope === 'string' ? params.requestedScope.trim() : '';
+
+  if (existing?.needsRebind && !rebindToCurrent) {
+    return {
+      ok: false,
+      reason: 'doc_needs_rebind',
+      userMessage: '该文档处于待重绑状态，请先明确选择绑定范围并执行重绑后再保存或启用。',
+    };
+  }
+
   /** @type {'chat' | 'character' | 'global'} */
-  const scope =
-    reqRaw === 'chat' || reqRaw === 'character' || reqRaw === 'global'
-      ? reqRaw
-      : params.existingMeta?.scope === 'chat' ||
-          params.existingMeta?.scope === 'character' ||
-          params.existingMeta?.scope === 'global'
-        ? params.existingMeta.scope
-        : activeScopeCtx.defaultImportScope;
+  let scope;
+  if (reqRaw === 'chat' || reqRaw === 'character' || reqRaw === 'global') {
+    scope = reqRaw;
+  } else if (
+    existing?.scope === 'chat' ||
+    existing?.scope === 'character' ||
+    existing?.scope === 'global'
+  ) {
+    scope = existing.scope;
+  } else if (rebindToCurrent || !existing) {
+    scope = activeScopeCtx.defaultImportScope;
+  } else {
+    return {
+      ok: false,
+      reason: 'doc_needs_rebind',
+      userMessage: '该文档作用域配置无效，请明确重新绑定作用域。',
+    };
+  }
 
   if (scope === 'global') {
     return { ok: true, scope: 'global', chatScopeKey: '', charScopeKey: '' };
   }
 
   if (scope === 'character') {
-    let key =
+    let charKey =
       typeof params.explicitCharScopeKey === 'string' ? params.explicitCharScopeKey.trim() : '';
-    if (
-      !key &&
-      !params.rebindToCurrent &&
-      params.existingMeta?.scope === 'character' &&
-      typeof params.existingMeta.charScopeKey === 'string'
-    ) {
-      key = params.existingMeta.charScopeKey.trim();
+    if (!charKey && !rebindToCurrent && existing?.scope === 'character') {
+      charKey = typeof existing.charScopeKey === 'string' ? existing.charScopeKey.trim() : '';
+      if (!charKey) {
+        return {
+          ok: false,
+          reason: 'doc_needs_rebind',
+          userMessage: '该角色文档缺少角色绑定键，请先显式重绑作用域。',
+        };
+      }
     }
-    if (!key) {
-      key = activeScopeCtx.charScopeKey;
+    if (!charKey && (!existing || rebindToCurrent || reqRaw === 'character')) {
+      charKey = activeScopeCtx.charScopeKey;
     }
-    if (!key) {
+    if (!charKey) {
       return {
         ok: false,
         reason: 'scope_identity_unavailable',
-        userMessage: '当前未检测到激活角色，无法绑定到“当前角色”，请改选“当前聊天”或“全局”。',
+        userMessage: '当前未检测到激活角色，无法绑定到“当前角色”，请改选“全局”。',
       };
     }
-    return { ok: true, scope: 'character', chatScopeKey: '', charScopeKey: key };
+    return { ok: true, scope: 'character', chatScopeKey: '', charScopeKey: charKey };
   }
 
-  // scope === 'chat'
-  let key =
+  // scope === 'chat'：必须同时记录 charScopeKey 与 chatScopeKey
+  let chatKey =
     typeof params.explicitChatScopeKey === 'string' ? params.explicitChatScopeKey.trim() : '';
-  if (
-    !key &&
-    !params.rebindToCurrent &&
-    params.existingMeta?.scope === 'chat' &&
-    typeof params.existingMeta.chatScopeKey === 'string'
-  ) {
-    key = params.existingMeta.chatScopeKey.trim();
+  let charKey =
+    typeof params.explicitCharScopeKey === 'string' ? params.explicitCharScopeKey.trim() : '';
+
+  if (!rebindToCurrent && existing?.scope === 'chat') {
+    if (!chatKey && typeof existing.chatScopeKey === 'string') {
+      chatKey = existing.chatScopeKey.trim();
+    }
+    if (!charKey && typeof existing.charScopeKey === 'string') {
+      charKey = existing.charScopeKey.trim();
+    }
+    if (!chatKey || !charKey) {
+      return {
+        ok: false,
+        reason: 'doc_needs_rebind',
+        userMessage: '该聊天文档缺少角色或聊天归属键，请先显式重新绑定作用域后再启用或保存。',
+      };
+    }
+  } else {
+    if (!chatKey) {
+      chatKey = activeScopeCtx.chatScopeKey;
+    }
+    if (!charKey) {
+      charKey = activeScopeCtx.charScopeKey;
+    }
   }
-  if (!key) {
-    key = activeScopeCtx.chatScopeKey;
-  }
-  if (!key) {
+
+  if (!chatKey || !charKey) {
     return {
       ok: false,
       reason: 'scope_identity_unavailable',
-      userMessage: '当前未检测到激活聊天，无法绑定到“当前聊天”，请改选“当前角色”或“全局”。',
+      userMessage: '当前未检测到完整的角色与聊天身份，无法绑定到“当前聊天”，请先进入角色单聊或改选“全局”。',
     };
   }
-  return { ok: true, scope: 'chat', chatScopeKey: key, charScopeKey: '' };
+  return { ok: true, scope: 'chat', chatScopeKey: chatKey, charScopeKey: charKey };
 }
 
 /**
@@ -572,7 +622,7 @@ function generateSafeDocId() {
 }
 
 /**
- * 构建拆分词条与新版本元数据（v1.6：递增 revision 并附带内容哈希）
+ * 构建拆分词条与新版本元数据（v1.6.1：chat 保留 charScopeKey+chatScopeKey 双键，记录 accountScopeKey）
  * @param {{
  *   docId: string;
  *   name: string;
@@ -582,6 +632,7 @@ function generateSafeDocId() {
  *   scope: 'chat' | 'character' | 'global';
  *   chatScopeKey: string;
  *   charScopeKey: string;
+ *   accountScopeKey?: string;
  * }} params
  */
 function prepareMarkdownDocPayload(params) {
@@ -625,7 +676,10 @@ function prepareMarkdownDocPayload(params) {
     enabled: Boolean(params.enabled),
     scope: params.scope,
     chatScopeKey: params.scope === 'chat' ? params.chatScopeKey : '',
-    charScopeKey: params.scope === 'character' ? params.charScopeKey : '',
+    charScopeKey:
+      params.scope === 'chat' || params.scope === 'character' ? params.charScopeKey : '',
+    accountScopeKey: typeof params.accountScopeKey === 'string' ? params.accountScopeKey.trim() : '',
+    needsRebind: false,
   };
 
   return { meta, preparedChunks };
@@ -633,6 +687,7 @@ function prepareMarkdownDocPayload(params) {
 
 /**
  * 导入（上传或粘贴）Markdown / TXT 文档，在导入期完成安全校验、作用域绑定、拆分、字符预统计与持久化
+ * 支持 verifyStillValid 回调，在写入存储前与登记元数据前复核会话/账号/操作序号，防止异步竞态串台 (v1.6.1 §2.5)
  *
  * @param {{
  *   name: string;
@@ -643,6 +698,7 @@ function prepareMarkdownDocPayload(params) {
  *   chatScopeKey?: string;
  *   charScopeKey?: string;
  *   enabled?: boolean;
+ *   verifyStillValid?: () => boolean;
  * }} input
  * @param {() => any} getContextFn
  * @returns {Promise<{ ok: true; meta: Record<string, any> } | { ok: false; reason: string; userMessage?: string }>}
@@ -655,6 +711,17 @@ export async function importAndPersistMarkdownDoc(input, getContextFn) {
     return preCheck;
   }
 
+  const isStillValid = () =>
+    typeof input?.verifyStillValid === 'function' ? Boolean(input.verifyStillValid()) : true;
+
+  if (!isStillValid()) {
+    return {
+      ok: false,
+      reason: 'import_aborted_stale',
+      userMessage: '导入前会话或账号已切换，已取消本次导入。',
+    };
+  }
+
   const cleanName = String(input.name || '未命名设定.md').trim() || '未命名设定.md';
   const docId =
     typeof input.existingDocId === 'string' && /^[A-Za-z0-9][A-Za-z0-9_.-]*$/.test(input.existingDocId)
@@ -662,8 +729,24 @@ export async function importAndPersistMarkdownDoc(input, getContextFn) {
       : generateSafeDocId();
 
   return runSerialDocTask(docId, async () => {
+    if (!isStillValid()) {
+      return {
+        ok: false,
+        reason: 'import_aborted_stale',
+        userMessage: '导入前会话或账号已切换，已取消本次导入。',
+      };
+    }
+
     const ctx = typeof getContextFn === 'function' ? getContextFn() : null;
     const accountScope = getHostAccountScope(ctx);
+    if (!accountScope.confirmed) {
+      return {
+        ok: false,
+        reason: 'account_unconfirmed',
+        userMessage: '当前无法确认宿主账户归属，已暂停导入私有外挂文档以避免误写入公共账户。',
+      };
+    }
+
     const activeScopeCtx = getActiveDocumentScopeContext(ctx);
     const currentCfg = getConfig(getContextFn);
     const existingMeta = (currentCfg.dataSources?.markdownDocsMeta || []).find(
@@ -699,9 +782,19 @@ export async function importAndPersistMarkdownDoc(input, getContextFn) {
       scope: scopeBinding.scope,
       chatScopeKey: scopeBinding.chatScopeKey,
       charScopeKey: scopeBinding.charScopeKey,
+      accountScopeKey: accountScope.handle,
     });
     if (!prepared) {
       return { ok: false, reason: 'empty_document', userMessage: '文档内容为空，未导入。' };
+    }
+
+    // 写入持久化存储前再次复核操作与会话有效性
+    if (!isStillValid()) {
+      return {
+        ok: false,
+        reason: 'import_aborted_stale',
+        userMessage: '写入前会话或账号已切换，已取消本次导入。',
+      };
     }
 
     await writeMarkdownDocumentRaw(
@@ -713,6 +806,41 @@ export async function importAndPersistMarkdownDoc(input, getContextFn) {
       },
       { accountHandle: accountScope.handle, accountConfirmed: accountScope.confirmed },
     );
+
+    // 登记元数据前再次复核：若在异步写库期间切换账号/聊天/重选，严禁登记到新会话，并安全清理本次孤立记录
+    const liveCtxAfterWrite = typeof getContextFn === 'function' ? getContextFn() : null;
+    const liveAccountAfterWrite = getHostAccountScope(liveCtxAfterWrite);
+    const accountDrifted =
+      !liveAccountAfterWrite.confirmed || liveAccountAfterWrite.handle !== accountScope.handle;
+
+    if (!isStillValid() || accountDrifted) {
+      if (!existingMeta) {
+        try {
+          const orphanCheck = await loadMarkdownDocument(docId, {
+            accountHandle: accountScope.handle,
+            accountConfirmed: accountScope.confirmed,
+            expectedVersion: prepared.meta.version,
+          });
+          if (
+            orphanCheck &&
+            orphanCheck.docId === docId &&
+            orphanCheck.version === prepared.meta.version
+          ) {
+            await deleteMarkdownDocumentRaw(docId, {
+              accountHandle: accountScope.handle,
+              accountConfirmed: accountScope.confirmed,
+            });
+          }
+        } catch {
+          // 清理失败不影响安全拦截（绝不登记到新会话）
+        }
+      }
+      return {
+        ok: false,
+        reason: 'import_aborted_stale',
+        userMessage: '导入完成前会话或账号已切换，已放弃登记并清理临时记录。',
+      };
+    }
 
     mutateConfig(
       getContextFn,
@@ -756,6 +884,13 @@ export async function loadMarkdownDocForEditing(docId, getContextFn) {
 
   const ctx = typeof getContextFn === 'function' ? getContextFn() : null;
   const accountScope = getHostAccountScope(ctx);
+  if (!accountScope.confirmed) {
+    return {
+      ok: false,
+      reason: 'account_unconfirmed',
+      userMessage: '当前无法确认宿主账户归属，已暂停读取私有外挂文档。',
+    };
+  }
   let record = null;
   try {
     record = await loadMarkdownDocument(cleanId, {
@@ -784,8 +919,9 @@ export async function loadMarkdownDocForEditing(docId, getContextFn) {
 }
 
 /**
- * 在线修改独立 Markdown 文档（标题 / 作用域 / 完整正文 / 启用状态）(v1.6 §2.1)
+ * 在线修改独立 Markdown 文档（标题 / 作用域 / 完整正文 / 启用状态）(v1.6.1 §2.1)
  * - 修改正文时强制复用 validateMarkdownDocImportInput，拦截服务账号 JSON / PEM 私钥 / 二进制 / 超限 / 空白且绝不破坏原文档
+ * - 待重绑文档（needsRebind === true）在未显式指定 rebindToCurrent: true 时，严禁通过普通保存、编辑或重新启用自动认领
  * - 按 docId 串行提交，触发数据版本递增、旧缓存失效与在途任务取消
  *
  * @param {string} docId
@@ -818,14 +954,30 @@ export async function updatePersistedMarkdownDoc(docId, updates, getContextFn) {
   return runSerialDocTask(cleanId, async () => {
     const ctx = typeof getContextFn === 'function' ? getContextFn() : null;
     const accountScope = getHostAccountScope(ctx);
+    if (!accountScope.confirmed) {
+      return {
+        ok: false,
+        reason: 'account_unconfirmed',
+        userMessage: '当前无法确认宿主账户归属，已暂停修改私有外挂文档。',
+      };
+    }
+
     const activeScopeCtx = getActiveDocumentScopeContext(ctx);
     const currentCfg = getConfig(getContextFn);
-    const rawExisting = (currentCfg.dataSources?.markdownDocsMeta || []).find(
+    const existingMeta = (currentCfg.dataSources?.markdownDocsMeta || []).find(
       (/** @type {any} */ m) => m && m.docId === cleanId,
     );
-    const existingMeta = normalizeMarkdownDocMeta(rawExisting);
     if (!existingMeta) {
       return { ok: false, reason: 'doc_not_found', userMessage: '未找到目标文档，可能已被删除。' };
+    }
+
+    const isExplicitRebind = Boolean(updates?.rebindToCurrent);
+    if (existingMeta.needsRebind && !isExplicitRebind) {
+      return {
+        ok: false,
+        reason: 'doc_needs_rebind',
+        userMessage: '该文档处于待重绑状态，请先明确选择绑定范围并重绑后再保存或启用。',
+      };
     }
 
     const nextName =
@@ -841,13 +993,15 @@ export async function updatePersistedMarkdownDoc(docId, updates, getContextFn) {
         explicitChatScopeKey: updates?.chatScopeKey,
         explicitCharScopeKey: updates?.charScopeKey,
         existingMeta,
-        rebindToCurrent: Boolean(updates?.rebindToCurrent),
+        rebindToCurrent: isExplicitRebind,
       },
       activeScopeCtx,
     );
     if (!scopeBinding.ok) {
       return scopeBinding;
     }
+
+    const nextAccountKey = existingMeta.accountScopeKey || accountScope.handle;
 
     // 情况 A：包含正文更新 -> 重新拆分、递增 revision & version、写入存储并更新元数据
     if (updates && updates.rawText !== undefined) {
@@ -860,6 +1014,7 @@ export async function updatePersistedMarkdownDoc(docId, updates, getContextFn) {
         scope: scopeBinding.scope,
         chatScopeKey: scopeBinding.chatScopeKey,
         charScopeKey: scopeBinding.charScopeKey,
+        accountScopeKey: nextAccountKey,
       });
       if (!prepared) {
         return { ok: false, reason: 'empty_document', userMessage: '文档内容为空，未保存修改。' };
@@ -899,6 +1054,8 @@ export async function updatePersistedMarkdownDoc(docId, updates, getContextFn) {
       scope: scopeBinding.scope,
       chatScopeKey: scopeBinding.chatScopeKey,
       charScopeKey: scopeBinding.charScopeKey,
+      accountScopeKey: nextAccountKey,
+      needsRebind: false,
       updatedAt: new Date().toISOString(),
     };
 
@@ -1303,12 +1460,140 @@ function sanitizeDocumentChunkTitle(rawTitle, docName, chunkIdx) {
 }
 
 /**
- * 计算全体有效候选集指纹（涵盖成员、顺序、标题与正文版本），用于检索缓存严格核验
+ * 判断候选关键词是否为可用于原生触发的普通非正则纯文本关键词 (v1.6.1 §2.2)
+ * @param {string} kw
+ * @returns {boolean}
+ */
+export function isPlainTriggerKeyword(kw) {
+  if (typeof kw !== 'string') return false;
+  const clean = kw.trim();
+  if (!clean) return false;
+  if (/[\r\n\u0000-\u001f\u007f]/.test(clean)) return false;
+  // 排除 SillyTavern / JS 正则字面量（如 /foo/i）
+  if (/^\/.+\/[a-z]*$/i.test(clean)) return false;
+  return true;
+}
+
+/**
+ * 在缓存命中或注入模式切换时，结合当前宿主实时绑定状态重新核验单条词条的原生触发资格 (v1.6.1 §2.2 & §2.3)
+ * @param {Readonly<import('./strategies/baseStrategy.js').StandardEntry>} entry
+ * @param {ReadonlySet<string>} liveHostBoundBooks
+ * @returns {{ eligible: boolean; reason: string }}
+ */
+export function evaluateEntryNativeTriggerWithLiveBindings(entry, liveHostBoundBooks) {
+  if (!entry || entry.source !== 'lorebook') {
+    return { eligible: false, reason: 'non_lorebook_source' };
+  }
+  const bookName = typeof entry.bookName === 'string' ? entry.bookName.trim() : '';
+  if (!bookName || !liveHostBoundBooks || !liveHostBoundBooks.has(bookName)) {
+    return { eligible: false, reason: 'book_not_host_bound' };
+  }
+  if (!isPlainTriggerKeyword(entry.primaryKey || '')) {
+    return { eligible: false, reason: 'no_plain_primary_key' };
+  }
+  if (entry.nativeTriggerEligible === true) {
+    return { eligible: true, reason: '' };
+  }
+  if (entry.nativeTriggerBlockReason === 'book_not_host_bound') {
+    return { eligible: true, reason: '' };
+  }
+  return {
+    eligible: false,
+    reason: entry.nativeTriggerBlockReason || 'native_trigger_ineligible',
+  };
+}
+
+/**
+ * 对存量持久化 Markdown 文档执行凭证/二进制安全核验与原文分块一致性校验 (v1.6.1 §2.1)
+ * - 不按 docId 单独缓存校验结果，每次读取按实际内容/版本完整核验
+ * - 存在 rawText 时先校验完整 rawText，并与 chunks 做一致性比对，必要时从已验证 rawText 重新分块
+ * - 不存在 rawText 时逐块检查 content、title、重建文本及全文拼接
+ * - 命中疑似服务账号 JSON / PEM 私钥 / 二进制时返回 safe: false（仅在本地隔离，绝不删除存储）
+ *
+ * @param {Record<string, any>} docRecord
+ * @param {Array<{ chunkIdx: number; title: string; content: string; version: string }>} validatedChunks
+ * @returns {{
+ *   safe: true;
+ *   chunks: Array<{ chunkIdx: number; title: string; content: string; version: string }>;
+ * } | {
+ *   safe: false;
+ *   reason: string;
+ * }}
+ */
+function verifyLoadedMarkdownDocSafety(docRecord, validatedChunks) {
+  const hasRawText = typeof docRecord.rawText === 'string' && docRecord.rawText.trim().length > 0;
+  let effectiveChunks = validatedChunks;
+
+  if (hasRawText) {
+    const rawCheck = validateMarkdownDocImportInput(docRecord.rawText);
+    if (!rawCheck.ok) {
+      return { safe: false, reason: rawCheck.reason };
+    }
+    const resplit = splitMarkdownContent(docRecord.name || '', docRecord.rawText);
+    if (resplit.length === 0) {
+      return { safe: false, reason: 'empty_document' };
+    }
+    const chunksMatchRaw =
+      resplit.length === validatedChunks.length &&
+      resplit.every((r, idx) => r.content.trim() === validatedChunks[idx]?.content?.trim());
+
+    if (!chunksMatchRaw) {
+      effectiveChunks = resplit.map((chunk, idx) => ({
+        chunkIdx: idx,
+        title: chunk.title,
+        content: chunk.content.trim(),
+        version: hashStringFNV1a(`${chunk.title}\0${chunk.content.trim()}`),
+      }));
+    }
+  }
+
+  for (const vc of effectiveChunks) {
+    const bodyCheck = validateMarkdownDocImportInput(vc.content);
+    if (!bodyCheck.ok) {
+      return { safe: false, reason: bodyCheck.reason };
+    }
+    if (vc.title) {
+      const titleCheck = validateMarkdownDocImportInput(vc.title);
+      if (!titleCheck.ok && titleCheck.reason !== 'empty_document') {
+        return { safe: false, reason: titleCheck.reason };
+      }
+    }
+  }
+
+  if (!hasRawText) {
+    const reconstructed = reconstructMarkdownFromChunks(effectiveChunks);
+    if (reconstructed) {
+      const reconCheck = validateMarkdownDocImportInput(reconstructed);
+      if (!reconCheck.ok) {
+        return { safe: false, reason: reconCheck.reason };
+      }
+    }
+    const joinedBodies = effectiveChunks.map((c) => c.content).join('\n');
+    if (joinedBodies) {
+      const joinedCheck = validateMarkdownDocImportInput(joinedBodies);
+      if (!joinedCheck.ok) {
+        return { safe: false, reason: joinedCheck.reason };
+      }
+    }
+  }
+
+  return { safe: true, chunks: effectiveChunks };
+}
+
+/**
+ * 计算全体有效候选集指纹（涵盖来源、成员、顺序、标题、有序关键词、主触发词、轻量预览与正文版本 v1.6.1 §2.5），
+ * 用于检索缓存严格核验（关键词修改或重排即使无宿主事件也会失效重检）。
  * @param {ReadonlyArray<Readonly<import('./strategies/baseStrategy.js').StandardEntry>>} entries
  * @returns {string}
  */
 export function computeCandidateManifestFingerprint(entries) {
-  const parts = entries.map((e) => `${e.sourceKey}@${e.version}:${hashStringFNV1a(e.title)}`);
+  const parts = entries.map((e) => {
+    const orderedTags = Array.isArray(e.tags) ? e.tags.join('\u001f') : '';
+    const detailHash = hashStringFNV1a(
+      `${e.title}\u0000${orderedTags}\u0000${e.primaryKey || ''}\u0000${e.preview || ''}`,
+    );
+    return `${e.source}|${e.sourceKey}@${e.version}:${detailHash}`;
+  });
   return hashStringFNV1a(parts.join('|'));
 }
 
@@ -1336,6 +1621,9 @@ export async function loadMemoryEntries(_scopeContext, _options = {}) {
  *       entries: ReadonlyArray<Readonly<import('./strategies/baseStrategy.js').StandardEntry>>;
  *       skippedRestrictedCount: number;
  *       activeDocCount: number;
+ *       quarantinedDocCount: number;
+ *       unconfirmedAccountPaused: boolean;
+ *       dependentBooks: ReadonlyArray<string>;
  *     }
  *   | { ok: false; reason: string }
  * )>}
@@ -1374,7 +1662,10 @@ export async function loadCandidateEntries(config, turnMeta, options) {
         tags: Object.freeze([...item.tags]),
         source: isLorebook ? 'lorebook' : 'markdown',
         scope: 'global',
+        bookName: isLorebook ? 'mock_world' : '',
         primaryKey: isLorebook ? item.tags[0] || '' : '',
+        nativeTriggerEligible: false,
+        nativeTriggerBlockReason: 'mock_mode',
         preview: buildEntryPreview(item.content, previewChars),
       });
       return entry;
@@ -1385,24 +1676,42 @@ export async function loadCandidateEntries(config, turnMeta, options) {
       entries: Object.freeze(entries),
       skippedRestrictedCount: 0,
       activeDocCount: 1,
+      quarantinedDocCount: 0,
+      unconfirmedAccountPaused: false,
+      dependentBooks: Object.freeze([]),
     };
   }
 
   const selectedBooks = Array.isArray(config.dataSources?.lorebooks)
-    ? config.dataSources.lorebooks.filter((b) => typeof b === 'string' && b.trim())
+    ? Array.from(
+        new Set(
+          config.dataSources.lorebooks
+            .filter((b) => typeof b === 'string' && b.trim())
+            .map((b) => b.trim()),
+        ),
+      )
     : [];
   const nonConstantOnly = Boolean(config.dataSources?.nonConstantOnly);
   const activeScopeCtx = getActiveDocumentScopeContext(turnMeta.ctx);
+  const accountScope = getHostAccountScope(turnMeta.ctx);
 
-  // v1.6 §2.1：读取外挂文档前强制过滤 enabled === true 且严格匹配当前作用域
+  // v1.6.1 §2.1：读取外挂文档前强制检查账户确认状态、enabled === true、!needsRebind 及双键作用域匹配
+  const rawSchemaVersion = Number(config.schemaVersion) || undefined;
   const allMdMetas = Array.isArray(config.dataSources?.markdownDocsMeta)
     ? config.dataSources.markdownDocsMeta
-        .map((m) => normalizeMarkdownDocMeta(m))
+        .map((m) => normalizeMarkdownDocMeta(m, { rawSchemaVersion }))
         .filter((m) => m !== null)
     : [];
-  const activeMdMetas = allMdMetas.filter((docMeta) =>
+
+  const scopeMatchedDocs = allMdMetas.filter((docMeta) =>
     isMarkdownDocActiveInScope(docMeta, activeScopeCtx),
   );
+  const unconfirmedAccountPaused = !accountScope.confirmed && scopeMatchedDocs.length > 0;
+  const activeMdMetas = accountScope.confirmed
+    ? allMdMetas.filter((docMeta) =>
+        isMarkdownDocActiveInScope(docMeta, activeScopeCtx, accountScope),
+      )
+    : [];
 
   const memoryEnabled = Boolean(config.memoryConfig?.enabled);
 
@@ -1412,21 +1721,43 @@ export async function loadCandidateEntries(config, turnMeta, options) {
       entries: Object.freeze([]),
       skippedRestrictedCount: 0,
       activeDocCount: 0,
+      quarantinedDocCount: 0,
+      unconfirmedAccountPaused,
+      dependentBooks: Object.freeze([]),
     };
   }
 
   const identities = getActiveFilterIdentities(turnMeta.ctx);
   let skippedRestrictedCount = 0;
+  let quarantinedDocCount = 0;
 
   /** @type {Array<Omit<import('./strategies/baseStrategy.js').StandardEntry, 'id'>>} */
   const collected = [];
 
-  // 1. 读取并强制过滤所有已勾选的世界书（带 AbortSignal 竞争，停止时立即释放 P2-12）
-  for (const rawName of selectedBooks) {
+  // 1. 读取并强制过滤所有已勾选的世界书（带 AbortSignal 竞争 + 宿主原生绑定与关键词冲突检测 v1.6.1 §2.2）
+  /** @type {ReadonlySet<string>} */
+  let hostBoundBooks = new Set();
+  if (selectedBooks.length > 0) {
+    try {
+      hostBoundBooks = await raceWithAbortSignal(
+        getHostActiveBoundLorebooks(turnMeta.ctx),
+        options.signal,
+      );
+    } catch {
+      return { ok: false, reason: options.signal.aborted ? 'aborted' : 'source_unavailable' };
+    }
     if (options.signal.aborted) {
       return { ok: false, reason: 'aborted' };
     }
-    const bookName = rawName.trim();
+  }
+
+  /** @type {Map<string, Set<string>>} */
+  const lorebookKeywordOwners = new Map();
+
+  for (const bookName of selectedBooks) {
+    if (options.signal.aborted) {
+      return { ok: false, reason: 'aborted' };
+    }
     let bookData = null;
     try {
       bookData = await raceWithAbortSignal(readHostLorebook(bookName), options.signal);
@@ -1455,11 +1786,32 @@ export async function loadCandidateEntries(config, turnMeta, options) {
       return String(a.dictKey).localeCompare(String(b.dictKey));
     });
 
+    const isBookHostBound = hostBoundBooks.has(bookName);
+
     for (const { dictKey, entry } of rawEntries) {
       if (!entry || typeof entry !== 'object') continue;
 
       if (entry.disable === true || entry.disabled === true) {
         continue;
+      }
+
+      const uid = entry.uid !== undefined && entry.uid !== null ? String(entry.uid) : String(dictKey);
+      const sourceKey = `lb:${bookName}:${uid}`;
+      const primaryKeys = Array.isArray(entry.key)
+        ? entry.key.filter((k) => typeof k === 'string' && k.trim()).map((k) => k.trim())
+        : [];
+      const secondaryKeys = Array.isArray(entry.keysecondary)
+        ? entry.keysecondary.filter((k) => typeof k === 'string' && k.trim()).map((k) => k.trim())
+        : [];
+
+      // 登记本书所有启用词条的普通关键词归属，用于识别跨条目同词冲突（即便部分条目因常驻或限制被跳过）
+      for (const pk of primaryKeys) {
+        if (!isPlainTriggerKeyword(pk)) continue;
+        const lower = pk.toLowerCase();
+        if (!lorebookKeywordOwners.has(lower)) {
+          lorebookKeywordOwners.set(lower, new Set());
+        }
+        lorebookKeywordOwners.get(lower)?.add(sourceKey);
       }
 
       if (nonConstantOnly && entry.constant === true) {
@@ -1482,22 +1834,39 @@ export async function loadCandidateEntries(config, turnMeta, options) {
         continue;
       }
 
-      const uid = entry.uid !== undefined && entry.uid !== null ? String(entry.uid) : String(dictKey);
-      const primaryKeys = Array.isArray(entry.key)
-        ? entry.key.filter((k) => typeof k === 'string' && k.trim()).map((k) => k.trim())
-        : [];
-      const secondaryKeys = Array.isArray(entry.keysecondary)
-        ? entry.keysecondary.filter((k) => typeof k === 'string' && k.trim()).map((k) => k.trim())
-        : [];
       const tags = Array.from(new Set([...primaryKeys, ...secondaryKeys]));
-      const primaryKey = primaryKeys[0] || '';
+      const plainPrimaryKey = primaryKeys.find((k) => isPlainTriggerKeyword(k)) || '';
+
+      // 判定单条世界书词条是否满足原生触发的可靠触发条件（冲突判定在全部书读取完成后统一收口）
+      let nativeTriggerEligible = true;
+      let nativeTriggerBlockReason = '';
+      if (!plainPrimaryKey) {
+        nativeTriggerEligible = false;
+        nativeTriggerBlockReason = 'no_plain_primary_key';
+      } else if (entry.selective === true && secondaryKeys.length > 0) {
+        nativeTriggerEligible = false;
+        nativeTriggerBlockReason = 'selective_secondary_required';
+      } else if (
+        entry.useProbability !== false &&
+        typeof entry.probability === 'number' &&
+        Number.isFinite(entry.probability) &&
+        entry.probability < 100
+      ) {
+        nativeTriggerEligible = false;
+        nativeTriggerBlockReason = 'probabilistic_entry';
+      } else if (entry.caseSensitive === true && entry.matchWholeWords === true && !isBookHostBound) {
+        nativeTriggerEligible = false;
+        nativeTriggerBlockReason = 'book_not_host_bound';
+      } else if (!isBookHostBound) {
+        nativeTriggerEligible = false;
+        nativeTriggerBlockReason = 'book_not_host_bound';
+      }
 
       // P1-05：词条无标题/注释且无关键词时，使用中性临时编号兜底，绝不带书名或 UID
       const commentTitle = typeof entry.comment === 'string' ? entry.comment.trim() : '';
       const fallbackKeyTitle = primaryKeys.slice(0, 3).join(', ');
       const title = commentTitle || fallbackKeyTitle || formatShortEntryId(collected.length);
 
-      const sourceKey = `lb:${bookName}:${uid}`;
       const version = hashStringFNV1a(`${title}\0${content}`);
 
       collected.push({
@@ -1508,14 +1877,27 @@ export async function loadCandidateEntries(config, turnMeta, options) {
         tags: Object.freeze(tags),
         source: 'lorebook',
         scope: 'global',
-        primaryKey,
+        bookName,
+        primaryKey: plainPrimaryKey,
+        nativeTriggerEligible,
+        nativeTriggerBlockReason,
         preview: buildEntryPreview(content, previewChars),
       });
     }
   }
 
-  // 2. 读取启用且命中作用域的持久化 Markdown / TXT 文档并严格校验 docId / version / chunkCount / 块完整性 (P1-04 & P2-12)
-  const accountScope = getHostAccountScope(turnMeta.ctx);
+  // 统一收口已知同关键词冲突：若多个启用词条共用同一触发词，降级回退直接原文注入，避免误激活无关条目
+  for (const item of collected) {
+    if (item.source === 'lorebook' && item.primaryKey) {
+      const owners = lorebookKeywordOwners.get(item.primaryKey.toLowerCase());
+      if (owners && owners.size > 1) {
+        item.nativeTriggerEligible = false;
+        item.nativeTriggerBlockReason = 'keyword_collision';
+      }
+    }
+  }
+
+  // 2. 读取启用且命中作用域的持久化 Markdown / TXT 文档并严格校验 docId / version / chunkCount / 存量凭证安全 (P1-04 & v1.6.1 §2.1)
   for (const docMeta of activeMdMetas) {
     if (options.signal.aborted) {
       return { ok: false, reason: 'aborted' };
@@ -1604,7 +1986,15 @@ export async function loadCandidateEntries(config, turnMeta, options) {
     }
 
     validatedChunks.sort((a, b) => a.chunkIdx - b.chunkIdx);
-    for (const vc of validatedChunks) {
+
+    // v1.6.1 §2.1：存量文档凭证/二进制/一致性核验，命中疑似凭证仅本地隔离，绝不进入目录/全文/缓存/调试/主提示
+    const safetyCheck = verifyLoadedMarkdownDocSafety(docRecord, validatedChunks);
+    if (!safetyCheck.safe) {
+      quarantinedDocCount += 1;
+      continue;
+    }
+
+    for (const vc of safetyCheck.chunks) {
       collected.push({
         sourceKey: `md:${docMeta.docId}:${vc.chunkIdx}`,
         version: vc.version,
@@ -1612,8 +2002,11 @@ export async function loadCandidateEntries(config, turnMeta, options) {
         content: vc.content,
         tags: Object.freeze([]),
         source: 'markdown',
-        scope: docMeta.scope,
+        scope: docMeta.scope === 'chat' || docMeta.scope === 'character' ? docMeta.scope : 'global',
+        bookName: '',
         primaryKey: '',
+        nativeTriggerEligible: false,
+        nativeTriggerBlockReason: 'markdown_direct_only',
         preview: buildEntryPreview(vc.content, previewChars),
       });
     }
@@ -1645,7 +2038,10 @@ export async function loadCandidateEntries(config, turnMeta, options) {
         tags: Object.freeze(Array.isArray(mem.tags) ? [...mem.tags] : []),
         source: 'memory',
         scope: mem.scope || config.memoryConfig?.defaultScope || 'chat',
+        bookName: '',
         primaryKey: '',
+        nativeTriggerEligible: false,
+        nativeTriggerBlockReason: 'memory_direct_only',
         preview: mem.preview || buildEntryPreview(mem.content, previewChars),
         meta: mem.meta,
       });
@@ -1663,7 +2059,10 @@ export async function loadCandidateEntries(config, turnMeta, options) {
       tags: item.tags,
       source: item.source,
       scope: item.scope,
+      bookName: item.bookName || '',
       primaryKey: item.primaryKey || '',
+      nativeTriggerEligible: Boolean(item.nativeTriggerEligible),
+      nativeTriggerBlockReason: item.nativeTriggerBlockReason || '',
       preview: item.preview || '',
       ...(item.meta ? { meta: Object.freeze({ ...item.meta }) } : {}),
     }),
@@ -1673,6 +2072,9 @@ export async function loadCandidateEntries(config, turnMeta, options) {
     ok: true,
     entries: Object.freeze(frozenEntries),
     skippedRestrictedCount,
-    activeDocCount: activeMdMetas.length,
+    activeDocCount: activeMdMetas.length - quarantinedDocCount,
+    quarantinedDocCount,
+    unconfirmedAccountPaused,
+    dependentBooks: Object.freeze(selectedBooks),
   };
 }

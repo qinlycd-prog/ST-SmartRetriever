@@ -12,7 +12,12 @@
  * 权限边界：本模块绝不调用 setExtensionPrompt，宿主写入权仅归属 flowController.js。
  */
 
-import { EXT_FULL_NAME, SETTINGS_KEY } from './config.js';
+import {
+  EXT_FULL_NAME,
+  SETTINGS_KEY,
+  hashStringFNV1a,
+  normalizeMarkdownDocMeta,
+} from './config.js';
 import { FOLLOW_MAIN_NOT_CONNECTED_MESSAGE } from './constants.js';
 
 const FALLBACK_PROMPT_TYPES = Object.freeze({
@@ -52,7 +57,11 @@ export function getHostContext() {
 }
 
 /**
- * 获取当前宿主账户作用域及确认状态（用于 SillyTavern IndexedDB 多账户安全隔离 P2-13）
+ * 获取当前宿主账户作用域及确认状态（用于多账户安全隔离与防止公共 default-user 误认领 v1.6.1 §2.1）
+ * - 显式账号 handle（accountStorage / currentUser / userHandle）返回 confirmed: true
+ * - TauriTavern 单机本地存储（__TAURITAVERN__.api.extension.store）返回 tauri-local 与 confirmed: true
+ * - 其他无法确认身份的场景返回 default-user 与 confirmed: false，私有文档检索保守暂停
+ *
  * @param {any} [ctx]
  * @returns {{ handle: string; confirmed: boolean }}
  */
@@ -69,6 +78,9 @@ export function getHostAccountScope(ctx = getHostContext()) {
     if (typeof raw === 'string' && raw.trim()) {
       return { handle: raw.trim(), confirmed: true };
     }
+  }
+  if (g?.__TAURITAVERN__?.api?.extension?.store) {
+    return { handle: 'tauri-local', confirmed: true };
   }
   return { handle: 'default-user', confirmed: false };
 }
@@ -215,6 +227,135 @@ export async function readHostLorebook(bookName) {
 }
 
 /**
+ * 去除常见头像图片扩展名，获取角色文件名主干（仅用于文件标识，绝不用显示名替代）
+ * @param {string} rawAvatar
+ * @returns {string}
+ */
+function stripAvatarExtension(rawAvatar) {
+  return rawAvatar.replace(/\.(png|webp|jpg|jpeg|gif)$/i, '');
+}
+
+/**
+ * 收集宿主当前在全局、角色、聊天、人设 4 个作用域下的原生激活世界书集合 (v1.6.1 §2.2)
+ * @param {any} ctx
+ * @param {any} wiMod
+ * @returns {{
+ *   globalSet: Set<string>;
+ *   charSet: Set<string>;
+ *   chatSet: Set<string>;
+ *   personaSet: Set<string>;
+ *   allSet: Set<string>;
+ * }}
+ */
+function collectHostBoundLorebookScopes(ctx, wiMod) {
+  /** @type {Set<string>} */
+  const globalSet = new Set();
+  /** @type {Set<string>} */
+  const charSet = new Set();
+  /** @type {Set<string>} */
+  const chatSet = new Set();
+  /** @type {Set<string>} */
+  const personaSet = new Set();
+
+  if (!ctx || typeof ctx !== 'object') {
+    return { globalSet, charSet, chatSet, personaSet, allSet: new Set() };
+  }
+
+  const collectStrings = (/** @type {any} */ arr, /** @type {Set<string>} */ set) => {
+    if (Array.isArray(arr)) {
+      for (const item of arr) {
+        if (typeof item === 'string' && item.trim()) set.add(item.trim());
+      }
+    }
+  };
+
+  // 1. 全局激活世界书
+  collectStrings(ctx?.selected_world_info, globalSet);
+  collectStrings(ctx?.worldInfo?.globalSelect, globalSet);
+  collectStrings(ctx?.world_info?.globalSelect, globalSet);
+  collectStrings(wiMod?.selected_world_info, globalSet);
+  collectStrings(wiMod?.world_info?.globalSelect, globalSet);
+
+  // 2. 当前角色绑定世界书（主世界书 + 附加世界书，兼容头像全名与去扩展名主干）
+  const activeChar =
+    ctx?.characterId !== undefined && ctx?.characterId !== null
+      ? ctx?.characters?.[ctx.characterId]
+      : null;
+  const primaryCharWorld = activeChar?.data?.extensions?.world || activeChar?.world;
+  if (typeof primaryCharWorld === 'string' && primaryCharWorld.trim()) {
+    charSet.add(primaryCharWorld.trim());
+  }
+
+  const charAvatar = typeof activeChar?.avatar === 'string' ? activeChar.avatar.trim() : '';
+  const charStem = charAvatar ? stripAvatarExtension(charAvatar) : '';
+  const charLoreList =
+    ctx?.worldInfo?.charLore ||
+    ctx?.world_info?.charLore ||
+    wiMod?.world_info?.charLore ||
+    ctx?.extensionSettings?.character_lore;
+  if (charAvatar && Array.isArray(charLoreList)) {
+    for (const record of charLoreList) {
+      const recName = typeof record?.name === 'string' ? record.name.trim() : '';
+      if (
+        recName &&
+        (recName === charAvatar || (charStem && recName === charStem)) &&
+        Array.isArray(record.extraBooks)
+      ) {
+        collectStrings(record.extraBooks, charSet);
+      }
+    }
+  }
+
+  // 3. 当前聊天绑定世界书
+  const chatWorld = ctx?.chatMetadata?.world_info;
+  if (typeof chatWorld === 'string' && chatWorld.trim()) {
+    chatSet.add(chatWorld.trim());
+  }
+
+  // 4. 当前人设绑定世界书
+  const pu = ctx?.powerUserSettings;
+  if (typeof pu?.persona_description_lorebook === 'string' && pu.persona_description_lorebook.trim()) {
+    personaSet.add(pu.persona_description_lorebook.trim());
+  }
+  const activePersonaKey =
+    typeof pu?.persona_selected === 'string' && pu.persona_selected.trim()
+      ? pu.persona_selected.trim()
+      : typeof ctx?.userAvatar === 'string' && ctx.userAvatar.trim()
+        ? ctx.userAvatar.trim()
+        : '';
+  if (activePersonaKey && pu?.persona_lorebooks && typeof pu.persona_lorebooks === 'object') {
+    const personaKeys = [activePersonaKey];
+    const personaStem = stripAvatarExtension(activePersonaKey);
+    if (personaStem && personaStem !== activePersonaKey) {
+      personaKeys.push(personaStem);
+    }
+    for (const key of personaKeys) {
+      const pBook = pu.persona_lorebooks[key];
+      if (typeof pBook === 'string' && pBook.trim()) {
+        personaSet.add(pBook.trim());
+      }
+    }
+  }
+
+  /** @type {Set<string>} */
+  const allSet = new Set([...globalSet, ...charSet, ...chatSet, ...personaSet]);
+  return { globalSet, charSet, chatSet, personaSet, allSet };
+}
+
+/**
+ * 获取当前宿主已确认激活绑定的世界书集合（用于原生触发模式准入校验 v1.6.1 §2.2）
+ * @param {any} [ctx]
+ * @returns {Promise<ReadonlySet<string>>}
+ */
+export async function getHostActiveBoundLorebooks(ctx = getHostContext()) {
+  if (!ctx) {
+    return new Set();
+  }
+  const wiMod = cachedWorldInfoModule ?? (await ensureWorldInfoModuleFallback());
+  return collectHostBoundLorebookScopes(ctx, wiMod).allSet;
+}
+
+/**
  * 检测已勾选的世界书是否同时处于宿主原生激活绑定状态（全局、角色、聊天、人设） (§4.1.1)
  * 仅用于 UI 预警提示，绝不修改用户原有绑定配置。
  *
@@ -228,67 +369,7 @@ export async function detectNativeLorebookOverlaps(selectedBooks, ctx = getHostC
   }
 
   const wiMod = cachedWorldInfoModule ?? (await ensureWorldInfoModuleFallback());
-
-  // 1. 全局激活世界书
-  const globalSet = new Set();
-  const collectStrings = (/** @type {any} */ arr, /** @type {Set<string>} */ set) => {
-    if (Array.isArray(arr)) {
-      for (const item of arr) {
-        if (typeof item === 'string' && item.trim()) set.add(item.trim());
-      }
-    }
-  };
-  collectStrings(ctx?.selected_world_info, globalSet);
-  collectStrings(ctx?.worldInfo?.globalSelect, globalSet);
-  collectStrings(ctx?.world_info?.globalSelect, globalSet);
-  collectStrings(wiMod?.selected_world_info, globalSet);
-  collectStrings(wiMod?.world_info?.globalSelect, globalSet);
-
-  // 2. 当前角色绑定世界书（主世界书 + 附加世界书）
-  const charSet = new Set();
-  const activeChar =
-    ctx?.characterId !== undefined && ctx?.characterId !== null
-      ? ctx?.characters?.[ctx.characterId]
-      : null;
-  const primaryCharWorld = activeChar?.data?.extensions?.world || activeChar?.world;
-  if (typeof primaryCharWorld === 'string' && primaryCharWorld.trim()) {
-    charSet.add(primaryCharWorld.trim());
-  }
-
-  const charAvatar = activeChar?.avatar;
-  const charLoreList =
-    ctx?.worldInfo?.charLore ||
-    ctx?.world_info?.charLore ||
-    wiMod?.world_info?.charLore ||
-    ctx?.extensionSettings?.character_lore;
-  if (charAvatar && Array.isArray(charLoreList)) {
-    for (const record of charLoreList) {
-      if (record && record.name === charAvatar && Array.isArray(record.extraBooks)) {
-        collectStrings(record.extraBooks, charSet);
-      }
-    }
-  }
-
-  // 3. 当前聊天绑定世界书
-  const chatSet = new Set();
-  const chatWorld = ctx?.chatMetadata?.world_info;
-  if (typeof chatWorld === 'string' && chatWorld.trim()) {
-    chatSet.add(chatWorld.trim());
-  }
-
-  // 4. 当前人设绑定世界书
-  const personaSet = new Set();
-  const pu = ctx?.powerUserSettings;
-  if (typeof pu?.persona_description_lorebook === 'string' && pu.persona_description_lorebook.trim()) {
-    personaSet.add(pu.persona_description_lorebook.trim());
-  }
-  const activePersonaKey = pu?.persona_selected || ctx?.userAvatar;
-  if (activePersonaKey && pu?.persona_lorebooks && typeof pu.persona_lorebooks === 'object') {
-    const pBook = pu.persona_lorebooks[activePersonaKey];
-    if (typeof pBook === 'string' && pBook.trim()) {
-      personaSet.add(pBook.trim());
-    }
-  }
+  const { globalSet, charSet, chatSet, personaSet } = collectHostBoundLorebookScopes(ctx, wiMod);
 
   /** @type {Array<{ book: string; scopes: Array<'全局' | '角色' | '聊天' | '人设'> }>} */
   const overlaps = [];
@@ -308,15 +389,6 @@ export async function detectNativeLorebookOverlaps(selectedBooks, ctx = getHostC
   }
 
   return overlaps;
-}
-
-/**
- * 去除常见头像图片扩展名，获取角色文件名主干（仅用于文件标识，绝不用显示名替代）
- * @param {string} rawAvatar
- * @returns {string}
- */
-function stripAvatarExtension(rawAvatar) {
-  return rawAvatar.replace(/\.(png|webp|jpg|jpeg|gif)$/i, '');
 }
 
 /**
@@ -458,10 +530,10 @@ function resolveMainActiveModelName(ctx, cc, source) {
 }
 
 /**
- * 解析当前宿主显式主通道连接信息（v1.5.1 P0-03「跟随主 API」）
+ * 解析当前宿主显式主通道连接信息（v1.5.1 P0-03 / v1.6.1 §2.5「跟随主 API」）
  *
  * 严格安全约束：
- * - 全面禁用 generateQuietPrompt（避免拼入聊天历史/附件正文及无法传递 AbortSignal）
+ * - 全面禁用任何会拼入聊天历史/附件正文或无法传递 AbortSignal 的隐式补全接口
  * - 严禁读取主 API 密钥或向外部直连
  * - 必须严格核验当前激活的 mainApi 为聊天补全模式（openai / chat_completion），
  *   绝不在文本补全模式下误读遗留的 chatCompletionSettings
@@ -585,6 +657,52 @@ export function resolveFollowMainConnection(ctx = getHostContext()) {
     proxyPassword: typeof cc.proxy_password === 'string' ? cc.proxy_password : '',
     headers,
   };
+}
+
+/**
+ * 脱敏规范化路由 URL（剥离可能存在的 userinfo 凭据，绝不把明文密码带入签名/缓存键）
+ * @param {string} raw
+ * @returns {string}
+ */
+function sanitizeUrlForSignature(raw) {
+  const trimmed = typeof raw === 'string' ? raw.trim() : '';
+  if (!trimmed) return '';
+  try {
+    const parsed = new URL(trimmed);
+    parsed.username = '';
+    parsed.password = '';
+    return parsed.toString();
+  } catch {
+    return trimmed.replace(/^([a-z][a-z0-9+.-]*:\/\/)[^/@]*@/i, '$1');
+  }
+}
+
+/**
+ * 计算不含明文密钥的 follow_main 实际路由签名 (v1.6.1 §2.5)
+ * 覆盖 mainApi、source、activeModel、vertexAuthMode、vertexRegion、vertexExpressProjectId、
+ * 去 userinfo 的 customUrl / reverseProxy、customApiFormat 以及哈希后的 proxyPassword。
+ *
+ * @param {any} [ctx]
+ * @returns {string}
+ */
+export function computeFollowMainRouteSignature(ctx = getHostContext()) {
+  const conn = resolveFollowMainConnection(ctx);
+  if (!conn.available) {
+    return `unavailable:${conn.reason}`;
+  }
+  const payload = JSON.stringify({
+    mainApi: conn.mainApi,
+    source: conn.source,
+    activeModel: conn.activeModel,
+    vertexAuthMode: conn.vertexAuthMode,
+    vertexRegion: conn.vertexRegion,
+    vertexExpressProjectId: conn.vertexExpressProjectId,
+    customUrl: sanitizeUrlForSignature(conn.customUrl),
+    customApiFormat: conn.customApiFormat,
+    reverseProxy: sanitizeUrlForSignature(conn.reverseProxy),
+    proxyPasswordHash: conn.proxyPassword ? hashStringFNV1a(conn.proxyPassword) : '',
+  });
+  return `route:${hashStringFNV1a(payload)}`;
 }
 
 /**
@@ -880,43 +998,62 @@ export function getActiveDocumentScopeContext(ctx = getHostContext()) {
 }
 
 /**
- * 计算当前宿主上下文中已启用且命中作用域的有效外挂文档集合签名 (v1.6 §2.1)
+ * 计算当前宿主上下文中已启用且命中作用域的有效外挂文档集合签名 (v1.6.1 §2.1)
+ * - 账户身份未确认时保守不读取私有外挂文档
+ * - chat 作用域必须同时匹配 charScopeKey 与 chatScopeKey
+ * - 待重绑或非法记录不进入活跃文档集合
  * @param {any} ctx
  * @param {ReturnType<typeof getActiveDocumentScopeContext>} [scopeCtx]
  * @returns {string[]}
  */
 function computeActiveScopedDocsTokens(ctx, scopeCtx = getActiveDocumentScopeContext(ctx)) {
-  const rawList = ctx?.extensionSettings?.[SETTINGS_KEY]?.dataSources?.markdownDocsMeta;
+  const accountScope = getHostAccountScope(ctx);
+  if (!accountScope.confirmed) {
+    return [];
+  }
+  const rawSettings = ctx?.extensionSettings?.[SETTINGS_KEY];
+  const rawList = rawSettings?.dataSources?.markdownDocsMeta;
   if (!Array.isArray(rawList) || rawList.length === 0) {
     return [];
   }
+  const rawSchemaVersion = Number(rawSettings?.schemaVersion) || 0;
   /** @type {string[]} */
   const activeTokens = [];
   for (const doc of rawList) {
-    if (!doc || typeof doc !== 'object' || typeof doc.docId !== 'string' || !doc.docId.trim()) {
+    const meta = normalizeMarkdownDocMeta(doc, { rawSchemaVersion });
+    if (!meta || !meta.enabled || meta.needsRebind) {
       continue;
     }
-    const enabled = typeof doc.enabled === 'boolean' ? doc.enabled : true;
-    if (!enabled) continue;
-    const rawScope = typeof doc.scope === 'string' ? doc.scope.trim() : '';
-    const scope =
-      rawScope === 'chat' || rawScope === 'character' || rawScope === 'global'
-        ? rawScope
-        : 'global';
-    if (scope === 'character') {
-      const target = typeof doc.charScopeKey === 'string' ? doc.charScopeKey.trim() : '';
-      if (!scopeCtx.charScopeKey || !target || target !== scopeCtx.charScopeKey) continue;
-    } else if (scope === 'chat') {
-      const target = typeof doc.chatScopeKey === 'string' ? doc.chatScopeKey.trim() : '';
-      if (!scopeCtx.chatScopeKey || !target || target !== scopeCtx.chatScopeKey) continue;
+    if (meta.accountScopeKey && meta.accountScopeKey !== accountScope.handle) {
+      continue;
     }
-    activeTokens.push(`${doc.docId.trim()}@${String(doc.version || '')}:${scope}`);
+    if (meta.scope === 'character') {
+      if (!scopeCtx.charScopeKey || !meta.charScopeKey || meta.charScopeKey !== scopeCtx.charScopeKey) {
+        continue;
+      }
+    } else if (meta.scope === 'chat') {
+      if (
+        !scopeCtx.charScopeKey ||
+        !meta.charScopeKey ||
+        meta.charScopeKey !== scopeCtx.charScopeKey ||
+        !scopeCtx.chatScopeKey ||
+        !meta.chatScopeKey ||
+        meta.chatScopeKey !== scopeCtx.chatScopeKey
+      ) {
+        continue;
+      }
+    } else if (meta.scope !== 'global') {
+      continue;
+    }
+    activeTokens.push(
+      `${meta.docId}@${meta.version}:${meta.scope}:${meta.charScopeKey}:${meta.chatScopeKey}`,
+    );
   }
   return activeTokens;
 }
 
 /**
- * 计算当前实时轮次依赖状态签名（本轮正文 + 参考历史 + 角色/标签/人设身份 + 作用域绑定键与有效文档集合）
+ * 计算当前实时轮次依赖状态签名（本轮正文 + 参考历史 + 角色/标签/人设身份 + 账户与作用域绑定键及有效文档集合）
  * @param {any} ctx
  * @param {'normal' | 'swipe' | 'regenerate'} normalizedType
  * @param {number} historyFloors
@@ -936,11 +1073,13 @@ export function computeLiveTurnDependencySignature(ctx, normalizedType, historyF
     return null;
   }
   const scopeCtx = getActiveDocumentScopeContext(ctx);
+  const accountScope = getHostAccountScope(ctx);
   return JSON.stringify({
     turnKey: buildTurnKey(located, liveChat[located]),
     latestInput: snap.latestInput,
     recentMessages: snap.recentMessages,
     identity: getFilterIdentitySignature(ctx),
+    accountHandle: accountScope.confirmed ? accountScope.handle : '',
     chatScopeKey: scopeCtx.chatScopeKey,
     charScopeKey: scopeCtx.charScopeKey,
     activeDocs: computeActiveScopedDocsTokens(ctx, scopeCtx),

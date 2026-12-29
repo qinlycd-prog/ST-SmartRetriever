@@ -3,14 +3,21 @@
  * ST-SmartRetriever 提示词预算裁剪与本地回表拼装 (promptBuilder.js)
  * 纯函数模块：不读取全局状态、不调用远程分词器、不直接写宿主提示词。
  *
- * 严格遵循 TECH_SPEC_v1.2 §4.4 与 §4.6：
+ * 严格遵循 TECH_SPEC_v1.2 §4.4 / §4.6 与 v1.6.1 §2.2 / §2.3：
  * 1. 纯本地保守 Token 估算（严禁触发可能联网的宿主分词函数）
- * 2. 若摘要+包装单独超限，拒绝该摘要
- * 3. 绝不截断单条原文，超预算时从排名末尾逐条移除完整词条
- * 4. 若所有原文均因预算被移除，一并放弃摘要并标记 budget_skipped
+ * 2. 证据优先预算策略：按相关性逐条尝试加入完整原文，单条超预算时仅跳过该条并继续检查后续独立短证据；全部放不下则 budget_skipped
+ * 3. 摘要默认关闭（enableSummary !== true 绝不注入）；开启时仅使用保留原文后的剩余预算，绝不挤出原文；
+ *    若无保留原文或有原文被预算裁剪导致摘要依据无法核实，一律不注入摘要
+ * 4. 可选原生触发模式：仅对宿主支持 NONE 且通过绑定/普通键/无冲突校验的世界书词条提交触发词，
+ *    去重并遵守数量与总码点上限（不截断关键词），超限或不符合条件的词条自动回退预算内原文直注
  * 5. 本地回表保持一字不差；对含闭合标签 </retrieved_context> 的内容做安全转义以防破坏标签结构
- * 6. 块内严格按“摘要 → 排名原文”顺序拼装；无有效内容时不注入任何标签
  */
+
+import {
+  MAX_NATIVE_TRIGGER_CODEPOINTS,
+  MAX_NATIVE_TRIGGER_KEYS,
+} from './constants.js';
+import { countUnicodeChars } from './strategies/baseStrategy.js';
 
 const CLOSING_TAG_REGEX = /<\/\s*retrieved_context\s*>/gi;
 
@@ -108,7 +115,7 @@ export function sanitizeTriggerKeyword(rawKey) {
 }
 
 /**
- * 本地回表并按主注入预算与双轨注入模式拼装最终提示词 (§4.4, §4.6 & v1.6 §2.3)
+ * 本地回表并按主注入预算与双轨注入模式拼装最终提示词 (§4.4, §4.6 & v1.6.1 §2.2 / §2.3)
  *
  * @param {{
  *   summary: string;
@@ -116,12 +123,18 @@ export function sanitizeTriggerKeyword(rawKey) {
  *   entries: ReadonlyArray<Readonly<import('./strategies/baseStrategy.js').StandardEntry>>;
  *   mainInjectBudget: number;
  *   injectionMode?: 'cache_first' | 'native_trigger';
+ *   enableSummary?: boolean;
+ *   hostSupportsNone?: boolean;
+ *   maxTriggerKeys?: number;
+ *   maxTriggerCodepoints?: number;
+ *   nativeTriggerEligibleResolver?: (entry: Readonly<import('./strategies/baseStrategy.js').StandardEntry>) => { eligible: boolean; reason: string };
  * }} params
  * @returns {{
  *   status: 'ok' | 'empty' | 'budget_skipped';
  *   prompt: string;
  *   triggerPrompt: string;
  *   triggerKeys: ReadonlyArray<string>;
+ *   nativeTriggerStatus: 'none' | 'submitted_unconfirmed' | 'fallback_only';
  *   nativeTriggeredCount: number;
  *   nativeFallbackCount: number;
  *   includedTitles: ReadonlyArray<string>;
@@ -135,6 +148,17 @@ export function sanitizeTriggerKeyword(rawKey) {
 export function buildRetrievedContextPrompt(params) {
   const budget = Math.max(1, Number(params.mainInjectBudget) || 3000);
   const injectionMode = params.injectionMode === 'native_trigger' ? 'native_trigger' : 'cache_first';
+  const enableSummary = Boolean(params.enableSummary);
+  const hostSupportsNone = params.hostSupportsNone !== false;
+  const maxTriggerKeys = Math.max(
+    1,
+    Math.round(Number(params.maxTriggerKeys) || MAX_NATIVE_TRIGGER_KEYS),
+  );
+  const maxTriggerCodepoints = Math.max(
+    1,
+    Math.round(Number(params.maxTriggerCodepoints) || MAX_NATIVE_TRIGGER_CODEPOINTS),
+  );
+
   /** @type {string[]} */
   const notes = [];
 
@@ -164,19 +188,45 @@ export function buildRetrievedContextPrompt(params) {
     }
 
     if (injectionMode === 'native_trigger' && found.source === 'lorebook') {
-      const cleanKey = sanitizeTriggerKeyword(found.primaryKey || '');
-      if (cleanKey) {
-        nativeTriggeredCount += 1;
-        nativeTriggeredTitles.push(found.title);
-        if (!seenTriggerKeys.has(cleanKey)) {
-          seenTriggerKeys.add(cleanKey);
-          triggerKeys.push(cleanKey);
+      if (!hostSupportsNone) {
+        nativeFallbackCount += 1;
+        notes.push('native_trigger_fallback:host_none_unsupported');
+      } else {
+        const elig =
+          typeof params.nativeTriggerEligibleResolver === 'function'
+            ? params.nativeTriggerEligibleResolver(found)
+            : {
+                eligible: found.nativeTriggerEligible === true,
+                reason: found.nativeTriggerBlockReason || 'native_trigger_ineligible',
+              };
+        const cleanKey = elig.eligible ? sanitizeTriggerKeyword(found.primaryKey || '') : '';
+        if (elig.eligible && cleanKey) {
+          const dedupeKey = cleanKey.toLowerCase();
+          if (seenTriggerKeys.has(dedupeKey)) {
+            nativeTriggeredCount += 1;
+            nativeTriggeredTitles.push(found.title);
+            continue;
+          }
+          const candidateKeys = [...triggerKeys, cleanKey];
+          const nextJoinedCodepoints = countUnicodeChars(candidateKeys.join(', '));
+          if (
+            candidateKeys.length <= maxTriggerKeys &&
+            nextJoinedCodepoints <= maxTriggerCodepoints
+          ) {
+            seenTriggerKeys.add(dedupeKey);
+            triggerKeys.push(cleanKey);
+            nativeTriggeredCount += 1;
+            nativeTriggeredTitles.push(found.title);
+            continue;
+          }
+          // 超出触发词数量或总码点上限：严禁截断关键词，自动回退预算内原文直注
+          nativeFallbackCount += 1;
+          notes.push('native_trigger_fallback:trigger_limit_exceeded');
+        } else {
+          nativeFallbackCount += 1;
+          notes.push(`native_trigger_fallback:${elig.reason || 'no_plain_primary_key'}`);
         }
-        continue;
       }
-      // 兜底保护：无有效 primaryKey 的世界书词条自动回退至 <retrieved_context> 原文注入
-      nativeFallbackCount += 1;
-      notes.push('native_trigger_fallback_no_primary_key');
     }
 
     const titleGuard = guardClosingTagBreakout(found.title);
@@ -197,6 +247,7 @@ export function buildRetrievedContextPrompt(params) {
       prompt: '',
       triggerPrompt: '',
       triggerKeys: Object.freeze([]),
+      nativeTriggerStatus: 'none',
       nativeTriggeredCount: 0,
       nativeFallbackCount: 0,
       includedTitles: Object.freeze([]),
@@ -211,49 +262,34 @@ export function buildRetrievedContextPrompt(params) {
   const triggerPrompt =
     triggerKeys.length > 0 ? `<!-- st-sr-triggers: ${triggerKeys.join(', ')} -->` : '';
 
-  // 2. 处理摘要转义与单独超限判定
-  let activeSummary = '';
-  if (typeof params.summary === 'string' && params.summary.trim()) {
-    const sumGuard = guardClosingTagBreakout(params.summary.trim());
-    if (sumGuard.escaped) {
-      notes.push('escaped_closing_tag_in_summary');
-    }
-    activeSummary = sumGuard.text;
-  }
-
-  // 规则 1：若摘要 + 包装单独超限，拒绝该摘要
-  if (activeSummary) {
-    const summaryOnlyBlock = renderRetrievedContextBlock(activeSummary, []);
-    if (estimateTokensConservative(summaryOnlyBlock) > budget) {
-      activeSummary = '';
-      notes.push('summary_rejected_over_budget');
-    }
-  }
-
-  // 规则 2：绝不截断单条原文，从排名末尾逐条移除完整词条直至满足预算
+  // 2. 证据优先预算分配 (v1.6.1 §2.3)：按相关性逐条尝试加入完整原文，单条超限仅跳过该条并继续检查后续独立短证据
   const hadDirectEntries = directEntries.length > 0;
-  const keptDirectEntries = [...directEntries];
+  /** @type {Array<{ title: string; content: string }>} */
+  const keptDirectEntries = [];
   let droppedByBudgetCount = 0;
 
-  while (keptDirectEntries.length > 0) {
-    const candidatePrompt = renderRetrievedContextBlock(activeSummary, keptDirectEntries);
-    if (estimateTokensConservative(candidatePrompt) <= budget) {
-      break;
+  for (const entry of directEntries) {
+    const candidateList = [...keptDirectEntries, entry];
+    const candidateBlock = renderRetrievedContextBlock('', candidateList);
+    if (estimateTokensConservative(candidateBlock) <= budget) {
+      keptDirectEntries.push(entry);
+    } else {
+      droppedByBudgetCount += 1;
+      notes.push('entry_skipped_over_budget');
     }
-    keptDirectEntries.pop();
-    droppedByBudgetCount += 1;
   }
 
-  // 规则 3：若原本命中了直注原文词条，但所有原文均因预算被移除，一并放弃摘要
+  // 若全部直注原文均超出预算且无原生触发词，直接返回 budget_skipped（绝不单独注入摘要）
   if (hadDirectEntries && keptDirectEntries.length === 0) {
     notes.push('all_entries_dropped_by_budget');
-    activeSummary = '';
     if (!triggerPrompt) {
       return {
         status: 'budget_skipped',
         prompt: '',
         triggerPrompt: '',
         triggerKeys: Object.freeze([]),
+        nativeTriggerStatus:
+          injectionMode === 'native_trigger' && nativeFallbackCount > 0 ? 'fallback_only' : 'none',
         nativeTriggeredCount: 0,
         nativeFallbackCount,
         includedTitles: Object.freeze([]),
@@ -266,8 +302,36 @@ export function buildRetrievedContextPrompt(params) {
     }
   }
 
+  // 3. 摘要仅在显式开启、存在完整保留原文、未裁剪证据且不挤出任何原文的剩余预算内注入
+  let activeSummary = '';
+  if (
+    enableSummary &&
+    keptDirectEntries.length > 0 &&
+    droppedByBudgetCount === 0 &&
+    typeof params.summary === 'string' &&
+    params.summary.trim()
+  ) {
+    const sumGuard = guardClosingTagBreakout(params.summary.trim());
+    if (sumGuard.escaped) {
+      notes.push('escaped_closing_tag_in_summary');
+    }
+    const candidateWithSummary = renderRetrievedContextBlock(sumGuard.text, keptDirectEntries);
+    if (estimateTokensConservative(candidateWithSummary) <= budget) {
+      activeSummary = sumGuard.text;
+    } else {
+      notes.push('summary_rejected_over_remaining_budget');
+    }
+  } else if (
+    enableSummary &&
+    droppedByBudgetCount > 0 &&
+    typeof params.summary === 'string' &&
+    params.summary.trim()
+  ) {
+    notes.push('summary_dropped_due_to_trimmed_evidence');
+  }
+
   const finalPrompt =
-    activeSummary || keptDirectEntries.length > 0
+    keptDirectEntries.length > 0
       ? renderRetrievedContextBlock(activeSummary, keptDirectEntries)
       : '';
 
@@ -277,6 +341,8 @@ export function buildRetrievedContextPrompt(params) {
       prompt: '',
       triggerPrompt: '',
       triggerKeys: Object.freeze([]),
+      nativeTriggerStatus:
+        injectionMode === 'native_trigger' && nativeFallbackCount > 0 ? 'fallback_only' : 'none',
       nativeTriggeredCount: 0,
       nativeFallbackCount,
       includedTitles: Object.freeze([]),
@@ -294,12 +360,20 @@ export function buildRetrievedContextPrompt(params) {
     ...nativeTriggeredTitles,
     ...keptDirectEntries.map((e) => e.title),
   ];
+  /** @type {'none' | 'submitted_unconfirmed' | 'fallback_only'} */
+  const nativeTriggerStatus =
+    triggerKeys.length > 0
+      ? 'submitted_unconfirmed'
+      : injectionMode === 'native_trigger' && nativeFallbackCount > 0
+        ? 'fallback_only'
+        : 'none';
 
   return {
     status: 'ok',
     prompt: finalPrompt,
     triggerPrompt,
     triggerKeys: Object.freeze(triggerKeys),
+    nativeTriggerStatus,
     nativeTriggeredCount,
     nativeFallbackCount,
     includedTitles: Object.freeze(includedTitles),

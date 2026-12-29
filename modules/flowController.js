@@ -1,20 +1,16 @@
 // @ts-check
 /**
- * ST-SmartRetriever v1.5.1 核心流程控制器 (flowController.js)
+ * ST-SmartRetriever v1.6.1 核心流程控制器 (flowController.js)
  *
  * 【核心权限约束】：
  * 只有本模块有权调用 setExtensionPrompt 写入/清空宿主提示键，以及更新脱敏调试面板状态。
  *
- * 【v1.5.1 安全与稳定性加固】：
- * - P0-02：监听配置撤销/关闭备用/数据源变更并立即中止在途任务；每次网络发送前经 beforeNetworkSend 复核守卫
- * - P0-03：彻底移除依赖全局静默计数跳过正常生成的逻辑，连接测试与普通检索完全解耦
- * - P1-04：检查点复核本轮正文、参考历史与角色/标签/人设身份签名，并监听 MESSAGE_EDITED / WORLDINFO_UPDATED 立即失效旧任务
- * - P1-05：常规日志与调试状态绝不记录未受信任模型原始响应片段；换聊同步清空调试预览与 recentLogs
- * - P1-07：保留精确 auxTokenBudget = auxContextLimit - auxOutputReserve（零或负值直接 aux_over_budget）
- * - P1-09：setExtensionPrompt 失败返回 false 并记 status='error'、promptKeyActive=false；
- *          CHAT_COMPLETION_PROMPT_READY 核验载荷确已消费本次注入，GENERATION_ENDED 核验轮次长度防迟到旧事件误清
- * - P2-11：缓存键纳入 follow_main 实时 source+model，并核验上轮备用成功路由一致性
- * - P2-12：将 AbortSignal 纳入最外层 Promise.race，停止生成时立即释放拦截器并清理定时器与监听器
+ * 【v1.6.1 第一阶段封版收口加固】：
+ * - §2.1：账户确认状态、存量文档安全隔离与双键文档作用域签名透传至检查点与缓存
+ * - §2.2：可选原生触发严格使用宿主枚举 types.NONE (-1) + scan=true，逐键失败重试、仅扫描键可归属清理与状态区分
+ * - §2.3：默认关闭摘要开关（enableSummary=false），证据优先预算裁剪，仅切换注入模式可复用同轮排序并实时复核绑定
+ * - §2.4：按真实候选书依赖（读取中/已读未命中/缓存/待消费）精确处理 WORLDINFO_UPDATED，无关书不触发全局失效
+ * - §2.5：任务开始固定主备 follow_main 路由签名，发送前/重试前/切备前/提交前/缓存复用前全链路复核
  */
 
 import { DEFAULT_TOTAL_TIMEOUT_MS } from './constants.js';
@@ -27,13 +23,16 @@ import {
   getRetrievalConfigFingerprint,
   hashStringFNV1a,
   resolveChannelProfile,
+  resolveEffectiveSystemPrompt,
   subscribeConfig,
 } from './config.js';
 import { bumpDataVersion, getDataVersion, subscribeDataInvalidation } from './storage.js';
 import {
+  computeFollowMainRouteSignature,
   computeLiveTurnDependencySignature,
   getActiveDocumentScopeContext,
   getHostAccountHandle,
+  getHostActiveBoundLorebooks,
   getHostContext,
   getHostPromptEnumsSync,
   getSessionIdentity,
@@ -42,7 +41,12 @@ import {
   resolveFollowMainConnection,
   verifyLiveTurnStillCurrent,
 } from './hostAdapter.js';
-import { computeCandidateManifestFingerprint, loadCandidateEntries } from './dataSources.js';
+import {
+  computeCandidateManifestFingerprint,
+  evaluateEntryNativeTriggerWithLiveBindings,
+  loadCandidateEntries,
+  raceWithAbortSignal,
+} from './dataSources.js';
 import { requestAuxiliarySelection } from './apiClient.js';
 import { buildRetrievedContextPrompt } from './promptBuilder.js';
 import { createFullContextStrategyA } from './strategies/fullContextA.js';
@@ -54,16 +58,22 @@ const MAX_DEBUG_HISTORY = 12;
 let currentGenSeq = 0;
 /** @type {AbortController | null} */
 let activeAbortController = null;
+/** @type {ExecutionGuard | null} */
+let activeTaskGuard = null;
 
 /**
- * 当前已成功写入宿主且等待消费的注入持有人信息（用于 P1-09 防止无关事件/迟到结束事件误清）
+ * 当前已成功写入宿主且等待消费的注入持有人信息（用于 P1-09 & v1.6.1 §2.2/§2.4）
  * @type {{
  *   seq: number;
  *   prompt: string;
  *   triggerPrompt: string;
+ *   hasDirectPrompt: boolean;
+ *   scanOnly: boolean;
  *   chatId: string;
+ *   turnKey: string;
  *   chatLengthAtInject: number;
  *   normalizedType: 'normal' | 'swipe' | 'regenerate';
+ *   dependentBooks: ReadonlySet<string>;
  *   consumed: boolean;
  * } | null}
  */
@@ -75,7 +85,7 @@ let hostEventsBound = false;
 const lifecycleUnsubscribers = [];
 
 /**
- * 内存级检索结果缓存（含 P2-11 实际成功渠道/模型记录）
+ * 内存级检索结果缓存（含 P2-11 & v1.6.1 §2.4/§2.5 真实候选书依赖与 follow_main 路由签名）
  * @type {{
  *   cacheKey: string;
  *   status: 'ok' | 'empty';
@@ -84,7 +94,9 @@ const lifecycleUnsubscribers = [];
  *   warnings: ReadonlyArray<string>;
  *   succeededProvider: string;
  *   succeededModel: string;
+ *   succeededFollowMainRouteSig: string;
  *   usedBackup: boolean;
+ *   dependentBooks: ReadonlySet<string>;
  * } | null}
  */
 let retrievalCache = null;
@@ -111,8 +123,12 @@ function createInitialDebugState() {
     inputMode: /** @type {'index' | 'full'} */ ('index'),
     injectionMode: /** @type {'cache_first' | 'native_trigger'} */ ('cache_first'),
     activeDocCount: 0,
+    quarantinedDocCount: 0,
+    unconfirmedAccountPaused: false,
     triggerKeys: /** @type {ReadonlyArray<string>} */ (Object.freeze([])),
+    nativeTriggerStatus: /** @type {'none' | 'submitted_unconfirmed' | 'fallback_only'} */ ('none'),
     nativeFallbackCount: 0,
+    clearFailure: false,
     latencyMs: 0,
     elapsedMs: 0,
     estimatedTokens: 0,
@@ -158,8 +174,29 @@ function notifyDebugListeners() {
 }
 
 /**
- * 同步清空本扩展占用的双宿主提示键（EXT_TRIGGER_KEY 与 EXT_PROMPT_KEY）(v1.6 §2.3 & P1-09)
- * 绝不遗留任一提示键残留。
+ * 单键清空（最多重试 1 次，失败如实返回 false，绝不静默宣称成功 v1.6.1 §2.2）
+ * @param {any} ctx
+ * @param {string} key
+ * @param {number} position
+ * @param {number} depth
+ * @param {number} role
+ * @returns {boolean}
+ */
+function clearSingleHostPromptKeyWithRetry(ctx, key, position, depth, role) {
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      ctx.setExtensionPrompt(key, '', position, depth, false, role);
+      return true;
+    } catch {
+      // retry once
+    }
+  }
+  return false;
+}
+
+/**
+ * 同步清空本扩展占用的双宿主提示键（EXT_TRIGGER_KEY 与 EXT_PROMPT_KEY）(v1.6.1 §2.2 & P1-09)
+ * 逐键记录失败并有限重试，绝不遗留任一提示键残留或静默宣称成功。
  * @returns {boolean}
  */
 function clearAllHostPromptKeysSync() {
@@ -172,28 +209,40 @@ function clearAllHostPromptKeysSync() {
     return false;
   }
   const { types, roles } = getHostPromptEnumsSync();
-  let ok = true;
-  try {
-    ctx.setExtensionPrompt(EXT_TRIGGER_KEY, '', types.IN_CHAT, 1, false, roles.SYSTEM);
-  } catch {
-    ok = false;
-  }
-  try {
-    ctx.setExtensionPrompt(EXT_PROMPT_KEY, '', types.IN_CHAT, 1, false, roles.SYSTEM);
-  } catch {
-    ok = false;
-  }
-  if (memoryDebugState.promptKeyActive) {
-    memoryDebugState = { ...memoryDebugState, promptKeyActive: false };
+  const triggerClearPos = types.NONE === -1 ? types.NONE : types.IN_CHAT;
+  const triggerClearDepth = types.NONE === -1 ? 0 : 1;
+
+  const triggerOk = clearSingleHostPromptKeyWithRetry(
+    ctx,
+    EXT_TRIGGER_KEY,
+    triggerClearPos,
+    triggerClearDepth,
+    roles.SYSTEM,
+  );
+  const promptOk = clearSingleHostPromptKeyWithRetry(
+    ctx,
+    EXT_PROMPT_KEY,
+    types.IN_CHAT,
+    1,
+    roles.SYSTEM,
+  );
+  const allOk = triggerOk && promptOk;
+
+  if (memoryDebugState.promptKeyActive || memoryDebugState.clearFailure !== !allOk) {
+    memoryDebugState = {
+      ...memoryDebugState,
+      promptKeyActive: allOk ? false : memoryDebugState.promptKeyActive,
+      clearFailure: !allOk,
+    };
     notifyDebugListeners();
   }
-  return ok;
+  return allOk;
 }
 
 /**
- * 唯一宿主提示词双轨写入出口（同步执行，v1.6 §2.3 & P1-09）
+ * 唯一宿主提示词双轨写入出口（同步执行，v1.6.1 §2.2 & P1-09）
  * - EXT_PROMPT_KEY：强制 IN_CHAT、显式 depth/role、scan = false
- * - EXT_TRIGGER_KEY：仅在 native_trigger 有有效触发词时写入 IN_CHAT、depth = 1、scan = true、显式 role
+ * - EXT_TRIGGER_KEY：仅在 native_trigger 且宿主支持 types.NONE (-1) 时写入 types.NONE (-1)、depth = 0、scan = true、显式 role
  * - 任一写入失败均回滚清空双键并返回 false，绝不宣称成功！
  *
  * @param {{
@@ -225,35 +274,33 @@ function writeHostDualPromptsSync(payload) {
     return clearAllHostPromptKeysSync();
   }
 
+  // 安全防线：若存在触发词但宿主枚举不支持 NONE (-1)，拒绝把 0 (IN_PROMPT) 当作 NONE
+  if (safeTrigger && types.NONE !== -1) {
+    clearAllHostPromptKeysSync();
+    return false;
+  }
+
   let wroteOk = true;
   try {
     if (safeTrigger) {
-      // 原生触发模式：先同步 EXT_PROMPT_KEY（含摘要或回退词条，或清空），再写入 EXT_TRIGGER_KEY (scan = true)
+      // 原生触发模式：先同步 EXT_PROMPT_KEY（含回退原文/文档，或清空），再写入 EXT_TRIGGER_KEY (NONE=-1, scan=true)
       ctx.setExtensionPrompt(EXT_PROMPT_KEY, safePrompt, types.IN_CHAT, safeDepth, false, roleEnum);
-      ctx.setExtensionPrompt(EXT_TRIGGER_KEY, safeTrigger, types.IN_CHAT, 1, true, roleEnum);
+      ctx.setExtensionPrompt(EXT_TRIGGER_KEY, safeTrigger, types.NONE, 0, true, roleEnum);
     } else {
       // 缓存优先模式（或无原生触发词回退）：EXT_TRIGGER_KEY 已在入口清空，最后写入 EXT_PROMPT_KEY (scan = false)
       ctx.setExtensionPrompt(EXT_PROMPT_KEY, safePrompt, types.IN_CHAT, safeDepth, false, roleEnum);
     }
   } catch {
     wroteOk = false;
-    try {
-      ctx.setExtensionPrompt(EXT_TRIGGER_KEY, '', types.IN_CHAT, 1, false, roles.SYSTEM);
-    } catch {
-      // ignore rollback error
-    }
-    try {
-      ctx.setExtensionPrompt(EXT_PROMPT_KEY, '', types.IN_CHAT, 1, false, roles.SYSTEM);
-    } catch {
-      // ignore rollback error
-    }
+    clearAllHostPromptKeysSync();
   }
 
   const nextActive = wroteOk && (safePrompt.length > 0 || safeTrigger.length > 0);
-  if (memoryDebugState.promptKeyActive !== nextActive) {
+  if (memoryDebugState.promptKeyActive !== nextActive || (wroteOk && memoryDebugState.clearFailure)) {
     memoryDebugState = {
       ...memoryDebugState,
       promptKeyActive: nextActive,
+      clearFailure: wroteOk ? false : memoryDebugState.clearFailure,
     };
     notifyDebugListeners();
   }
@@ -274,7 +321,10 @@ function writeHostDualPromptsSync(payload) {
  *   inputMode?: 'index' | 'full';
  *   injectionMode?: 'cache_first' | 'native_trigger';
  *   activeDocCount?: number;
+ *   quarantinedDocCount?: number;
+ *   unconfirmedAccountPaused?: boolean;
  *   triggerKeys?: ReadonlyArray<string>;
+ *   nativeTriggerStatus?: 'none' | 'submitted_unconfirmed' | 'fallback_only';
  *   nativeFallbackCount?: number;
  *   latencyMs: number;
  *   estimatedTokens?: number;
@@ -299,7 +349,14 @@ function commitSanitizedDebugStateSync(update) {
       ? 'native_trigger'
       : (update.injectionMode ?? memoryDebugState.injectionMode ?? 'cache_first');
   const activeDocCount = Math.max(0, Number(update.activeDocCount ?? 0) || 0);
+  const quarantinedDocCount = Math.max(0, Number(update.quarantinedDocCount ?? 0) || 0);
+  const unconfirmedAccountPaused = Boolean(update.unconfirmedAccountPaused);
   const triggerKeys = Object.freeze([...(update.triggerKeys || [])]);
+  const nativeTriggerStatus =
+    update.nativeTriggerStatus === 'submitted_unconfirmed' ||
+    update.nativeTriggerStatus === 'fallback_only'
+      ? update.nativeTriggerStatus
+      : 'none';
   const nativeFallbackCount = Math.max(0, Number(update.nativeFallbackCount ?? 0) || 0);
   const elapsedMs = Math.max(0, Math.round(update.latencyMs));
 
@@ -316,7 +373,9 @@ function commitSanitizedDebugStateSync(update) {
     inputMode,
     injectionMode,
     activeDocCount,
+    quarantinedDocCount,
     triggerCount: triggerKeys.length,
+    nativeTriggerStatus,
     nativeFallbackCount,
     skippedRestrictedCount: skippedRestricted,
     latencyMs: elapsedMs,
@@ -340,7 +399,10 @@ function commitSanitizedDebugStateSync(update) {
     inputMode,
     injectionMode,
     activeDocCount,
+    quarantinedDocCount,
+    unconfirmedAccountPaused,
     triggerKeys,
+    nativeTriggerStatus,
     nativeFallbackCount,
     latencyMs: elapsedMs,
     elapsedMs,
@@ -394,8 +456,12 @@ export function clearMemoryDebugPreview(options = {}) {
     model: '',
     attemptInfo: '',
     activeDocCount: 0,
+    quarantinedDocCount: 0,
+    unconfirmedAccountPaused: false,
     triggerKeys: Object.freeze([]),
+    nativeTriggerStatus: 'none',
     nativeFallbackCount: 0,
+    clearFailure: false,
     latencyMs: 0,
     elapsedMs: 0,
     estimatedTokens: 0,
@@ -412,6 +478,7 @@ export function clearMemoryDebugPreview(options = {}) {
  * @param {string} reason
  */
 function cancelActiveInFlightTask(reason) {
+  activeTaskGuard = null;
   if (activeAbortController) {
     try {
       activeAbortController.abort(new DOMException(reason, 'AbortError'));
@@ -450,8 +517,12 @@ export function invalidateAllInFlightAndClearKey(reason, opts = {}) {
       model: '',
       attemptInfo: '',
       activeDocCount: 0,
+      quarantinedDocCount: 0,
+      unconfirmedAccountPaused: false,
       triggerKeys: Object.freeze([]),
+      nativeTriggerStatus: 'none',
       nativeFallbackCount: 0,
+      clearFailure: false,
       latencyMs: 0,
       elapsedMs: 0,
       estimatedTokens: 0,
@@ -466,7 +537,7 @@ export function invalidateAllInFlightAndClearKey(reason, opts = {}) {
 }
 
 /**
- * 宿主完成本次真实生成的提示词组装后，立即释放本扩展占用的全部提示键（双键同清）
+ * 宿主完成本次真实生成的提示词组装或结束后，立即释放本扩展占用的全部提示键（双键同清）
  * @param {string} _triggerEvent
  */
 export function releaseConsumedPromptKey(_triggerEvent) {
@@ -475,29 +546,26 @@ export function releaseConsumedPromptKey(_triggerEvent) {
 }
 
 /**
- * 检查 CHAT_COMPLETION_PROMPT_READY 的 chat 载荷是否确实包含了本轮注入块或触发注释（P1-09 & v1.6 §2.3）
+ * 检查 CHAT_COMPLETION_PROMPT_READY 的 chat 载荷是否确实包含了本轮直注块（P1-09 & v1.6.1 §2.2）
  * @param {any} payload
- * @param {{ prompt: string; triggerPrompt?: string } | null} injection
+ * @param {{ prompt: string }} injection
  * @returns {boolean}
  */
-function payloadConsumedInjectedPrompt(payload, injection) {
-  if (!injection) return false;
-  const targets = [injection.prompt, injection.triggerPrompt].filter(
-    (s) => typeof s === 'string' && s.length > 0,
-  );
-  if (targets.length === 0) return false;
+function payloadConsumedDirectPrompt(payload, injection) {
+  const target = typeof injection?.prompt === 'string' ? injection.prompt : '';
+  if (!target) return false;
   if (!payload || typeof payload !== 'object') {
     return false;
   }
   if (Array.isArray(payload.chat)) {
     for (const msg of payload.chat) {
       if (!msg || typeof msg !== 'object') continue;
-      if (typeof msg.content === 'string' && targets.some((t) => msg.content.includes(t))) {
+      if (typeof msg.content === 'string' && msg.content.includes(target)) {
         return true;
       }
       if (Array.isArray(msg.content)) {
         for (const part of msg.content) {
-          if (part && typeof part.text === 'string' && targets.some((t) => part.text.includes(t))) {
+          if (part && typeof part.text === 'string' && part.text.includes(target)) {
             return true;
           }
         }
@@ -506,7 +574,7 @@ function payloadConsumedInjectedPrompt(payload, injection) {
     return false;
   }
   if (typeof payload.prompt === 'string') {
-    return targets.some((t) => payload.prompt.includes(t));
+    return payload.prompt.includes(target);
   }
   return false;
 }
@@ -524,12 +592,14 @@ function payloadConsumedInjectedPrompt(payload, injection) {
  * @property {number} dataVersion
  * @property {number} deadlineMs
  * @property {AbortController} controller
+ * @property {ReadonlySet<string>} dependentBooks
+ * @property {string} pinnedFollowMainRouteSig
  */
 
 /**
- * 多点状态复核核心断言 (P0-02 & P1-04)
+ * 多点状态复核核心断言 (P0-02, P1-04 & v1.6.1 §2.5)
  * 同时核对：genSeq、总开关、宿主启用状态、会话 ID、角色标识、当前轮次、本轮正文/历史/身份依赖签名、
- * 数据与配置版本、取消状态及截止时间
+ * 固定 follow_main 路由签名、数据与配置版本、取消状态及截止时间
  *
  * @param {ExecutionGuard} guard
  * @param {{ ignoreDeadline?: boolean; ignoreAbort?: boolean }} [opts]
@@ -566,6 +636,14 @@ function isExecutionGuardValid(guard, opts = {}) {
     return false;
   }
 
+  // v1.6.1 §2.5：若本轮涉及 follow_main（主选或备用），复核当前宿主实际路由未发生变更
+  if (guard.pinnedFollowMainRouteSig) {
+    const liveRouteSig = computeFollowMainRouteSignature(ctx);
+    if (liveRouteSig !== guard.pinnedFollowMainRouteSig) {
+      return false;
+    }
+  }
+
   const liveSession = getSessionIdentity(ctx);
   if (liveSession.isGroup) {
     return false;
@@ -587,7 +665,7 @@ function isExecutionGuardValid(guard, opts = {}) {
 }
 
 /**
- * 计算检索结果缓存唯一键（纳入会话/角色作用域绑定键防串台 v1.6 §2.1）
+ * 计算检索结果缓存唯一键（纳入会话/角色作用域绑定键防串台 v1.6.1 §2.1）
  * @param {{
  *   chatId: string;
  *   characterKey: string;
@@ -616,13 +694,20 @@ function buildRetrievalCacheKey(input) {
 }
 
 /**
- * 核验上轮若经由备用渠道成功，当前备用配置与目标备用模型是否依然一致（P2-11）
+ * 核验上轮成功渠道路由（尤其是备用渠道或 follow_main 实际路由）是否依然一致 (P2-11 & v1.6.1 §2.5)
  * @param {Record<string, any>} configSnapshot
  * @param {NonNullable<typeof retrievalCache>} cached
  * @param {string} accountHandle
+ * @param {any} liveCtx
  * @returns {boolean}
  */
-function isCachedRouteStillConsistent(configSnapshot, cached, accountHandle) {
+function isCachedRouteStillConsistent(configSnapshot, cached, accountHandle, liveCtx) {
+  if (cached.succeededProvider === 'follow_main') {
+    const liveSig = computeFollowMainRouteSignature(liveCtx);
+    if (!cached.succeededFollowMainRouteSig || liveSig !== cached.succeededFollowMainRouteSig) {
+      return false;
+    }
+  }
   if (!cached.usedBackup) {
     return true;
   }
@@ -635,10 +720,12 @@ function isCachedRouteStillConsistent(configSnapshot, cached, accountHandle) {
   if (!backups.includes(cached.succeededProvider)) {
     return false;
   }
-  const liveBackupProf = resolveChannelProfile(configSnapshot, cached.succeededProvider, accountHandle);
-  const expectedModel = liveBackupProf.model || '';
-  if (expectedModel && cached.succeededModel && expectedModel !== cached.succeededModel) {
-    return false;
+  if (cached.succeededProvider !== 'follow_main') {
+    const liveBackupProf = resolveChannelProfile(configSnapshot, cached.succeededProvider, accountHandle);
+    const expectedModel = liveBackupProf.model || '';
+    if (expectedModel && cached.succeededModel && expectedModel !== cached.succeededModel) {
+      return false;
+    }
   }
   return true;
 }
@@ -680,8 +767,9 @@ function resolveStrategyForTurn(strategyId, configSnapshot, guard, onHttpStatus)
         candidateIds: reqParams.candidateIds,
         signal: reqParams.signal,
         deadlineMs: reqParams.deadlineMs,
-        ctx: getHostContext(),
-        // P0-02：每一次实际 fetch 前（含退避重试后、切换备用前、OAuth 前后）均重新复核完整守卫！
+        getLiveCtx: getHostContext,
+        pinnedFollowMainRouteSig: guard.pinnedFollowMainRouteSig,
+        // P0-02 & v1.6.1 §2.5：每一次实际 fetch 前（含退避重试后、切换备用前、OAuth 前后）均重新复核完整守卫！
         beforeNetworkSend: () => isExecutionGuardValid(guard),
       });
 
@@ -717,6 +805,14 @@ export function bindFlowLifecycleHandlers() {
     lifecycleUnsubscribers.push(unsubCfg);
 
     const unsubData = subscribeDataInvalidation((ev) => {
+      if (ev.sourceKeyPrefix && ev.sourceKeyPrefix.startsWith('lb:') && retrievalCache) {
+        const bookKey = ev.sourceKeyPrefix.slice(3).replace(/:$/, '');
+        if (bookKey && !retrievalCache.dependentBooks.has(bookKey)) {
+          strategyB.invalidateIndex?.(ev.sourceKeyPrefix);
+          strategyC.invalidateIndex?.(ev.sourceKeyPrefix);
+          return;
+        }
+      }
       retrievalCache = null;
       strategyB.invalidateIndex?.(ev.sourceKeyPrefix);
       strategyC.invalidateIndex?.(ev.sourceKeyPrefix);
@@ -735,15 +831,26 @@ export function bindFlowLifecycleHandlers() {
 
   if (eventSource && typeof eventSource.on === 'function' && eventTypes) {
     const onPromptReady = (/** @type {any} */ payload) => {
-      // P1-09：忽略 dryRun，且必须核验载荷确实消费了当前注入块或触发注释，防止无关 raw 请求误清待消费提示！
+      // P1-09 & v1.6.1 §2.2：忽略 dryRun，核验当前会话归属；
+      // 有直注块时必须核验载荷确实消费了当前直注块；仅扫描键仅在载荷显式确认扫描完成时清理，否则交由可归属结束事件兜底
       if (payload && payload.dryRun === true) {
         return;
       }
       if (!activeInjection || (!activeInjection.prompt && !activeInjection.triggerPrompt)) {
         return;
       }
-      if (!payloadConsumedInjectedPrompt(payload, activeInjection)) {
+      const liveSession = getSessionIdentity(getHostContext());
+      if (liveSession.chatId !== activeInjection.chatId) {
         return;
+      }
+      if (activeInjection.hasDirectPrompt) {
+        if (!payloadConsumedDirectPrompt(payload, activeInjection)) {
+          return;
+        }
+      } else if (activeInjection.scanOnly) {
+        if (payload?.scanCompleted !== true && payload?.worldInfoScanned !== true) {
+          return;
+        }
       }
       activeInjection.consumed = true;
       releaseConsumedPromptKey('chat_completion_prompt_ready');
@@ -756,22 +863,36 @@ export function bindFlowLifecycleHandlers() {
       if (!activeInjection || (!activeInjection.prompt && !activeInjection.triggerPrompt)) {
         return;
       }
-      if (
-        payload &&
-        typeof payload === 'object' &&
-        typeof payload.prompt === 'string' &&
-        !payloadConsumedInjectedPrompt(payload, activeInjection)
-      ) {
+      const liveSession = getSessionIdentity(getHostContext());
+      if (liveSession.chatId !== activeInjection.chatId) {
         return;
+      }
+      if (activeInjection.hasDirectPrompt) {
+        if (
+          payload &&
+          typeof payload === 'object' &&
+          typeof payload.prompt === 'string' &&
+          !payloadConsumedDirectPrompt(payload, activeInjection)
+        ) {
+          return;
+        }
+      } else if (activeInjection.scanOnly) {
+        if (payload?.scanCompleted !== true && payload?.worldInfoScanned !== true) {
+          return;
+        }
       }
       activeInjection.consumed = true;
       releaseConsumedPromptKey('generate_after_combine_prompts');
     };
 
     const onGenerationEnded = (/** @type {any} */ endedChatLength) => {
-      // P1-09 (E13)：宿主的 GENERATION_ENDED 传入的是聊天消息数（非请求 ID）。
-      // 若本次注入尚未消费，且传入的消息数说明其属于更早/上一轮的迟到结束事件，绝不抹去新一轮待消费提示！
+      // P1-09 (E13) & v1.6.1 §2.2 (T24)：宿主的 GENERATION_ENDED 传入聊天消息数。
+      // 同时覆盖直注块与仅扫描键兜底清理，且核验会话归属与消息数，防止迟到旧事件误清新一轮待消费提示！
       if (!activeInjection) {
+        return;
+      }
+      const liveSession = getSessionIdentity(getHostContext());
+      if (liveSession.chatId !== activeInjection.chatId) {
         return;
       }
       if (typeof endedChatLength === 'number' && Number.isFinite(endedChatLength)) {
@@ -808,13 +929,47 @@ export function bindFlowLifecycleHandlers() {
       });
     };
 
-    const onWorldInfoUpdated = () => {
-      // P1-04 (用例 21)：等待中世界书被修改/禁用词条时递增数据版本并立即使旧任务失效
-      bumpDataVersion('worldinfo_updated');
-      invalidateAllInFlightAndClearKey('worldinfo_updated', {
-        clearPreview: false,
-        clearCache: true,
-      });
+    const onWorldInfoUpdated = (/** @type {any} */ bookName) => {
+      // v1.6.1 §2.4 (T25-T29)：按真实候选书依赖（读取中、已读未命中、缓存复用、待消费）精确失效；
+      // 明确指向无关世界书时，绝不递增全局 dataVersion、不取消在途检索、不清提示、不误清缓存！
+      const normalizedBook =
+        typeof bookName === 'string' && bookName.trim() ? bookName.trim() : '';
+      const isUnknownBook = !normalizedBook;
+
+      const activeTaskAffected =
+        activeTaskGuard !== null &&
+        (isUnknownBook || activeTaskGuard.dependentBooks.has(normalizedBook));
+      const activeInjectionAffected =
+        activeInjection !== null &&
+        (isUnknownBook || activeInjection.dependentBooks.has(normalizedBook));
+      const cacheAffected =
+        retrievalCache !== null &&
+        (isUnknownBook || retrievalCache.dependentBooks.has(normalizedBook));
+
+      if (!activeTaskAffected && !activeInjectionAffected && !cacheAffected) {
+        if (normalizedBook) {
+          strategyB.invalidateIndex?.(`lb:${normalizedBook}:`);
+          strategyC.invalidateIndex?.(`lb:${normalizedBook}:`);
+        }
+        return;
+      }
+
+      if (activeTaskAffected || activeInjectionAffected) {
+        bumpDataVersion(
+          'worldinfo_updated',
+          normalizedBook ? `lb:${normalizedBook}:` : undefined,
+        );
+        invalidateAllInFlightAndClearKey('worldinfo_updated', {
+          clearPreview: false,
+          clearCache: cacheAffected,
+        });
+      } else if (cacheAffected) {
+        retrievalCache = null;
+        if (normalizedBook) {
+          strategyB.invalidateIndex?.(`lb:${normalizedBook}:`);
+          strategyC.invalidateIndex?.(`lb:${normalizedBook}:`);
+        }
+      }
     };
 
     if (eventTypes.CHAT_COMPLETION_PROMPT_READY) {
@@ -879,6 +1034,8 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
     configSnapshot.retrieval?.injectionMode === 'native_trigger'
       ? 'native_trigger'
       : 'cache_first';
+  const enableSummary = Boolean(configSnapshot.retrieval?.enableSummary);
+  const effectiveSystemPrompt = resolveEffectiveSystemPrompt(configSnapshot);
 
   if (!configSnapshot.enabled) {
     commitSanitizedDebugStateSync({
@@ -934,6 +1091,29 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
     return;
   }
 
+  // v1.6.1 §2.4 & §2.5：固定本轮全部候选世界书依赖与主备 follow_main 路由签名
+  const selectedBookList = Array.isArray(configSnapshot.dataSources?.lorebooks)
+    ? Array.from(
+        new Set(
+          configSnapshot.dataSources.lorebooks
+            .filter((b) => typeof b === 'string' && b.trim())
+            .map((b) => b.trim()),
+        ),
+      )
+    : [];
+  /** @type {ReadonlySet<string>} */
+  const dependentBooks = new Set(selectedBookList);
+
+  const backupProviders = Array.isArray(configSnapshot.failover?.backupProviders)
+    ? configSnapshot.failover.backupProviders
+    : [];
+  const turnUsesFollowMain =
+    configSnapshot.activeProvider === 'follow_main' ||
+    (Boolean(configSnapshot.failover?.enabled) && backupProviders.includes('follow_main'));
+  const pinnedFollowMainRouteSig = turnUsesFollowMain
+    ? computeFollowMainRouteSignature(ctx)
+    : '';
+
   // ================= 3. 构建独立取消控制器与总等待上限/即时中止竞争 (P2-12) =================
   const timeoutMs = Math.max(
     2000,
@@ -962,7 +1142,10 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
     dataVersion: dataVerAtStart,
     deadlineMs,
     controller,
+    dependentBooks,
+    pinnedFollowMainRouteSig,
   });
+  activeTaskGuard = guard;
 
   let settled = false;
   /** @type {number | null} */
@@ -1026,7 +1209,7 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
   });
 
   const pipelinePromise = (async () => {
-    // 阶段 A：读取并过滤候选数据源（内部已支持 AbortSignal 即时中止与文档作用域隔离）
+    // 阶段 A：读取并过滤候选数据源（内部已支持 AbortSignal 即时中止、账户确认、双键作用域隔离与存量凭证核验）
     const sourceRes = await loadCandidateEntries(
       configSnapshot,
       { normalizedType: turnCheck.normalizedType, ctx },
@@ -1054,32 +1237,42 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
     const entries = sourceRes.entries;
     const skippedRestrictedCount = sourceRes.skippedRestrictedCount ?? 0;
     const activeDocCount = sourceRes.activeDocCount ?? 0;
+    const quarantinedDocCount = sourceRes.quarantinedDocCount ?? 0;
+    const unconfirmedAccountPaused = Boolean(sourceRes.unconfirmedAccountPaused);
+
     if (entries.length === 0) {
       settled = true;
+      const emptyReason = unconfirmedAccountPaused
+        ? 'account_unconfirmed_docs_paused'
+        : quarantinedDocCount > 0
+          ? 'docs_quarantined'
+          : 'no_candidate_entries';
       commitSanitizedDebugStateSync({
         seq: mySeq,
         status: 'empty',
-        reason: 'no_candidate_entries',
+        reason: emptyReason,
         inputMode,
         injectionMode,
         activeDocCount,
+        quarantinedDocCount,
+        unconfirmedAccountPaused,
         skippedRestrictedCount,
         latencyMs: performance.now() - startedAt,
       });
       return;
     }
 
-    // 阶段 B：计算同轮检索缓存键（含 P2-11 follow_main 实时路由指纹 + v1.6 作用域绑定键）并检查 Swipe / Regenerate 可复用性
-    const accountHandle = getHostAccountHandle(ctx);
+    // 阶段 B：计算同轮检索缓存键（含 follow_main 完整脱敏路由签名、enableSummary、有效提示词及作用域双键）并检查 Swipe / Regenerate 可复用性
+    const liveCtxNow = getHostContext() ?? ctx;
+    const accountHandle = getHostAccountHandle(liveCtxNow);
     let followMainRoute = {};
     if (configSnapshot.activeProvider === 'follow_main') {
-      const conn = resolveFollowMainConnection(ctx);
-      if (conn.available) {
-        followMainRoute = {
-          followMainSource: conn.source,
-          followMainModel: conn.activeModel,
-        };
-      }
+      const conn = resolveFollowMainConnection(liveCtxNow);
+      followMainRoute = {
+        followMainSource: conn.available ? conn.source : '',
+        followMainModel: conn.available ? conn.activeModel : '',
+        followMainRouteSig: pinnedFollowMainRouteSig || computeFollowMainRouteSignature(liveCtxNow),
+      };
     }
 
     const candidateFingerprint = computeCandidateManifestFingerprint(entries);
@@ -1100,7 +1293,7 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
       (turnCheck.normalizedType === 'swipe' || turnCheck.normalizedType === 'regenerate') &&
       retrievalCache !== null &&
       retrievalCache.cacheKey === cacheKey &&
-      isCachedRouteStillConsistent(configSnapshot, retrievalCache, accountHandle);
+      isCachedRouteStillConsistent(configSnapshot, retrievalCache, accountHandle, liveCtxNow);
 
     /** @type {'ok' | 'empty'} */
     let resolvedStatus = 'empty';
@@ -1112,7 +1305,7 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
     if (canReuseCache && retrievalCache) {
       fromCache = true;
       resolvedStatus = retrievalCache.status;
-      resolvedSummary = retrievalCache.summary;
+      resolvedSummary = enableSummary ? retrievalCache.summary : '';
       resolvedRanked = retrievalCache.ranked;
     } else {
       // 【检查点 ②（外层）】：进入策略与网络请求前复核状态
@@ -1147,9 +1340,10 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
         entries,
         Object.freeze({
           maxEntries: Number(configSnapshot.retrieval?.maxEntries) || 8,
-          systemPrompt: configSnapshot.retrieval?.systemPrompt || '',
+          systemPrompt: effectiveSystemPrompt,
           retrievalInputMode: inputMode,
           indexPreviewChars,
+          enableSummary,
         }),
         Object.freeze({
           signal: controller.signal,
@@ -1158,7 +1352,7 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
         }),
       );
 
-      // 网络返回后立即检查任务是否已被切聊/停止/禁用/编辑/世界书更新/超时废止
+      // 网络返回后立即检查任务是否已被切聊/停止/禁用/编辑/世界书更新/路由变更/超时废止
       if (settled || !isExecutionGuardValid(guard)) {
         return;
       }
@@ -1188,6 +1382,8 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
           inputMode,
           injectionMode,
           activeDocCount,
+          quarantinedDocCount,
+          unconfirmedAccountPaused,
           skippedRestrictedCount,
           latencyMs: performance.now() - startedAt,
         });
@@ -1195,23 +1391,51 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
       }
 
       resolvedStatus = strategyResult.status;
-      resolvedSummary = strategyResult.status === 'ok' ? strategyResult.summary : '';
+      resolvedSummary =
+        enableSummary && strategyResult.status === 'ok' ? strategyResult.summary : '';
       resolvedRanked = strategyResult.status === 'ok' ? strategyResult.ranked : Object.freeze([]);
 
-      // 写入内存检索结果缓存（含实际成功渠道与模型用于 P2-11 一致性复核）
+      const succeededProvider = diag?.provider || configSnapshot.activeProvider || '';
+      const succeededFollowMainRouteSig =
+        succeededProvider === 'follow_main'
+          ? diag?.followMainRouteSig || pinnedFollowMainRouteSig || computeFollowMainRouteSignature(getHostContext())
+          : '';
+
+      // 写入内存检索结果缓存（含真实候选书依赖与 follow_main 路由签名）
       retrievalCache = {
         cacheKey,
         status: resolvedStatus,
         summary: resolvedSummary,
         ranked: resolvedRanked,
         warnings: strategyResult.warnings ?? Object.freeze([]),
-        succeededProvider: diag?.provider || configSnapshot.activeProvider || '',
+        succeededProvider,
         succeededModel: diag?.model || '',
+        succeededFollowMainRouteSig,
         usedBackup: Boolean(diag?.usedBackup),
+        dependentBooks,
       };
     }
 
-    // 阶段 C：本地回表、双轨注入组装与主注入 Token 预算裁剪（同步纯函数）
+    // 若缓存命中且当前处于 native_trigger 模式，实时重新核验宿主激活绑定状态 (v1.6.1 §2.3)
+    /** @type {ReadonlySet<string> | null} */
+    let liveHostBoundBooksForCache = null;
+    if (fromCache && injectionMode === 'native_trigger' && resolvedStatus === 'ok') {
+      try {
+        liveHostBoundBooksForCache = await raceWithAbortSignal(
+          getHostActiveBoundLorebooks(getHostContext()),
+          controller.signal,
+        );
+      } catch {
+        liveHostBoundBooksForCache = new Set();
+      }
+      if (settled || !isExecutionGuardValid(guard)) {
+        return;
+      }
+    }
+
+    // 阶段 C：本地回表、双轨注入组装与证据优先预算裁剪（同步纯函数）
+    const { types: promptTypes } = getHostPromptEnumsSync();
+    const hostSupportsNone = promptTypes?.NONE === -1;
     const built =
       resolvedStatus === 'empty'
         ? {
@@ -1219,6 +1443,7 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
             prompt: '',
             triggerPrompt: '',
             triggerKeys: /** @type {ReadonlyArray<string>} */ (Object.freeze([])),
+            nativeTriggerStatus: /** @type {'none'} */ ('none'),
             nativeTriggeredCount: 0,
             nativeFallbackCount: 0,
             includedTitles: /** @type {ReadonlyArray<string>} */ (Object.freeze([])),
@@ -1229,11 +1454,19 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
             notes: /** @type {ReadonlyArray<string>} */ (Object.freeze([])),
           }
         : buildRetrievedContextPrompt({
-            summary: resolvedSummary,
+            summary: enableSummary ? resolvedSummary : '',
             ranked: resolvedRanked,
             entries,
             mainInjectBudget: Number(configSnapshot.retrieval?.mainInjectBudget) || 3000,
             injectionMode,
+            enableSummary,
+            hostSupportsNone,
+            ...(liveHostBoundBooksForCache
+              ? {
+                  nativeTriggerEligibleResolver: (entry) =>
+                    evaluateEntryNativeTriggerWithLiveBindings(entry, liveHostBoundBooksForCache),
+                }
+              : {}),
           });
 
     // 【检查点 ③】：本地回表与预算计数完成后、写入宿主前最终复核！
@@ -1266,20 +1499,27 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
           inputMode,
           injectionMode,
           activeDocCount,
+          quarantinedDocCount,
+          unconfirmedAccountPaused,
           skippedRestrictedCount,
           latencyMs: performance.now() - startedAt,
         });
         return;
       }
 
-      const liveChatLen = Array.isArray(ctx.chat) ? ctx.chat.length : 0;
+      const liveChatRef = getHostContext()?.chat ?? ctx.chat;
+      const liveChatLen = Array.isArray(liveChatRef) ? liveChatRef.length : 0;
       activeInjection = {
         seq: mySeq,
         prompt: built.prompt,
         triggerPrompt: built.triggerPrompt,
+        hasDirectPrompt: Boolean(built.prompt),
+        scanOnly: !built.prompt && Boolean(built.triggerPrompt),
         chatId: guard.chatId,
+        turnKey: guard.turnKey,
         chatLengthAtInject: liveChatLen,
         normalizedType: guard.normalizedType,
+        dependentBooks,
         consumed: false,
       };
 
@@ -1295,13 +1535,16 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
         inputMode,
         injectionMode,
         activeDocCount,
+        quarantinedDocCount,
+        unconfirmedAccountPaused,
         triggerKeys: built.triggerKeys,
+        nativeTriggerStatus: built.nativeTriggerStatus,
         nativeFallbackCount: built.nativeFallbackCount,
         latencyMs: performance.now() - startedAt,
         estimatedTokens: built.estimatedTokens,
         skippedRestrictedCount,
         matchedTitles: built.includedTitles,
-        summaryPreview: built.summaryIncluded ? resolvedSummary : '',
+        summaryPreview: enableSummary && built.summaryIncluded ? resolvedSummary : '',
       });
     } else if (built.status === 'budget_skipped') {
       activeInjection = null;
@@ -1318,6 +1561,10 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
         inputMode,
         injectionMode,
         activeDocCount,
+        quarantinedDocCount,
+        unconfirmedAccountPaused,
+        nativeTriggerStatus: built.nativeTriggerStatus,
+        nativeFallbackCount: built.nativeFallbackCount,
         skippedRestrictedCount,
         latencyMs: performance.now() - startedAt,
       });
@@ -1336,6 +1583,8 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
         inputMode,
         injectionMode,
         activeDocCount,
+        quarantinedDocCount,
+        unconfirmedAccountPaused,
         skippedRestrictedCount,
         latencyMs: performance.now() - startedAt,
       });
@@ -1373,6 +1622,9 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
     }
     if (activeAbortController === controller) {
       activeAbortController = null;
+    }
+    if (activeTaskGuard === guard) {
+      activeTaskGuard = null;
     }
   }
 }

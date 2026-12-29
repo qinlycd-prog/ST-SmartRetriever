@@ -1,7 +1,7 @@
 <div id="st_smart_retriever_settings" class="st-sr-root">
   <div class="inline-drawer">
     <div class="inline-drawer-toggle inline-drawer-header">
-      <b>ST-SmartRetriever 智能设定检索 (v1.6.0)</b>
+      <b>ST-SmartRetriever 智能设定检索 (v1.6.1)</b>
       <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
     </div>
 
@@ -408,15 +408,20 @@
           <div class="st-sr-field">
             <label for="st_sr_injection_mode">注入模式</label>
             <select id="st_sr_injection_mode" class="text_pole">
-              <option value="cache_first">缓存优先（Depth 1，保前缀缓存）</option>
-              <option value="native_trigger">原生触发模式（走宿主世界书递归与原位）</option>
+              <option value="cache_first">缓存优先（Depth 1，保前缀缓存，默认推荐）</option>
+              <option value="native_trigger">原生触发模式（实验：NONE 扫描键，走宿主原生激活）</option>
             </select>
           </div>
         </div>
 
         <div id="st_sr_native_trigger_warning" class="st-sr-warning" hidden>
-          缓存影响提示：原生触发模式会以 <code>scan = true</code> 写入极简隐藏触发注释，交由宿主原生世界书引擎按原位置与递归规则激活，可能降低主模型前缀 Prompt Cache 命中率。外挂 Markdown 文档及无主关键词的世界书词条仍自动回退至缓存优先块注入。
+          实验模式提示：原生触发模式仅对已确认参与宿主当前原生绑定、具备无冲突普通关键词且未超上限（最多 8 个词 / 160 码点）的世界书词条，通过宿主枚举 <code>NONE (-1)</code> + <code>scan = true</code> 提交扫描触发词（不会直接拼入聊天内容，宿主实际激活结果需以实机日志核验）。未绑定、含正则/次级条件/冲突关键词、超出上限及外挂 Markdown 文档均自动回退至预算内缓存优先原文注入。
         </div>
+
+        <label class="checkbox_label st-sr-check-row" for="st_sr_enable_summary">
+          <input id="st_sr_enable_summary" type="checkbox" />
+          <span>生成局势浓缩摘要（默认关闭；开启后仅使用保留原文后的剩余预算，绝不挤出原文）</span>
+        </label>
 
         <div class="st-sr-grid-2">
           <div class="st-sr-field">
@@ -513,8 +518,8 @@
           </div>
 
           <div id="st_sr_dbg_triggers_block" class="st-sr-debug-block">
-            <div class="st-sr-debug-subtitle">原生触发词列表（native_trigger 模式）</div>
-            <div id="st_sr_dbg_triggers" class="st-sr-pre">（当前未触发原生关键词）</div>
+            <div class="st-sr-debug-subtitle">原生触发词状态（native_trigger 实验模式）</div>
+            <div id="st_sr_dbg_triggers" class="st-sr-pre">（当前未提交触发词）</div>
           </div>
 
           <div class="st-sr-debug-block">

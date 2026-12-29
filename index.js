@@ -1,11 +1,11 @@
 // @ts-check
 /**
- * ST-SmartRetriever v1.5.1 扩展入口 (index.js)
+ * ST-SmartRetriever v1.6.1 扩展入口 (index.js)
  * 职责：
  * 1. 在模块求值期立即将拦截器挂载至 globalThis.stSmartRetrieverInterceptor
  * 2. 绑定宿主事件清理钩子与预热提示词枚举
- * 3. 挂载并驱动 v1.5.1 极简酒馆风格设置面板（含移动端文件选择与防误收凭证、Vertex 纯内存会话模式、
- *    旧版多 Profile 逐条恢复、防过期异步回填及严格脱敏调试面板）
+ * 3. 挂载并驱动极简酒馆风格设置面板（含移动端文件选择防竞态与防误收凭证、Vertex 纯内存会话模式、
+ *    旧版多 Profile 逐条恢复、待重绑文档显式重绑、摘要开关与严格脱敏调试面板）
  */
 
 import {
@@ -21,7 +21,6 @@ import {
   isCustomChannel,
 } from './modules/constants.js';
 import {
-  DEFAULT_SYSTEM_PROMPT,
   clearSavedApiKey,
   clearVertexSessionCredentials,
   createVertexConfig,
@@ -31,11 +30,14 @@ import {
   getChannelReadiness,
   getChannelState,
   getConfig,
+  getDefaultSystemPromptForSummaryMode,
   inferModelCapacityHint,
+  isBuiltinSystemPrompt,
   maskClientEmail,
   mutateConfig,
   normalizeMarkdownDocMeta,
   parseAndValidateVertexServiceAccount,
+  resolveEffectiveSystemPrompt,
   restoreMigratedLegacyProfile,
   selectActiveProvider,
   setFailoverEnabled,
@@ -46,6 +48,7 @@ import {
   detectNativeLorebookOverlaps,
   getActiveDocumentScopeContext,
   getHostAccountHandle,
+  getHostAccountScope,
   getHostContext,
   listAvailableLorebooks,
   preloadHostPromptEnums,
@@ -101,8 +104,12 @@ let mountInProgress = false;
 /** 会话 UI 世代号：切聊/切角色递增，阻止过期异步回调回填已清空界面 (P1-05) */
 let uiSessionGeneration = 1;
 
-/** 在线文档编辑态内存缓冲（关闭编辑器或切聊/切角色时立即清空 v1.6 §2.1） */
-/** @type {{ docId: string; originalScope: 'chat' | 'character' | 'global'; isOutOfScope: boolean } | null} */
+/** 异步导入防竞态操作序号（切聊/换号/重选/切模式/清除立即递增作废旧任务 v1.6.1 §2.5） */
+let mdImportOpSeq = 0;
+let vertexImportOpSeq = 0;
+
+/** 在线文档编辑态内存缓冲（关闭编辑器或切聊/切角色时立即清空 v1.6.1 §2.1） */
+/** @type {{ docId: string; originalScope: 'chat' | 'character' | 'global' | 'invalid'; isOutOfScope: boolean; needsRebind: boolean } | null} */
 let editingDocState = null;
 let editorLoadToken = 0;
 
@@ -677,24 +684,34 @@ function closeMarkdownDocEditorUI() {
 }
 
 /**
- * 判断一条规范化文档元数据的作用域是否命中当前会话（不考虑 enabled 开关，用于 UI 分组展示）
+ * 判断一条规范化文档元数据的作用域是否命中当前会话（不考虑 enabled 开关，用于 UI 分组展示 v1.6.1 §2.1）
+ * - 待重绑文档（needsRebind）一律归入折叠组等待显式重绑
+ * - chat 作用域必须同时匹配 charScopeKey 与 chatScopeKey
  * @param {NonNullable<ReturnType<typeof normalizeMarkdownDocMeta>>} doc
  * @param {ReturnType<typeof getActiveDocumentScopeContext>} scopeCtx
  * @returns {boolean}
  */
 function isDocScopeMatchingCurrentSession(doc, scopeCtx) {
+  if (doc.needsRebind) return false;
   if (doc.scope === 'global') return true;
   if (doc.scope === 'character') {
     return Boolean(scopeCtx.charScopeKey && doc.charScopeKey && scopeCtx.charScopeKey === doc.charScopeKey);
   }
   if (doc.scope === 'chat') {
-    return Boolean(scopeCtx.chatScopeKey && doc.chatScopeKey && scopeCtx.chatScopeKey === doc.chatScopeKey);
+    return Boolean(
+      scopeCtx.charScopeKey &&
+        doc.charScopeKey &&
+        scopeCtx.charScopeKey === doc.charScopeKey &&
+        scopeCtx.chatScopeKey &&
+        doc.chatScopeKey &&
+        scopeCtx.chatScopeKey === doc.chatScopeKey,
+    );
   }
   return false;
 }
 
 /**
- * 打开移动端友好在线查看 / 编辑面板并按需异步加载持久化正文 (v1.6 §2.1)
+ * 打开移动端友好在线查看 / 编辑面板并按需异步加载持久化正文 (v1.6.1 §2.1)
  * @param {string} docId
  */
 async function openMarkdownDocEditorUI(docId) {
@@ -733,11 +750,13 @@ async function openMarkdownDocEditorUI(docId) {
   }
 
   const scopeCtx = getActiveDocumentScopeContext(getHostContext());
+  const needsRebind = Boolean(res.meta.needsRebind);
   const isOutOfScope = !isDocScopeMatchingCurrentSession(res.meta, scopeCtx);
   editingDocState = {
     docId: res.meta.docId,
     originalScope: res.meta.scope,
     isOutOfScope,
+    needsRebind,
   };
 
   if (headingEl) headingEl.textContent = `查看 / 编辑：${res.meta.name}`;
@@ -745,7 +764,9 @@ async function openMarkdownDocEditorUI(docId) {
 
   const oldKeep = scopeSelect.querySelector('option[value="keep"]');
   if (oldKeep) oldKeep.remove();
-  if (isOutOfScope) {
+  if (needsRebind) {
+    scopeSelect.value = scopeCtx.defaultImportScope;
+  } else if (isOutOfScope) {
     const keepOpt = document.createElement('option');
     keepOpt.value = 'keep';
     keepOpt.textContent =
@@ -759,9 +780,11 @@ async function openMarkdownDocEditorUI(docId) {
   }
 
   if (scopeHint) {
-    scopeHint.textContent = isOutOfScope
-      ? '该文档当前归属其他角色/会话；下拉改选“当前角色 / 当前聊天 / 全局”即可立即切换绑定。'
-      : '切换作用域后将在保存修改时生效；仅本地存储标题与正文，不向模型泄露文件名。';
+    scopeHint.textContent = needsRebind
+      ? '该文档缺少有效作用域归属键（已自动停用）。请明确选择“当前角色 / 当前聊天 / 全局”并点击保存完成重绑。'
+      : isOutOfScope
+        ? '该文档当前归属其他角色/会话；下拉改选“当前角色 / 当前聊天 / 全局”即可立即切换绑定。'
+        : '切换作用域后将在保存修改时生效；仅本地存储标题与正文，不向模型泄露文件名。';
   }
 
   contentArea.value = res.rawText;
@@ -779,7 +802,7 @@ async function openMarkdownDocEditorUI(docId) {
 }
 
 /**
- * 构建单条独立文档卡片 DOM（纯文本渲染，含启用勾选、作用域徽标、词条数、查看/编辑、删除）
+ * 构建单条独立文档卡片 DOM（纯文本渲染，含启用勾选、作用域/待重绑徽标、词条数、查看/编辑、删除）
  * @param {NonNullable<ReturnType<typeof normalizeMarkdownDocMeta>>} doc
  * @param {boolean} isOutOfScope
  * @returns {HTMLLIElement}
@@ -795,8 +818,16 @@ function createMarkdownDocCardElement(doc, isOutOfScope) {
   toggleCb.type = 'checkbox';
   toggleCb.className = 'st-sr-doc-toggle';
   toggleCb.checked = Boolean(doc.enabled);
+  toggleCb.disabled = Boolean(doc.needsRebind);
   toggleCb.setAttribute('aria-label', `启用文档 ${doc.name}`);
+  if (doc.needsRebind) {
+    toggleCb.title = '待重绑：请点击“查看 / 编辑”显式选择绑定范围后保存';
+  }
   toggleCb.addEventListener('change', async () => {
+    if (doc.needsRebind) {
+      toggleCb.checked = false;
+      return;
+    }
     toggleCb.disabled = true;
     const statusEl = queryPanelEl('st_sr_md_status');
     try {
@@ -828,7 +859,10 @@ function createMarkdownDocCardElement(doc, isOutOfScope) {
 
   const scopeBadge = document.createElement('span');
   scopeBadge.className = 'st-sr-scope-badge';
-  if (isOutOfScope) {
+  if (doc.needsRebind) {
+    scopeBadge.dataset.scope = 'rebind';
+    scopeBadge.textContent = '待重绑（已停用）';
+  } else if (isOutOfScope) {
     scopeBadge.dataset.scope = 'other';
     scopeBadge.textContent = doc.scope === 'character' ? '其他角色' : '其他聊天';
   } else {
@@ -842,7 +876,7 @@ function createMarkdownDocCardElement(doc, isOutOfScope) {
 
   const metaSpan = document.createElement('span');
   metaSpan.className = 'st-sr-doc-meta';
-  const disabledTag = doc.enabled ? '' : ' · 已停用';
+  const disabledTag = doc.needsRebind ? ' · 待重绑' : doc.enabled ? '' : ' · 已停用';
   metaSpan.textContent = `已拆分为 ${Number(doc.chunkCount) || 0} 条词条 · 共 ${Number(doc.charCount) || 0} 字${disabledTag}`;
 
   infoDiv.appendChild(titleRow);
@@ -1081,12 +1115,13 @@ function syncFormFromConfig() {
     nativeWarningEl.hidden = injectionMode !== 'native_trigger';
   }
 
+  setCheck('st_sr_enable_summary', Boolean(cfg.retrieval?.enableSummary));
   setVal('st_sr_history_floors', cfg.retrieval?.historyFloors ?? 3);
   setVal('st_sr_max_entries', cfg.retrieval?.maxEntries ?? 8);
   setVal('st_sr_main_inject_budget', cfg.retrieval?.mainInjectBudget ?? 3000);
   setVal('st_sr_inject_depth', cfg.retrieval?.injectDepth ?? 1);
   setVal('st_sr_inject_role', cfg.retrieval?.injectRole || 'system');
-  setVal('st_sr_system_prompt', cfg.retrieval?.systemPrompt || DEFAULT_SYSTEM_PROMPT);
+  setVal('st_sr_system_prompt', resolveEffectiveSystemPrompt(cfg));
 
   setCheck('st_sr_mock_enabled', cfg.stage1Mock?.enabled);
   setVal('st_sr_mock_scenario', cfg.stage1Mock?.scenario || 'ok');
@@ -1122,12 +1157,25 @@ function renderSanitizedDebugPanel(state) {
   setText('st_sr_dbg_seq', `#${state.seq}`);
   setText('st_sr_dbg_latency', `${state.elapsedMs ?? state.latencyMs} ms`);
   setText('st_sr_dbg_tokens', `${state.estimatedTokens} tok`);
-  setText('st_sr_dbg_key_state', state.promptKeyActive ? '已写入 (待消费)' : '已释放 (空)');
+  setText(
+    'st_sr_dbg_key_state',
+    state.clearFailure
+      ? '清键重试失败（需关注）'
+      : state.promptKeyActive
+        ? '已写入 (待消费)'
+        : '已释放 (空)',
+  );
   setText(
     'st_sr_dbg_modes',
     `${state.inputMode || 'index'} / ${state.injectionMode || 'cache_first'}`,
   );
-  setText('st_sr_dbg_active_docs', String(state.activeDocCount ?? 0));
+  const quarantinedCount = Number(state.quarantinedDocCount) || 0;
+  const activeDocsExtra = state.unconfirmedAccountPaused
+    ? '（账号未确认已暂停）'
+    : quarantinedCount > 0
+      ? `（隔离 ${quarantinedCount}）`
+      : '';
+  setText('st_sr_dbg_active_docs', `${state.activeDocCount ?? 0}${activeDocsExtra}`);
   setText(
     'st_sr_dbg_provider_model',
     state.provider || state.model ? `${state.provider || '-'} / ${state.model || '-'}` : '-',
@@ -1150,12 +1198,13 @@ function renderSanitizedDebugPanel(state) {
   if (triggersBlock && triggersEl) {
     triggersBlock.hidden = state.injectionMode !== 'native_trigger' && keys.length === 0;
     if (keys.length > 0) {
-      const fbNote = fallbackCount > 0 ? `（另有 ${fallbackCount} 条无主关键词词条回退原文注入）` : '';
-      triggersEl.textContent = `${keys.join(', ')}${fbNote}`;
+      const fbNote =
+        fallbackCount > 0 ? `；另有 ${fallbackCount} 条词条回退至预算内原文注入` : '';
+      triggersEl.textContent = `已提交触发词（宿主激活未确认）：${keys.join(', ')}${fbNote}`;
     } else if (state.injectionMode === 'native_trigger' && fallbackCount > 0) {
-      triggersEl.textContent = `（无主关键词可触发，${fallbackCount} 条世界书词条已回退原文注入）`;
+      triggersEl.textContent = `（无可提交原生触发词，${fallbackCount} 条世界书词条已回退至原文注入）`;
     } else {
-      triggersEl.textContent = '（当前未触发原生关键词）';
+      triggersEl.textContent = '（当前未提交触发词）';
     }
   }
 
@@ -1267,6 +1316,7 @@ function bindPanelControls() {
   const providerSelect = /** @type {HTMLSelectElement | null} */ (queryPanelEl('st_sr_provider'));
   if (providerSelect) {
     providerSelect.addEventListener('change', () => {
+      vertexImportOpSeq += 1;
       selectActiveProvider(getHostContext, providerSelect.value);
       setPlainKeyNotice('');
       const fetchStatus = queryPanelEl('st_sr_model_fetch_status');
@@ -1334,12 +1384,13 @@ function bindPanelControls() {
     });
   }
 
-  // 2C. Vertex AI 仅会话模式切换与 Service Account JSON 校验保存 (P1-10 & P0-04)
+  // 2C. Vertex AI 仅会话模式切换与 Service Account JSON 校验保存 (P1-10, P0-04 & v1.6.1 §2.5 UI2/UI3)
   const vertexSessionOnlyEl = /** @type {HTMLInputElement | null} */ (
     queryPanelEl('st_sr_vertex_session_only')
   );
   if (vertexSessionOnlyEl) {
     vertexSessionOnlyEl.addEventListener('change', () => {
+      vertexImportOpSeq += 1;
       clearVertexTokenCache();
       const accountHandle = getHostAccountHandle(getHostContext());
       const res = setVertexSessionOnlyMode(
@@ -1418,6 +1469,7 @@ function bindPanelControls() {
   const vertexSaveBtn = queryPanelEl('st_sr_vertex_save_btn');
   if (vertexSaveBtn) {
     vertexSaveBtn.addEventListener('click', () => {
+      vertexImportOpSeq += 1;
       const saTextarea = /** @type {HTMLTextAreaElement | null} */ (queryPanelEl('st_sr_vertex_sa_json'));
       saveVertexJson(saTextarea?.value || '');
     });
@@ -1426,17 +1478,52 @@ function bindPanelControls() {
   const vertexFileInput = /** @type {HTMLInputElement | null} */ (queryPanelEl('st_sr_vertex_file_input'));
   if (vertexFileInput) {
     vertexFileInput.addEventListener('change', async () => {
+      const myOpSeq = ++vertexImportOpSeq;
+      const capturedGen = uiSessionGeneration;
+      const capturedCtx = getHostContext();
+      const capturedAccount = getHostAccountScope(capturedCtx);
+      const capturedCfg = getConfig(getHostContext);
+      const capturedSessionOnly = Boolean(
+        capturedCfg.channelStates?.vertex_ai?.vertexConfig?.sessionOnly,
+      );
+
+      const isVertexImportStillValid = () => {
+        if (myOpSeq !== vertexImportOpSeq || capturedGen !== uiSessionGeneration) {
+          return false;
+        }
+        const liveCtx = getHostContext();
+        const liveAccount = getHostAccountScope(liveCtx);
+        if (liveAccount.handle !== capturedAccount.handle || liveAccount.confirmed !== capturedAccount.confirmed) {
+          return false;
+        }
+        const liveCfg = getConfig(getHostContext);
+        if (liveCfg.activeProvider !== 'vertex_ai') {
+          return false;
+        }
+        const liveSessionOnly = Boolean(
+          liveCfg.channelStates?.vertex_ai?.vertexConfig?.sessionOnly,
+        );
+        return liveSessionOnly === capturedSessionOnly;
+      };
+
       try {
         const file = vertexFileInput.files?.[0];
         if (!file) return;
         if (file.size > 1024 * 1024) {
-          notifyToast('warning', '服务账号 JSON 文件过大（超过 1 MB），已拒绝读取。');
+          if (isVertexImportStillValid()) {
+            notifyToast('warning', '服务账号 JSON 文件过大（超过 1 MB），已拒绝读取。');
+          }
           return;
         }
         const text = await file.text();
+        if (!isVertexImportStillValid()) {
+          return;
+        }
         saveVertexJson(text);
       } catch {
-        notifyToast('error', '读取服务账号 JSON 文件失败。');
+        if (isVertexImportStillValid()) {
+          notifyToast('error', '读取服务账号 JSON 文件失败。');
+        }
       } finally {
         vertexFileInput.value = '';
       }
@@ -1446,6 +1533,7 @@ function bindPanelControls() {
   const vertexClearBtn = queryPanelEl('st_sr_vertex_clear_btn');
   if (vertexClearBtn) {
     vertexClearBtn.addEventListener('click', () => {
+      vertexImportOpSeq += 1;
       clearVertexTokenCache();
       clearVertexSessionCredentials();
       clearSavedApiKey(getHostContext, 'vertex_ai');
@@ -1741,42 +1829,100 @@ function bindPanelControls() {
   if (mdFileInput) {
     mdFileInput.addEventListener('change', async () => {
       const statusEl = queryPanelEl('st_sr_md_status');
+      const myOpSeq = ++mdImportOpSeq;
+      const capturedGen = uiSessionGeneration;
+      const capturedCtx = getHostContext();
+      const capturedAccount = getHostAccountScope(capturedCtx);
+      const capturedScopeCtx = getActiveDocumentScopeContext(capturedCtx);
+      const targetScope = getSelectedImportScope();
+
+      const isMdImportStillValid = () => {
+        if (myOpSeq !== mdImportOpSeq || capturedGen !== uiSessionGeneration) {
+          return false;
+        }
+        const liveCtx = getHostContext();
+        const liveAccount = getHostAccountScope(liveCtx);
+        if (
+          !liveAccount.confirmed ||
+          !capturedAccount.confirmed ||
+          liveAccount.handle !== capturedAccount.handle
+        ) {
+          return false;
+        }
+        const liveScopeCtx = getActiveDocumentScopeContext(liveCtx);
+        return (
+          liveScopeCtx.charScopeKey === capturedScopeCtx.charScopeKey &&
+          liveScopeCtx.chatScopeKey === capturedScopeCtx.chatScopeKey
+        );
+      };
+
       try {
         const files = mdFileInput.files ? Array.from(mdFileInput.files) : [];
         if (files.length === 0) return;
 
-        const targetScope = getSelectedImportScope();
+        if (!isMdImportStillValid()) {
+          return;
+        }
         if (statusEl) statusEl.textContent = `正在校验并导入 ${files.length} 个文件...`;
 
         let importedCount = 0;
         let rejectedCount = 0;
         let credentialRejectedCount = 0;
         let scopeErrorMsg = '';
+        let abortedBySwitch = false;
 
         for (const file of files) {
+          if (!isMdImportStillValid()) {
+            abortedBySwitch = true;
+            break;
+          }
           try {
             if (file.size > MAX_MARKDOWN_IMPORT_BYTES) {
               rejectedCount += 1;
               continue;
             }
             const rawText = await file.text();
+            if (!isMdImportStillValid()) {
+              abortedBySwitch = true;
+              break;
+            }
             const res = await importAndPersistMarkdownDoc(
-              { name: file.name, rawText, sizeBytes: file.size, scope: targetScope },
+              {
+                name: file.name,
+                rawText,
+                sizeBytes: file.size,
+                scope: targetScope,
+                chatScopeKey: capturedScopeCtx.chatScopeKey,
+                charScopeKey: capturedScopeCtx.charScopeKey,
+                verifyStillValid: isMdImportStillValid,
+              },
               getHostContext,
             );
+            if (!isMdImportStillValid() || (!res.ok && res.reason === 'import_aborted_stale')) {
+              abortedBySwitch = true;
+              break;
+            }
             if (res.ok) {
               importedCount += 1;
             } else {
               rejectedCount += 1;
               if (res.reason === 'credential_content_rejected') {
                 credentialRejectedCount += 1;
-              } else if (res.reason === 'scope_identity_unavailable' && res.userMessage) {
+              } else if (
+                (res.reason === 'scope_identity_unavailable' ||
+                  res.reason === 'account_unconfirmed') &&
+                res.userMessage
+              ) {
                 scopeErrorMsg = res.userMessage;
               }
             }
           } catch {
             rejectedCount += 1;
           }
+        }
+
+        if (abortedBySwitch || myOpSeq !== mdImportOpSeq || capturedGen !== uiSessionGeneration) {
+          return;
         }
 
         renderMarkdownDocsListUI();
@@ -1822,14 +1968,50 @@ function bindPanelControls() {
         return;
       }
 
+      const myOpSeq = ++mdImportOpSeq;
+      const capturedGen = uiSessionGeneration;
+      const capturedCtx = getHostContext();
+      const capturedAccount = getHostAccountScope(capturedCtx);
+      const capturedScopeCtx = getActiveDocumentScopeContext(capturedCtx);
       const docName = nameEl?.value?.trim() || `粘贴设定_${new Date().toLocaleTimeString()}.md`;
       const targetScope = getSelectedImportScope();
+
+      const isPasteStillValid = () => {
+        if (myOpSeq !== mdImportOpSeq || capturedGen !== uiSessionGeneration) {
+          return false;
+        }
+        const liveCtx = getHostContext();
+        const liveAccount = getHostAccountScope(liveCtx);
+        if (
+          !liveAccount.confirmed ||
+          !capturedAccount.confirmed ||
+          liveAccount.handle !== capturedAccount.handle
+        ) {
+          return false;
+        }
+        const liveScopeCtx = getActiveDocumentScopeContext(liveCtx);
+        return (
+          liveScopeCtx.charScopeKey === capturedScopeCtx.charScopeKey &&
+          liveScopeCtx.chatScopeKey === capturedScopeCtx.chatScopeKey
+        );
+      };
+
       mdPasteBtn.disabled = true;
       try {
         const res = await importAndPersistMarkdownDoc(
-          { name: docName, rawText, scope: targetScope },
+          {
+            name: docName,
+            rawText,
+            scope: targetScope,
+            chatScopeKey: capturedScopeCtx.chatScopeKey,
+            charScopeKey: capturedScopeCtx.charScopeKey,
+            verifyStillValid: isPasteStillValid,
+          },
           getHostContext,
         );
+        if (!isPasteStillValid()) {
+          return;
+        }
         if (res.ok) {
           if (nameEl) nameEl.value = '';
           if (contentEl) contentEl.value = '';
@@ -1846,14 +2028,16 @@ function bindPanelControls() {
           }
         }
       } catch {
-        if (statusEl) statusEl.textContent = '保存文档时发生持久化错误。';
+        if (isPasteStillValid() && statusEl) {
+          statusEl.textContent = '保存文档时发生持久化错误。';
+        }
       } finally {
         mdPasteBtn.disabled = false;
       }
     });
   }
 
-  // 在线查看 / 编辑面板按钮绑定 (v1.6 §2.1)
+  // 在线查看 / 编辑面板按钮绑定 (v1.6.1 §2.1)
   const editorCloseBtn = queryPanelEl('st_sr_md_editor_close_btn');
   if (editorCloseBtn) {
     editorCloseBtn.addEventListener('click', () => {
@@ -1896,9 +2080,11 @@ function bindPanelControls() {
       };
       if (rawScopeChoice === 'character' || rawScopeChoice === 'chat' || rawScopeChoice === 'global') {
         patch.scope = rawScopeChoice;
-        // 若文档原本归属其他作用域或用户显式切换了作用域，则绑定至当前会话/角色
+        // 仅当文档为待重绑且用户明确选择并点击保存，或原本归属其他作用域/显式切换作用域时绑定至当前会话/角色
         patch.rebindToCurrent =
-          editingDocState.isOutOfScope || rawScopeChoice !== editingDocState.originalScope;
+          editingDocState.needsRebind ||
+          editingDocState.isOutOfScope ||
+          rawScopeChoice !== editingDocState.originalScope;
       }
 
       editorSaveBtn.disabled = true;
@@ -1947,6 +2133,17 @@ function bindPanelControls() {
     { reason: 'change_injection_mode' },
   );
 
+  bindCheckbox(
+    'st_sr_enable_summary',
+    (d, _ch, v) => {
+      d.retrieval.enableSummary = v;
+      if (isBuiltinSystemPrompt(d.retrieval.systemPrompt)) {
+        d.retrieval.systemPrompt = getDefaultSystemPromptForSummaryMode(v);
+      }
+    },
+    { reason: 'toggle_enable_summary' },
+  );
+
   bindValue('st_sr_history_floors', (d, _ch, v) => {
     d.retrieval.historyFloors = Number(v);
   });
@@ -1987,7 +2184,9 @@ function bindPanelControls() {
   if (resetPromptBtn) {
     resetPromptBtn.addEventListener('click', () => {
       mutateConfig(getHostContext, (d) => {
-        d.retrieval.systemPrompt = DEFAULT_SYSTEM_PROMPT;
+        d.retrieval.systemPrompt = getDefaultSystemPromptForSummaryMode(
+          Boolean(d.retrieval?.enableSummary),
+        );
       });
       syncFormFromConfig();
     });
@@ -2115,6 +2314,8 @@ async function initExtension() {
     if (evTypes.CHAT_CHANGED) {
       evSrc.on(evTypes.CHAT_CHANGED, () => {
         uiSessionGeneration += 1;
+        mdImportOpSeq += 1;
+        vertexImportOpSeq += 1;
         closeMarkdownDocEditorUI();
         const importScopeEl = queryPanelEl('st_sr_md_import_scope');
         if (importScopeEl) delete importScopeEl.dataset.userTouched;

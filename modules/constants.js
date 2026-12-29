@@ -17,6 +17,10 @@ export const FAILOVER_MIN_SWITCH_INTERVAL_MS = 1500;
 export const FAILOVER_COOLDOWN_MS = 300000; // 5 分钟冷却熔断
 export const FAILOVER_MAX_BACKUP_ATTEMPTS = 2; // 单轮最多顺延尝试 2 个备用渠道
 
+// 原生触发模式（实验项）触发词上限常量 (v1.6.1 §2.2)
+export const MAX_NATIVE_TRIGGER_KEYS = 8;
+export const MAX_NATIVE_TRIGGER_CODEPOINTS = 160;
+
 export const DEFAULT_VERTEX_REGION = 'global';
 export const VERTEX_COMMON_MODELS = Object.freeze([
   'gemini-2.5-flash',
@@ -68,7 +72,7 @@ export const CHANNEL_PRESETS = Object.freeze({
     id: 'follow_main',
     group: '快捷复用',
     shortName: '主 API',
-    label: '跟随酒馆主 API（透传内置静默通道）',
+    label: '跟随酒馆主 API（同源显式主通道）',
     protocol: 'auto',
     authMode: 'follow_main',
     baseUrl: '',

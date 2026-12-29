@@ -155,6 +155,7 @@ export function createFullContextStrategyA(deps) {
         entries,
         config.maxEntries,
         response.diagnostics,
+        { enableSummary: Boolean(config.enableSummary) },
       );
     },
   };

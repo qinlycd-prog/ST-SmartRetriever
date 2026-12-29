@@ -147,8 +147,50 @@ export function extractJsonPayload(rawText) {
   };
 }
 
+const ALLOWED_FINISH_REASONS = new Set([
+  'stop',
+  'length',
+  'max_tokens',
+  'content_filter',
+  'tool_calls',
+  'function_call',
+  'end_turn',
+  'stop_sequence',
+  'refusal',
+  'pause_turn',
+  'STOP',
+  'MAX_TOKENS',
+  'SAFETY',
+  'RECITATION',
+  'PROHIBITED_CONTENT',
+  'BLOCKLIST',
+  'SPII',
+  'MALFORMED_FUNCTION_CALL',
+  'LANGUAGE',
+  'OTHER',
+  'FINISH_REASON_UNSPECIFIED',
+  'BLOCK_REASON_UNSPECIFIED',
+  'IMAGE_SAFETY',
+]);
+
 /**
- * 从各协议响应 JSON 对象中统一提取文本与 finishReason
+ * 白名单归一化 finishReason / stop_reason（未识别或不可信字符串统一映射为 'unknown' v1.6.1 §2.5）
+ * @param {any} raw
+ * @returns {string | null}
+ */
+export function sanitizeFinishReason(raw) {
+  if (raw === null || raw === undefined) {
+    return null;
+  }
+  const clean = String(raw).trim();
+  if (!clean) {
+    return null;
+  }
+  return ALLOWED_FINISH_REASONS.has(clean) ? clean : 'unknown';
+}
+
+/**
+ * 从各协议响应 JSON 对象中统一提取文本与白名单清洗后的 finishReason
  * 兼容 OpenAI Chat Completions、Gemini / Vertex Native、Anthropic Claude Messages 以及酒馆主 API 归一化响应。
  *
  * @param {'openai' | 'gemini' | 'claude' | 'anthropic' | 'vertex' | 'auto'} protocol
@@ -170,11 +212,8 @@ export function extractTextAndFinishReason(protocol, body) {
   if (isGeminiLike) {
     const blockReason = body?.promptFeedback?.blockReason;
     const candidate = Array.isArray(body?.candidates) ? body.candidates[0] : null;
-    const finishReason = candidate?.finishReason
-      ? String(candidate.finishReason)
-      : blockReason
-        ? String(blockReason)
-        : null;
+    const rawReason = candidate?.finishReason ?? blockReason ?? null;
+    const finishReason = sanitizeFinishReason(rawReason);
 
     const parts = candidate?.content?.parts;
     const text = Array.isArray(parts)
@@ -199,7 +238,7 @@ export function extractTextAndFinishReason(protocol, body) {
     protocol === 'anthropic' ||
     (Array.isArray(body.content) && !Array.isArray(body.choices))
   ) {
-    const finishReason = body?.stop_reason ? String(body.stop_reason) : null;
+    const finishReason = sanitizeFinishReason(body?.stop_reason);
     const text = Array.isArray(body?.content)
       ? body.content
           .filter((block) => block && (block.type === 'text' || (!block.type && typeof block.text === 'string')))
@@ -218,11 +257,7 @@ export function extractTextAndFinishReason(protocol, body) {
 
   // 3. OpenAI 兼容响应结构（以及 TauriTavern / SillyTavern 主 API 归一化结构）
   const choice = Array.isArray(body?.choices) ? body.choices[0] : null;
-  const finishReason = choice?.finish_reason
-    ? String(choice.finish_reason)
-    : body?.stop_reason
-      ? String(body.stop_reason)
-      : null;
+  const finishReason = sanitizeFinishReason(choice?.finish_reason ?? body?.stop_reason ?? null);
 
   const msgContent = choice?.message?.content ?? choice?.text ?? body?.response ?? '';
   const text =

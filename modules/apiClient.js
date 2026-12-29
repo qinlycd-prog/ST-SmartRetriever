@@ -1,15 +1,15 @@
 // @ts-check
 /**
- * ST-SmartRetriever v1.5.1 辅助模型 API 客户端与低频防风控跨渠道调度器 (apiClient.js)
+ * ST-SmartRetriever v1.6.1 辅助模型 API 客户端与低频防风控跨渠道调度器 (apiClient.js)
  *
- * v1.5.1 安全与稳定性加固：
- * 1. P0-03：全面禁用 generateQuietPrompt；follow_main 仅通过严格核验的同源显式消息接口
+ * v1.5.1 / v1.6.1 安全与稳定性加固：
+ * 1. P0-03：全面禁用任何隐式补全接口；follow_main 仅通过严格核验的同源显式消息接口
  *    POST /api/backends/chat-completions/generate 透传，并将 AbortSignal 直接透传至底层 fetch，
  *    且与连接测试完全解耦互不阻塞
- * 2. P0-02：普通检索、连接测试与模型刷新各自维护独立任务与 AbortController，共享撤销监听；
- *    每次实际 fetch 前（含 OAuth 换令牌前后、503 退避后、切备用前、模型拉取前）逐次复核实时授权；
+ * 2. P0-02 & v1.6.1 §2.5：普通检索、连接测试与模型刷新各自维护独立任务与 AbortController，共享撤销监听；
+ *    每次实际 fetch 前（含 OAuth 换令牌前后、503 退避后、切备用前、模型拉取前）重新读取最新宿主并逐次复核授权与 follow_main 路由签名；
  *    旧世代 OAuth 令牌绝不回写缓存
- * 3. P1-05：常规日志、即时诊断与测试连接 statusText 严禁拼接任意模型原始返回片段
+ * 3. P1-05 & v1.6.1 §2.5：常规日志、即时诊断与测试连接 statusText 严禁拼接任意模型原始返回片段，且 finishReason 经白名单归一化
  */
 
 import {
@@ -44,6 +44,7 @@ import {
   markChannelCooldown,
 } from './failover.js';
 import {
+  computeFollowMainRouteSignature,
   getHostAccountHandle,
   getHostContext,
   resolveFollowMainConnection,
@@ -51,6 +52,7 @@ import {
 import {
   extractJsonPayload,
   extractTextAndFinishReason,
+  sanitizeFinishReason,
 } from './parser.js';
 
 // 保持对旧导出的向后兼容别名
@@ -66,6 +68,7 @@ export { extractJsonPayload as parseJsonFromModelText };
  * @property {number | null} httpStatus
  * @property {number} elapsedMs
  * @property {boolean} [usedBackup]
+ * @property {string} [followMainRouteSig]
  */
 
 /** @type {Map<string, string[]>} */
@@ -313,18 +316,20 @@ function verifyChannelEndpointAndKey(profile, opts = {}) {
 }
 
 /**
- * 每次实际网络请求前实时复核目标渠道凭证、备用授权与调用方守卫（P0-02）
+ * 每次实际网络请求前实时复核目标渠道凭证、备用授权、follow_main 路由签名与调用方守卫（P0-02 & v1.6.1 §2.5）
  * @param {{
  *   ctx?: any;
+ *   getLiveCtx?: () => any;
  *   profile: import('./config.js').ResolvedChannelProfile;
  *   isBackup: boolean;
  *   signal: AbortSignal;
+ *   pinnedFollowMainRouteSig?: string;
  *   beforeNetworkSend?: (target: { providerId: string; isBackup: boolean }) => boolean;
  * }} checkParams
  * @returns {{ authorized: true } | { authorized: false; reason: string }}
  */
 function verifyLiveAuthorizationBeforeFetch(checkParams) {
-  const { ctx, profile, isBackup, signal, beforeNetworkSend } = checkParams;
+  const { profile, isBackup, signal, beforeNetworkSend, pinnedFollowMainRouteSig } = checkParams;
   if (signal.aborted) {
     return { authorized: false, reason: 'aborted' };
   }
@@ -341,10 +346,15 @@ function verifyLiveAuthorizationBeforeFetch(checkParams) {
     }
   }
 
+  const freshCtx =
+    typeof checkParams.getLiveCtx === 'function'
+      ? checkParams.getLiveCtx()
+      : getHostContext() ?? checkParams.ctx ?? null;
+
   // 若宿主上下文携带实时 extensionSettings，核验该渠道的密钥/备用开关未被撤销
-  if (ctx?.extensionSettings && typeof ctx.extensionSettings === 'object') {
-    const liveCfg = getConfig(() => ctx);
-    const accountHandle = getHostAccountHandle(ctx);
+  if (freshCtx?.extensionSettings && typeof freshCtx.extensionSettings === 'object') {
+    const liveCfg = getConfig(() => freshCtx);
+    const accountHandle = getHostAccountHandle(freshCtx);
 
     if (isBackup) {
       if (!liveCfg.failover?.enabled) {
@@ -379,6 +389,14 @@ function verifyLiveAuthorizationBeforeFetch(checkParams) {
           return { authorized: false, reason: 'credentials_revoked' };
         }
       }
+    }
+  }
+
+  // v1.6.1 §2.5：若目标渠道为 follow_main 且任务开始时已固定路由签名，发送前必须实时复核路由未发生变更
+  if (profile.provider === 'follow_main' && pinnedFollowMainRouteSig) {
+    const liveSig = computeFollowMainRouteSignature(freshCtx);
+    if (liveSig !== pinnedFollowMainRouteSig || liveSig.startsWith('unavailable:')) {
+      return { authorized: false, reason: 'follow_main_route_changed' };
     }
   }
 
@@ -1089,12 +1107,12 @@ async function executeStage1MockRequest(mockCfg, candidateIds, signal) {
 // ==================== 单渠道协议执行器 ====================
 
 /**
- * 在「跟随酒馆主 API」模式下，严格通过同源显式消息通道 POST /api/backends/chat-completions/generate 透传 (v1.5.1 P0-03)
- * - 全面禁用 generateQuietPrompt（不拼入聊天历史或附件正文、不互相阻塞、传输层真实可取消）
+ * 在「跟随酒馆主 API」模式下，严格通过同源显式消息通道 POST /api/backends/chat-completions/generate 透传 (v1.5.1 P0-03 & v1.6.1 §2.5)
+ * - 全面禁用任何会拼入聊天历史或附件正文且不可传递 AbortSignal 的隐式补全接口
  * - 绝不前端读密钥或向外部直连
  * - 严格核验当前激活的 mainApi 为聊天补全模式且存在可信显式路由，否则明确不可用并零请求
  *
- * @param {any} ctx
+ * @param {() => any} getLiveCtx
  * @param {{ systemPrompt: string; userPayload: string; maxOutputTokens: number }} payload
  * @param {AbortSignal} signal
  * @param {() => { authorized: true } | { authorized: false; reason: string }} authCheckFn
@@ -1103,8 +1121,21 @@ async function executeStage1MockRequest(mockCfg, candidateIds, signal) {
  *   | { ok: false; reason: string; httpStatus: number | null; finishReason: string | null; rawPreview: string; userMessage?: string; resolvedModel: string }
  * )>}
  */
-async function executeFollowMainChannelAttempt(ctx, payload, signal, authCheckFn) {
-  const conn = resolveFollowMainConnection(ctx);
+async function executeFollowMainChannelAttempt(getLiveCtx, payload, signal, authCheckFn) {
+  const preAuth = authCheckFn();
+  if (!preAuth.authorized) {
+    return {
+      ok: false,
+      reason: preAuth.reason,
+      httpStatus: null,
+      finishReason: null,
+      rawPreview: '',
+      resolvedModel: 'main-revoked',
+    };
+  }
+
+  const freshCtx = getLiveCtx();
+  const conn = resolveFollowMainConnection(freshCtx);
   if (!conn.available) {
     return {
       ok: false,
@@ -1118,11 +1149,11 @@ async function executeFollowMainChannelAttempt(ctx, payload, signal, authCheckFn
   }
 
   const resolvedModel = conn.activeModel || `main:${conn.source}`;
-  const preAuth = authCheckFn();
-  if (!preAuth.authorized) {
+  const finalAuth = authCheckFn();
+  if (!finalAuth.authorized) {
     return {
       ok: false,
-      reason: preAuth.reason,
+      reason: finalAuth.reason,
       httpStatus: null,
       finishReason: null,
       rawPreview: '',
@@ -1276,6 +1307,8 @@ async function executeFollowMainChannelAttempt(ctx, payload, signal, authCheckFn
  *   userPayload: string;
  *   maxOutputTokens: number;
  *   ctx?: any;
+ *   getLiveCtx?: () => any;
+ *   pinnedFollowMainRouteSig?: string;
  *   isBackup: boolean;
  *   beforeNetworkSend?: (target: { providerId: string; isBackup: boolean }) => boolean;
  * }} payload
@@ -1291,21 +1324,26 @@ async function executeSingleChannelProtocolAttempt(profile, payload, signal) {
     Number(payload.maxOutputTokens || profile.maxOutputTokens) || DEFAULT_MAX_OUTPUT_TOKENS,
   );
   const targetModel = String(profile.model || CHANNEL_PRESETS[profile.provider]?.defaultModel || '').trim();
-  const liveCtx = payload.ctx ?? getHostContext();
+  const getLiveCtx =
+    typeof payload.getLiveCtx === 'function'
+      ? payload.getLiveCtx
+      : () => getHostContext() ?? payload.ctx ?? null;
 
   const authCheckFn = () =>
     verifyLiveAuthorizationBeforeFetch({
-      ctx: liveCtx,
+      ctx: payload.ctx,
+      getLiveCtx,
       profile,
       isBackup: payload.isBackup,
       signal,
+      pinnedFollowMainRouteSig: payload.pinnedFollowMainRouteSig,
       beforeNetworkSend: payload.beforeNetworkSend,
     });
 
   // 1. 跟随酒馆主 API（严格显式同源通道）
   if (profile.provider === 'follow_main') {
     return executeFollowMainChannelAttempt(
-      liveCtx,
+      getLiveCtx,
       { ...payload, maxOutputTokens: maxTokens },
       signal,
       authCheckFn,
@@ -1658,7 +1696,7 @@ async function executeSingleChannelProtocolAttempt(profile, payload, signal) {
 // ==================== 低频防风控跨渠道故障转移调度器 ====================
 
 /**
- * 带低频防风控故障转移与逐次发送前实时授权复核的统一调度器
+ * 带低频防风控故障转移与逐次发送前实时授权/路由复核的统一调度器 (v1.6.1 §2.5)
  *
  * @param {Record<string, any>} config
  * @param {{
@@ -1668,6 +1706,8 @@ async function executeSingleChannelProtocolAttempt(profile, payload, signal) {
  *   signal?: AbortSignal;
  *   deadlineMs: number;
  *   ctx?: any;
+ *   getLiveCtx?: () => any;
+ *   pinnedFollowMainRouteSig?: string;
  *   disableFailover?: boolean;
  *   beforeNetworkSend?: (target: { providerId: string; isBackup: boolean }) => boolean;
  * }} params
@@ -1678,14 +1718,26 @@ async function executeSingleChannelProtocolAttempt(profile, payload, signal) {
  */
 async function executeWithFailoverAndRetry(config, params) {
   const startedAt = performance.now();
-  const liveCtx = params.ctx ?? getHostContext();
-  const accountHandle = getHostAccountHandle(liveCtx);
+  const getLiveCtx =
+    typeof params.getLiveCtx === 'function'
+      ? params.getLiveCtx
+      : () => getHostContext() ?? params.ctx ?? null;
+  const initialCtx = getLiveCtx();
+  const accountHandle = getHostAccountHandle(initialCtx);
 
   const effectiveConfig = params.disableFailover
     ? { ...config, failover: { ...(config.failover || {}), enabled: false } }
     : config;
 
   const plan = buildFailoverExecutionPlan(effectiveConfig);
+  const planUsesFollowMain = plan.candidates.some((c) => c.providerId === 'follow_main');
+  const pinnedFollowMainRouteSig =
+    typeof params.pinnedFollowMainRouteSig === 'string' && params.pinnedFollowMainRouteSig
+      ? params.pinnedFollowMainRouteSig
+      : planUsesFollowMain
+        ? computeFollowMainRouteSignature(initialCtx)
+        : '';
+
   const minSwitchIntervalMs = Math.max(
     500,
     Number(effectiveConfig.failover?.minSwitchIntervalMs) || FAILOVER_MIN_SWITCH_INTERVAL_MS,
@@ -1759,7 +1811,7 @@ async function executeWithFailoverAndRetry(config, params) {
         Number(params.maxOutputTokens || profile.maxOutputTokens) || DEFAULT_MAX_OUTPUT_TOKENS;
       const hasMoreChannels = chIdx < plan.candidates.length - 1;
 
-      // 切换至备用渠道前强制等待最小切换间隔 (1500ms)，等待结束后再次复核实时授权！
+      // 切换至备用渠道前强制等待最小切换间隔 (1500ms)，等待结束后重新读取宿主并复核实时授权与路由！
       if (chIdx > 0) {
         const remainingBeforeSwitch = params.deadlineMs - performance.now();
         if (remainingBeforeSwitch < minSwitchIntervalMs + 1500) {
@@ -1773,12 +1825,14 @@ async function executeWithFailoverAndRetry(config, params) {
           break;
         }
 
-        // P0-02：切至备用渠道前复核实时授权（若等待期关闭了备用或撤了数据源，立即终止不发请求）
+        // P0-02 & v1.6.1 §2.5：切至备用渠道前复核实时授权与 follow_main 路由一致性
         const authBeforeBackup = verifyLiveAuthorizationBeforeFetch({
-          ctx: liveCtx,
+          ctx: params.ctx,
+          getLiveCtx,
           profile,
           isBackup: candidate.isBackup,
           signal: totalController.signal,
+          pinnedFollowMainRouteSig,
           beforeNetworkSend: params.beforeNetworkSend,
         });
         if (!authBeforeBackup.authorized) {
@@ -1797,12 +1851,14 @@ async function executeWithFailoverAndRetry(config, params) {
           break;
         }
 
-        // P0-02：每次退避重试发起前复核实时授权
+        // P0-02 & v1.6.1 §2.5：每次发送及退避重试发起前重新读取最新宿主并复核实时授权与路由
         const authBeforeAttempt = verifyLiveAuthorizationBeforeFetch({
-          ctx: liveCtx,
+          ctx: params.ctx,
+          getLiveCtx,
           profile,
           isBackup: candidate.isBackup,
           signal: totalController.signal,
+          pinnedFollowMainRouteSig,
           beforeNetworkSend: params.beforeNetworkSend,
         });
         if (!authBeforeAttempt.authorized) {
@@ -1840,7 +1896,9 @@ async function executeWithFailoverAndRetry(config, params) {
               systemPrompt: params.systemPrompt,
               userPayload: params.userPayload,
               maxOutputTokens,
-              ctx: liveCtx,
+              ctx: params.ctx,
+              getLiveCtx,
+              pinnedFollowMainRouteSig,
               isBackup: candidate.isBackup,
               beforeNetworkSend: params.beforeNetworkSend,
             },
@@ -1866,7 +1924,7 @@ async function executeWithFailoverAndRetry(config, params) {
             lastReason = mappedReason;
             lastUserMessage = attemptRes.userMessage;
             lastDiagnostics = {
-              finishReason: attemptRes.finishReason,
+              finishReason: sanitizeFinishReason(attemptRes.finishReason),
               rawPreview: '',
               provider: profile.provider,
               model: modelLabel,
@@ -1881,6 +1939,7 @@ async function executeWithFailoverAndRetry(config, params) {
               mappedReason === 'credentials_revoked' ||
               mappedReason === 'failover_revoked' ||
               mappedReason === 'backup_provider_revoked' ||
+              mappedReason === 'follow_main_route_changed' ||
               mappedReason === 'aborted'
             ) {
               channelShouldFailover = false;
@@ -1920,7 +1979,7 @@ async function executeWithFailoverAndRetry(config, params) {
             lastReason = parsed.reason;
             lastUserMessage = undefined;
             lastDiagnostics = {
-              finishReason: attemptRes.finishReason,
+              finishReason: sanitizeFinishReason(attemptRes.finishReason),
               rawPreview: '',
               provider: profile.provider,
               model: modelLabel,
@@ -1938,7 +1997,7 @@ async function executeWithFailoverAndRetry(config, params) {
             ok: true,
             data: parsed.data,
             diagnostics: {
-              finishReason: attemptRes.finishReason,
+              finishReason: sanitizeFinishReason(attemptRes.finishReason),
               rawPreview: '',
               provider: profile.provider,
               model: modelLabel,
@@ -1946,6 +2005,8 @@ async function executeWithFailoverAndRetry(config, params) {
               httpStatus: attemptRes.httpStatus,
               elapsedMs,
               usedBackup: candidate.isBackup,
+              followMainRouteSig:
+                profile.provider === 'follow_main' ? pinnedFollowMainRouteSig : '',
             },
           };
         } finally {
@@ -1982,7 +2043,7 @@ async function executeWithFailoverAndRetry(config, params) {
 }
 
 /**
- * 请求辅助模型执行 JSON 检索浓缩（自动路由离线 Mock 或 v1.5.1 低频故障转移调度器）
+ * 请求辅助模型执行 JSON 检索浓缩（自动路由离线 Mock 或 v1.6.1 低频故障转移调度器）
  *
  * @param {Record<string, any>} config
  * @param {{
@@ -1992,6 +2053,8 @@ async function executeWithFailoverAndRetry(config, params) {
  *   signal: AbortSignal;
  *   deadlineMs: number;
  *   ctx?: any;
+ *   getLiveCtx?: () => any;
+ *   pinnedFollowMainRouteSig?: string;
  *   beforeNetworkSend?: (target: { providerId: string; isBackup: boolean }) => boolean;
  * }} params
  * @returns {Promise<(
@@ -2034,6 +2097,8 @@ export async function requestAuxiliarySelection(config, params) {
     signal: params.signal,
     deadlineMs: params.deadlineMs,
     ctx: params.ctx,
+    getLiveCtx: params.getLiveCtx,
+    pinnedFollowMainRouteSig: params.pinnedFollowMainRouteSig,
     beforeNetworkSend: params.beforeNetworkSend,
   });
 
@@ -2044,8 +2109,8 @@ export async function requestAuxiliarySelection(config, params) {
 }
 
 /**
- * UI「测试连接」功能：仅发送固定最小无隐私样例，与普通检索完全解耦互不阻塞 (P0-02 / P0-03 / P1-05)
- * 失败时仅报告结构化错误码、HTTP 状态码、耗时、渠道/模型与 finishReason，严禁拼接模型原始返回文本！
+ * UI「测试连接」功能：仅发送固定最小无隐私样例，与普通检索完全解耦互不阻塞 (P0-02 / P0-03 / P1-05 / v1.6.1 §2.5)
+ * 失败时仅报告结构化错误码、HTTP 状态码、耗时、渠道/模型与白名单归一化 finishReason，严禁拼接模型原始返回文本！
  *
  * @param {Record<string, any>} config
  * @param {{ ctx?: any; signal?: AbortSignal }} [opts]
@@ -2065,7 +2130,8 @@ export async function testAuxiliaryConnection(config, opts = {}) {
     Number(config.advanced?.totalTimeoutMs ?? config.api?.totalTimeoutMs) || DEFAULT_TOTAL_TIMEOUT_MS,
   );
   const deadlineMs = startedAt + totalTimeoutMs;
-  const liveCtx = opts.ctx ?? getHostContext();
+  const getLiveCtx = () => opts.ctx ?? getHostContext();
+  const liveCtx = getLiveCtx();
   const accountHandle = getHostAccountHandle(liveCtx);
 
   if (config.stage1Mock?.enabled) {
@@ -2121,18 +2187,21 @@ export async function testAuxiliaryConnection(config, opts = {}) {
       signal: testController.signal,
       deadlineMs,
       ctx: liveCtx,
+      getLiveCtx,
       disableFailover: true,
     });
 
     const elapsedMs = Math.round(performance.now() - startedAt);
+    const safeFinishReason = sanitizeFinishReason(res.diagnostics?.finishReason);
     const diag = {
       ...res.diagnostics,
+      finishReason: safeFinishReason,
       rawPreview: '',
       elapsedMs,
     };
 
     if (!res.ok) {
-      // P1-05 (E14)：严禁拼接模型原始返回文本，仅包含结构化诊断字段
+      // P1-05 & v1.6.1 §2.5：严禁拼接模型原始返回文本或未受信任 finish_reason，仅包含白名单结构化诊断字段
       const extraParts = [];
       if (diag.provider) extraParts.push(`provider=${diag.provider}`);
       if (diag.model) extraParts.push(`model=${diag.model}`);

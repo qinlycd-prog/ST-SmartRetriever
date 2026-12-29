@@ -33,7 +33,16 @@ export const EXT_PROMPT_KEY = 'st_smart_retriever_context';
 export const EXT_TRIGGER_KEY = 'st_smart_retriever_triggers';
 export const CONFIG_SCHEMA_VERSION = 6;
 
-export const DEFAULT_SYSTEM_PROMPT = [
+export const DEFAULT_SYSTEM_PROMPT_NO_SUMMARY = [
+  '你是角色扮演设定检索助手。',
+  '请根据【近期对话上下文】与【最新用户输入】，从【候选设定目录】或【候选设定库】（可能是带关键词与预览的紧凑目录，也可能是完整原文）中挑选本轮回复最需要参考的词条短 ID。',
+  '严格要求：',
+  '1. 只输出合法纯 JSON 对象，不要附加任何解释或代码块标记，格式为：{"top_ids": ["E001", "E002"]}',
+  '2. top_ids 只能填写候选列表中真实存在的短 ID，按重要度从高到低排序，宁缺毋滥；无相关词条时返回 {"top_ids": []}。',
+  '3. 本模式无需生成摘要字段，只需精准筛选词条短 ID。',
+].join('\n');
+
+export const DEFAULT_SYSTEM_PROMPT_WITH_SUMMARY = [
   '你是角色扮演设定检索与局势浓缩助手。',
   '请根据【近期对话上下文】与【最新用户输入】，从【候选设定目录】或【候选设定库】（可能是带关键词与预览的紧凑目录，也可能是完整原文）中挑选本轮回复最需要参考的词条短 ID，并生成一段 200~400 字的客观局势与设定浓缩摘要。',
   '严格要求：',
@@ -41,6 +50,58 @@ export const DEFAULT_SYSTEM_PROMPT = [
   '2. top_ids 只能填写候选列表中真实存在的短 ID，按重要度从高到低排序，宁缺毋滥；无相关词条时返回 {"summary": "", "top_ids": []}。',
   '3. summary 必须客观忠于候选设定与对话事实，禁止编造未出现的设定，字数严格不超过 400 字。',
 ].join('\n');
+
+const LEGACY_BUILTIN_SYSTEM_PROMPTS = new Set([
+  DEFAULT_SYSTEM_PROMPT_NO_SUMMARY.trim(),
+  DEFAULT_SYSTEM_PROMPT_WITH_SUMMARY.trim(),
+  [
+    '你是角色扮演设定检索与局势浓缩助手。',
+    '请根据【近期对话上下文】与【最新用户输入】，从【候选设定库】中挑选本轮回复最需要参考的词条短 ID，并生成一段 200~400 字的客观局势与设定浓缩摘要。',
+    '严格要求：',
+    '1. 只输出合法纯 JSON 对象，不要附加任何解释或代码块标记，格式为：{"summary": "200~400字客观浓缩", "top_ids": ["E001", "E002"]}',
+    '2. top_ids 只能填写候选列表中真实存在的短 ID，按重要度从高到低排序，宁缺毋滥；无相关词条时返回 {"summary": "", "top_ids": []}。',
+    '3. summary 必须客观忠于候选设定与对话事实，禁止编造未出现的设定，字数严格不超过 400 字。',
+  ]
+    .join('\n')
+    .trim(),
+]);
+
+export const DEFAULT_SYSTEM_PROMPT = DEFAULT_SYSTEM_PROMPT_NO_SUMMARY;
+
+/**
+ * 判断提示词是否属于插件内置默认模板（用于随 enableSummary 开关自动切换而不覆盖用户自定义模板 v1.6.1 §2.3）
+ * @param {string} text
+ * @returns {boolean}
+ */
+export function isBuiltinSystemPrompt(text) {
+  if (typeof text !== 'string' || !text.trim()) {
+    return true;
+  }
+  return LEGACY_BUILTIN_SYSTEM_PROMPTS.has(text.trim());
+}
+
+/**
+ * 按摘要开关返回对应的内置默认系统提示词模板
+ * @param {boolean} enableSummary
+ * @returns {string}
+ */
+export function getDefaultSystemPromptForSummaryMode(enableSummary) {
+  return enableSummary ? DEFAULT_SYSTEM_PROMPT_WITH_SUMMARY : DEFAULT_SYSTEM_PROMPT_NO_SUMMARY;
+}
+
+/**
+ * 解析当前配置实际生效的系统提示词（自定义模板原样保留，内置模板随 enableSummary 自动切换）
+ * @param {Record<string, any>} cfg
+ * @returns {string}
+ */
+export function resolveEffectiveSystemPrompt(cfg) {
+  const enableSummary = Boolean(cfg?.retrieval?.enableSummary);
+  const raw = typeof cfg?.retrieval?.systemPrompt === 'string' ? cfg.retrieval.systemPrompt : '';
+  if (isBuiltinSystemPrompt(raw)) {
+    return getDefaultSystemPromptForSummaryMode(enableSummary);
+  }
+  return raw;
+}
 
 /**
  * @typedef {Object} VertexChannelConfig
@@ -516,8 +577,13 @@ function buildNormalizedChannelStates(rawMap) {
 }
 
 /**
- * 规范化单条独立 Markdown 文档元数据（兼容 v1.5.1 旧版无 scope/enabled 字段的平滑迁移）
+ * 规范化单条独立 Markdown 文档元数据 (v1.6.1 §2.1)
+ * - 仅对明确属于旧版 schema（0 < rawSchemaVersion < 6）且缺乏新作用域字段的普通文档默认迁移为 global + enabled: true
+ * - schema >= 6 中缺省/非法 scope、非布尔 enabled、或 scope==='chat' 缺失 charScopeKey/chatScopeKey 时，
+ *   保留记录但强制停用（enabled: false）并标记 needsRebind: true，绝不自动按全局激活或自动认领当前角色/聊天
+ *
  * @param {any} raw
+ * @param {{ rawSchemaVersion?: number }} [opts]
  * @returns {{
  *   docId: string;
  *   name: string;
@@ -527,26 +593,91 @@ function buildNormalizedChannelStates(rawMap) {
  *   charCount: number;
  *   updatedAt: string;
  *   enabled: boolean;
- *   scope: 'chat' | 'character' | 'global';
+ *   scope: 'chat' | 'character' | 'global' | 'invalid';
  *   chatScopeKey: string;
  *   charScopeKey: string;
+ *   accountScopeKey: string;
+ *   needsRebind: boolean;
  * } | null}
  */
-export function normalizeMarkdownDocMeta(raw) {
+export function normalizeMarkdownDocMeta(raw, opts = {}) {
   if (!raw || typeof raw !== 'object' || typeof raw.docId !== 'string' || !raw.docId.trim()) {
     return null;
   }
-  const rawScope = typeof raw.scope === 'string' ? raw.scope.trim() : '';
-  /** @type {'chat' | 'character' | 'global'} */
-  const scope =
-    rawScope === 'chat' || rawScope === 'character' || rawScope === 'global'
-      ? rawScope
-      : 'global';
-  const enabled = typeof raw.enabled === 'boolean' ? raw.enabled : true;
-  const chatScopeKey =
-    scope === 'chat' && typeof raw.chatScopeKey === 'string' ? raw.chatScopeKey.trim() : '';
-  const charScopeKey =
-    scope === 'character' && typeof raw.charScopeKey === 'string' ? raw.charScopeKey.trim() : '';
+
+  const rawSchemaVersion =
+    typeof opts.rawSchemaVersion === 'number' && Number.isFinite(opts.rawSchemaVersion)
+      ? opts.rawSchemaVersion
+      : CONFIG_SCHEMA_VERSION;
+  const isLegacySchema = rawSchemaVersion > 0 && rawSchemaVersion < CONFIG_SCHEMA_VERSION;
+
+  const hasRawScope = raw.scope !== undefined && raw.scope !== null && raw.scope !== '';
+  const hasRawEnabled = raw.enabled !== undefined && raw.enabled !== null;
+  const hasAnyNewScopeField =
+    hasRawScope ||
+    hasRawEnabled ||
+    (typeof raw.chatScopeKey === 'string' && raw.chatScopeKey.trim() !== '') ||
+    (typeof raw.charScopeKey === 'string' && raw.charScopeKey.trim() !== '');
+
+  const rawScopeStr = typeof raw.scope === 'string' ? raw.scope.trim() : '';
+  const isValidScopeStr =
+    rawScopeStr === 'chat' || rawScopeStr === 'character' || rawScopeStr === 'global';
+
+  let needsRebind = Boolean(raw.needsRebind);
+  /** @type {'chat' | 'character' | 'global' | 'invalid'} */
+  let scope = 'invalid';
+  let enabled = false;
+
+  if (isLegacySchema && !hasAnyNewScopeField) {
+    // 明确来自 schema < 6 且不含新字段的旧版普通文档：兼容迁移为 global + enabled: true
+    scope = 'global';
+    enabled = true;
+  } else {
+    if (isValidScopeStr) {
+      scope = rawScopeStr;
+    } else {
+      scope = 'invalid';
+      needsRebind = true;
+    }
+
+    if (typeof raw.enabled === 'boolean') {
+      enabled = raw.enabled;
+    } else if (isLegacySchema && !hasRawEnabled && isValidScopeStr) {
+      enabled = true;
+    } else {
+      enabled = false;
+      needsRebind = true;
+    }
+  }
+
+  const rawChatKey = typeof raw.chatScopeKey === 'string' ? raw.chatScopeKey.trim() : '';
+  const rawCharKey = typeof raw.charScopeKey === 'string' ? raw.charScopeKey.trim() : '';
+  const accountScopeKey =
+    typeof raw.accountScopeKey === 'string' ? raw.accountScopeKey.trim() : '';
+
+  let chatScopeKey = '';
+  let charScopeKey = '';
+
+  if (scope === 'chat') {
+    chatScopeKey = rawChatKey;
+    charScopeKey = rawCharKey;
+    if (!chatScopeKey || !charScopeKey) {
+      needsRebind = true;
+    }
+  } else if (scope === 'character') {
+    charScopeKey = rawCharKey;
+    if (!charScopeKey) {
+      needsRebind = true;
+    }
+  } else if (scope === 'invalid') {
+    chatScopeKey = rawChatKey;
+    charScopeKey = rawCharKey;
+  }
+
+  if (needsRebind) {
+    enabled = false;
+  }
+
   const rawRevision = Number(raw.revision);
   const revision = Number.isInteger(rawRevision) && rawRevision >= 1 ? rawRevision : 1;
   const rawChunkCount = Number(raw.chunkCount);
@@ -566,11 +697,13 @@ export function normalizeMarkdownDocMeta(raw) {
     scope,
     chatScopeKey,
     charScopeKey,
+    accountScopeKey,
+    needsRebind,
   };
 }
 
 /**
- * 生成默认配置副本 (v1.6.0)
+ * 生成默认配置副本 (v1.6.1)
  * @returns {Record<string, any>}
  */
 export function createDefaultConfig() {
@@ -647,7 +780,8 @@ export function createDefaultConfig() {
       retrievalInputMode: 'index',
       indexPreviewChars: 80,
       injectionMode: 'cache_first',
-      systemPrompt: DEFAULT_SYSTEM_PROMPT,
+      enableSummary: false,
+      systemPrompt: DEFAULT_SYSTEM_PROMPT_NO_SUMMARY,
     },
     stage1Mock: {
       enabled: false,
@@ -1109,14 +1243,14 @@ export function migrateAndNormalizeConfig(raw) {
   const funnelRaw = raw.funnelConfig && typeof raw.funnelConfig === 'object' ? raw.funnelConfig : {};
   const memRaw = raw.memoryConfig && typeof raw.memoryConfig === 'object' ? raw.memoryConfig : {};
 
-  // 5. 独立 Markdown 文档元数据迁移与规范化（v1.5.1 旧版无 scope 字段默认迁移为 global、enabled: true）
+  // 5. 独立 Markdown 文档元数据迁移与规范化 (v1.6.1 §2.1)
   const normalizedDocsMeta = Array.isArray(dsRaw.markdownDocsMeta)
     ? dsRaw.markdownDocsMeta
-        .map((item) => normalizeMarkdownDocMeta(item))
+        .map((item) => normalizeMarkdownDocMeta(item, { rawSchemaVersion }))
         .filter((item) => item !== null)
     : [];
 
-  // 6. v1.6 轻量目录路由与双轨注入模式配置项
+  // 6. v1.6.1 轻量目录路由、双轨注入模式与可选摘要开关
   const rawInputMode = retRaw.retrievalInputMode ?? raw.retrievalInputMode;
   const retrievalInputMode = rawInputMode === 'full' ? 'full' : 'index';
   const indexPreviewChars = clampInt(
@@ -1127,6 +1261,11 @@ export function migrateAndNormalizeConfig(raw) {
   );
   const rawInjectionMode = retRaw.injectionMode ?? raw.injectionMode;
   const injectionMode = rawInjectionMode === 'native_trigger' ? 'native_trigger' : 'cache_first';
+  const enableSummary = typeof retRaw.enableSummary === 'boolean' ? retRaw.enableSummary : false;
+  const rawSystemPrompt = typeof retRaw.systemPrompt === 'string' ? retRaw.systemPrompt : '';
+  const systemPrompt = isBuiltinSystemPrompt(rawSystemPrompt)
+    ? getDefaultSystemPromptForSummaryMode(enableSummary)
+    : rawSystemPrompt;
 
   return {
     schemaVersion: CONFIG_SCHEMA_VERSION,
@@ -1198,10 +1337,8 @@ export function migrateAndNormalizeConfig(raw) {
       retrievalInputMode,
       indexPreviewChars,
       injectionMode,
-      systemPrompt:
-        typeof retRaw.systemPrompt === 'string' && retRaw.systemPrompt.trim()
-          ? retRaw.systemPrompt
-          : DEFAULT_SYSTEM_PROMPT,
+      enableSummary,
+      systemPrompt,
     },
     stage1Mock: {
       enabled:
@@ -1604,12 +1741,12 @@ export function setFailoverEnabled(getContextFn, enabled) {
 }
 
 /**
- * 计算影响“辅助模型检索结果”的配置指纹（不含任何密钥 P2-11）。
+ * 计算影响“辅助模型检索结果”的配置指纹（不含任何密钥 P2-11 / v1.6.1 §2.3 & §2.5）。
  * 注意：故意不包含 mainInjectBudget / injectDepth / injectRole / injectionMode，
  * 以支持仅调整主注入预算/深度/角色或切换注入模式时复用同轮检索缓存并在本地重拼。
  *
  * @param {Record<string, any>} cfg
- * @param {{ followMainSource?: string; followMainModel?: string }} [runtimeRoute]
+ * @param {{ followMainSource?: string; followMainModel?: string; followMainRouteSig?: string }} [runtimeRoute]
  * @returns {string}
  */
 export function getRetrievalConfigFingerprint(cfg, runtimeRoute = {}) {
@@ -1621,7 +1758,8 @@ export function getRetrievalConfigFingerprint(cfg, runtimeRoute = {}) {
     baseUrl: activeProf.baseUrl,
     model:
       activeProf.provider === 'follow_main'
-        ? `${runtimeRoute.followMainSource || ''}::${runtimeRoute.followMainModel || ''}`
+        ? runtimeRoute.followMainRouteSig ||
+          `${runtimeRoute.followMainSource || ''}::${runtimeRoute.followMainModel || ''}`
         : activeProf.model,
     vertexRegion: activeProf.provider === 'vertex_ai' ? activeProf.vertexConfig?.region : '',
     maxOutputTokens: activeProf.maxOutputTokens,
@@ -1632,7 +1770,8 @@ export function getRetrievalConfigFingerprint(cfg, runtimeRoute = {}) {
     maxEntries: cfg.retrieval?.maxEntries,
     retrievalInputMode: cfg.retrieval?.retrievalInputMode ?? 'index',
     indexPreviewChars: cfg.retrieval?.indexPreviewChars ?? 80,
-    systemPrompt: cfg.retrieval?.systemPrompt,
+    enableSummary: Boolean(cfg.retrieval?.enableSummary),
+    systemPrompt: resolveEffectiveSystemPrompt(cfg),
     nonConstantOnly: Boolean(cfg.dataSources?.nonConstantOnly),
     lorebooks: cfg.dataSources?.lorebooks || [],
     mockEnabled: Boolean(cfg.stage1Mock?.enabled),
