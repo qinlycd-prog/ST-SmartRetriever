@@ -133,6 +133,8 @@ function createInitialDebugState() {
     elapsedMs: 0,
     estimatedTokens: 0,
     skippedRestrictedCount: 0,
+    duplicateMergedCount: 0,
+    budgetSkippedCount: 0,
     matchedTitles: /** @type {ReadonlyArray<string>} */ (Object.freeze([])),
     summaryPreview: '',
     promptKeyActive: false,
@@ -329,6 +331,8 @@ function writeHostDualPromptsSync(payload) {
  *   latencyMs: number;
  *   estimatedTokens?: number;
  *   skippedRestrictedCount?: number;
+ *   duplicateMergedCount?: number;
+ *   budgetSkippedCount?: number;
  *   matchedTitles?: ReadonlyArray<string>;
  *   summaryPreview?: string;
  * }} update
@@ -339,6 +343,8 @@ function commitSanitizedDebugStateSync(update) {
   const mm = String(now.getMinutes()).padStart(2, '0');
   const ss = String(now.getSeconds()).padStart(2, '0');
   const skippedRestricted = Math.max(0, Number(update.skippedRestrictedCount) || 0);
+  const duplicateMerged = Math.max(0, Number(update.duplicateMergedCount) || 0);
+  const budgetSkipped = Math.max(0, Number(update.budgetSkippedCount) || 0);
   const finishReason = update.finishReason ?? null;
   const provider = typeof update.provider === 'string' ? update.provider : '';
   const model = typeof update.model === 'string' ? update.model : '';
@@ -378,6 +384,8 @@ function commitSanitizedDebugStateSync(update) {
     nativeTriggerStatus,
     nativeFallbackCount,
     skippedRestrictedCount: skippedRestricted,
+    duplicateMergedCount: duplicateMerged,
+    budgetSkippedCount: budgetSkipped,
     latencyMs: elapsedMs,
     elapsedMs,
     timestamp: `${hh}:${mm}:${ss}`,
@@ -408,6 +416,8 @@ function commitSanitizedDebugStateSync(update) {
     elapsedMs,
     estimatedTokens: update.estimatedTokens ?? 0,
     skippedRestrictedCount: skippedRestricted,
+    duplicateMergedCount: duplicateMerged,
+    budgetSkippedCount: budgetSkipped,
     matchedTitles: Object.freeze([...(update.matchedTitles || [])]),
     summaryPreview: typeof update.summaryPreview === 'string' ? update.summaryPreview : '',
     recentLogs: nextLogs,
@@ -466,6 +476,8 @@ export function clearMemoryDebugPreview(options = {}) {
     elapsedMs: 0,
     estimatedTokens: 0,
     skippedRestrictedCount: 0,
+    duplicateMergedCount: 0,
+    budgetSkippedCount: 0,
     matchedTitles: Object.freeze([]),
     summaryPreview: '',
     recentLogs: options.resetLogs ? Object.freeze([]) : memoryDebugState.recentLogs,
@@ -527,6 +539,8 @@ export function invalidateAllInFlightAndClearKey(reason, opts = {}) {
       elapsedMs: 0,
       estimatedTokens: 0,
       skippedRestrictedCount: 0,
+      duplicateMergedCount: 0,
+      budgetSkippedCount: 0,
       matchedTitles: Object.freeze([]),
       summaryPreview: '',
       promptKeyActive: false,
@@ -1448,6 +1462,7 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
             nativeFallbackCount: 0,
             includedTitles: /** @type {ReadonlyArray<string>} */ (Object.freeze([])),
             includedCount: 0,
+            duplicateMergedCount: 0,
             droppedByBudgetCount: 0,
             summaryIncluded: false,
             estimatedTokens: 0,
@@ -1502,6 +1517,8 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
           quarantinedDocCount,
           unconfirmedAccountPaused,
           skippedRestrictedCount,
+          duplicateMergedCount: built.duplicateMergedCount,
+          budgetSkippedCount: built.droppedByBudgetCount,
           latencyMs: performance.now() - startedAt,
         });
         return;
@@ -1543,6 +1560,8 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
         latencyMs: performance.now() - startedAt,
         estimatedTokens: built.estimatedTokens,
         skippedRestrictedCount,
+        duplicateMergedCount: built.duplicateMergedCount,
+        budgetSkippedCount: built.droppedByBudgetCount,
         matchedTitles: built.includedTitles,
         summaryPreview: enableSummary && built.summaryIncluded ? resolvedSummary : '',
       });
@@ -1566,6 +1585,8 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
         nativeTriggerStatus: built.nativeTriggerStatus,
         nativeFallbackCount: built.nativeFallbackCount,
         skippedRestrictedCount,
+        duplicateMergedCount: built.duplicateMergedCount,
+        budgetSkippedCount: built.droppedByBudgetCount,
         latencyMs: performance.now() - startedAt,
       });
     } else {
@@ -1586,6 +1607,8 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
         quarantinedDocCount,
         unconfirmedAccountPaused,
         skippedRestrictedCount,
+        duplicateMergedCount: built.duplicateMergedCount,
+        budgetSkippedCount: built.droppedByBudgetCount,
         latencyMs: performance.now() - startedAt,
       });
     }

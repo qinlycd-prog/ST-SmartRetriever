@@ -33,6 +33,7 @@ import {
   runSerialDocTask,
   writeMarkdownDocumentRaw,
 } from './storage.js';
+import { estimateTokensConservative } from './promptBuilder.js';
 import { countUnicodeChars } from './strategies/baseStrategy.js';
 
 export const MAX_MARKDOWN_IMPORT_BYTES = 5 * 1024 * 1024; // 5 MiB
@@ -854,8 +855,43 @@ export async function importAndPersistMarkdownDoc(input, getContextFn) {
       { reason: 'markdown_doc_imported', bumpVersion: true },
     );
 
-    return { ok: /** @type {const} */ (true), meta: prepared.meta };
+    const budgetCheck = inspectOversizedMarkdownChunks(
+      prepared.preparedChunks,
+      currentCfg.retrieval?.mainInjectBudget,
+    );
+
+    return {
+      ok: /** @type {const} */ (true),
+      meta: prepared.meta,
+      oversizedChunkCount: budgetCheck.oversizedChunkCount,
+      mainInjectBudget: budgetCheck.mainInjectBudget,
+      oversizedChunkHint: budgetCheck.oversizedChunkHint,
+    };
   });
+}
+
+/**
+ * 统计超过当前主注入预算上限的分块数量并生成非阻断提示 (v1.6.2 §2.4)
+ * 采用与主注入一致的外层标签与保守 Token 估算，不改写用户原文。
+ *
+ * @param {ReadonlyArray<{ title: string; content: string }>} chunks
+ * @param {number | undefined} rawMainInjectBudget
+ * @returns {{ oversizedChunkCount: number; mainInjectBudget: number; oversizedChunkHint: string }}
+ */
+export function inspectOversizedMarkdownChunks(chunks, rawMainInjectBudget) {
+  const mainInjectBudget = Math.max(1, Number(rawMainInjectBudget) || 3000);
+  let oversizedChunkCount = 0;
+  for (const chunk of chunks || []) {
+    const singleBlock = `<retrieved_context>\n### 核心参考原文（按重要度排序）\n#### ${chunk.title || '片段'}\n${chunk.content || ''}\n</retrieved_context>`;
+    if (estimateTokensConservative(singleBlock) > mainInjectBudget) {
+      oversizedChunkCount += 1;
+    }
+  }
+  const oversizedChunkHint =
+    oversizedChunkCount > 0
+      ? `检测到 ${oversizedChunkCount} 个分块超过当前主注入预算（${mainInjectBudget} Token），建议用 ## 二级标题分段以便按需召回。`
+      : '';
+  return { oversizedChunkCount, mainInjectBudget, oversizedChunkHint };
 }
 
 /**
@@ -919,7 +955,7 @@ export async function loadMarkdownDocForEditing(docId, getContextFn) {
 }
 
 /**
- * 在线修改独立 Markdown 文档（标题 / 作用域 / 完整正文 / 启用状态）(v1.6.1 §2.1)
+ * 在线修改独立 Markdown 文档（标题 / 作用域 / 完整正文 / 启用状态）(v1.6.1 §2.1 / v1.6.2 §2.4)
  * - 修改正文时强制复用 validateMarkdownDocImportInput，拦截服务账号 JSON / PEM 私钥 / 二进制 / 超限 / 空白且绝不破坏原文档
  * - 待重绑文档（needsRebind === true）在未显式指定 rebindToCurrent: true 时，严禁通过普通保存、编辑或重新启用自动认领
  * - 按 docId 串行提交，触发数据版本递增、旧缓存失效与在途任务取消
@@ -935,7 +971,10 @@ export async function loadMarkdownDocForEditing(docId, getContextFn) {
  *   enabled?: boolean;
  * }} updates
  * @param {() => any} getContextFn
- * @returns {Promise<{ ok: true; meta: Record<string, any> } | { ok: false; reason: string; userMessage: string }>}
+ * @returns {Promise<(
+ *   | { ok: true; meta: Record<string, any>; oversizedChunkCount: number; mainInjectBudget: number; oversizedChunkHint: string }
+ *   | { ok: false; reason: string; userMessage: string }
+ * )>}
  */
 export async function updatePersistedMarkdownDoc(docId, updates, getContextFn) {
   if (typeof docId !== 'string' || !docId.trim()) {
@@ -1043,7 +1082,18 @@ export async function updatePersistedMarkdownDoc(docId, updates, getContextFn) {
         { reason: 'markdown_doc_updated', bumpVersion: true },
       );
 
-      return { ok: /** @type {const} */ (true), meta: prepared.meta };
+      const budgetCheck = inspectOversizedMarkdownChunks(
+        prepared.preparedChunks,
+        currentCfg.retrieval?.mainInjectBudget,
+      );
+
+      return {
+        ok: /** @type {const} */ (true),
+        meta: prepared.meta,
+        oversizedChunkCount: budgetCheck.oversizedChunkCount,
+        mainInjectBudget: budgetCheck.mainInjectBudget,
+        oversizedChunkHint: budgetCheck.oversizedChunkHint,
+      };
     }
 
     // 情况 B：仅修改启用开关、作用域或标题 -> 保留持久化正文与 version，递增数据版本并立即失效缓存与在途任务
@@ -1073,7 +1123,14 @@ export async function updatePersistedMarkdownDoc(docId, updates, getContextFn) {
       { reason: 'markdown_doc_meta_updated', bumpVersion: true },
     );
 
-    return { ok: /** @type {const} */ (true), meta: nextMeta };
+    const budget = Math.max(1, Number(currentCfg.retrieval?.mainInjectBudget) || 3000);
+    return {
+      ok: /** @type {const} */ (true),
+      meta: nextMeta,
+      oversizedChunkCount: 0,
+      mainInjectBudget: budget,
+      oversizedChunkHint: '',
+    };
   });
 }
 
@@ -1112,21 +1169,50 @@ export function setMarkdownDocScope(docId, scope, getContextFn, opts = {}) {
 }
 
 /**
- * 删除已导入的 Markdown / TXT 文档并清理持久化存储与版本号
+ * 删除已导入的 Markdown / TXT 文档并清理持久化存储与版本号 (v1.6.2 §2.3)
+ * - 删除前强制执行与导入/编辑一致的宿主账户确认与归属校验
+ * - 账号未确认或文档归属账号与当前确认账号不一致时，拒绝删除并保持存储与元数据零改动
  *
  * @param {string} docId
  * @param {() => any} getContextFn
- * @returns {Promise<void>}
+ * @returns {Promise<{ ok: true } | { ok: false; reason: string; userMessage: string }>}
  */
 export async function removePersistedMarkdownDoc(docId, getContextFn) {
-  if (!docId) return;
-  await runSerialDocTask(docId, async () => {
+  if (typeof docId !== 'string' || !docId.trim()) {
+    return { ok: false, reason: 'invalid_doc_id', userMessage: '文档标识无效。' };
+  }
+  const cleanId = docId.trim();
+  return runSerialDocTask(cleanId, async () => {
     const ctx = typeof getContextFn === 'function' ? getContextFn() : null;
-    const scope = getHostAccountScope(ctx);
+    const accountScope = getHostAccountScope(ctx);
+    if (!accountScope.confirmed) {
+      return {
+        ok: false,
+        reason: 'account_unconfirmed',
+        userMessage: '当前无法确认宿主账户归属，已暂停删除私有外挂文档。',
+      };
+    }
 
-    await deleteMarkdownDocumentRaw(docId, {
-      accountHandle: scope.handle,
-      accountConfirmed: scope.confirmed,
+    const currentCfg = getConfig(getContextFn);
+    const existingMeta = (currentCfg.dataSources?.markdownDocsMeta || []).find(
+      (/** @type {any} */ m) => m && m.docId === cleanId,
+    );
+    if (
+      existingMeta &&
+      typeof existingMeta.accountScopeKey === 'string' &&
+      existingMeta.accountScopeKey.trim() &&
+      existingMeta.accountScopeKey.trim() !== accountScope.handle
+    ) {
+      return {
+        ok: false,
+        reason: 'account_scope_mismatch',
+        userMessage: '文档归属账号与当前确认账号不一致，已拒绝删除。',
+      };
+    }
+
+    await deleteMarkdownDocumentRaw(cleanId, {
+      accountHandle: accountScope.handle,
+      accountConfirmed: accountScope.confirmed,
     });
 
     mutateConfig(
@@ -1134,12 +1220,14 @@ export async function removePersistedMarkdownDoc(docId, getContextFn) {
       (draft) => {
         if (Array.isArray(draft.dataSources.markdownDocsMeta)) {
           draft.dataSources.markdownDocsMeta = draft.dataSources.markdownDocsMeta.filter(
-            (m) => m && m.docId !== docId,
+            (m) => m && m.docId !== cleanId,
           );
         }
       },
       { reason: 'markdown_doc_removed', bumpVersion: true },
     );
+
+    return { ok: /** @type {const} */ (true) };
   });
 }
 
@@ -1337,12 +1425,10 @@ export function evaluateLorebookEntryRestrictions(entry, filterCtx) {
         let tagMatched = false;
 
         if (hasNames) {
-          if (!identities.characterStem && !identities.characterAvatar) {
+          if (!identities.characterStem) {
             return { allowed: false, restrictedSkip: true };
           }
-          const stemTokens = new Set();
-          if (identities.characterStem) stemTokens.add(identities.characterStem);
-          if (identities.characterAvatar) stemTokens.add(identities.characterAvatar);
+          const stemTokens = new Set([identities.characterStem]);
           const nameCheck = matchExactStringList(activeNames, stemTokens);
           if (!nameCheck.recognized) {
             return { allowed: false, restrictedSkip: true };

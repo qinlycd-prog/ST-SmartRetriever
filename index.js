@@ -106,6 +106,7 @@ let uiSessionGeneration = 1;
 
 /** 异步导入防竞态操作序号（切聊/换号/重选/切模式/清除立即递增作废旧任务 v1.6.1 §2.5） */
 let mdImportOpSeq = 0;
+let mdImportStartSeq = 0;
 let vertexImportOpSeq = 0;
 
 /** 在线文档编辑态内存缓冲（关闭编辑器或切聊/切角色时立即清空 v1.6.1 §2.1） */
@@ -679,6 +680,8 @@ function closeMarkdownDocEditorUI() {
   if (scopeSelect) {
     const keepOpt = scopeSelect.querySelector('option[value="keep"]');
     if (keepOpt) keepOpt.remove();
+    const emptyOpt = scopeSelect.querySelector('option[value=""]');
+    if (emptyOpt) emptyOpt.remove();
   }
   if (panel) panel.hidden = true;
 }
@@ -711,7 +714,7 @@ function isDocScopeMatchingCurrentSession(doc, scopeCtx) {
 }
 
 /**
- * 打开移动端友好在线查看 / 编辑面板并按需异步加载持久化正文 (v1.6.1 §2.1)
+ * 打开移动端友好在线查看 / 编辑面板并按需异步加载持久化正文 (v1.6.1 §2.1 / v1.6.2 §2.3)
  * @param {string} docId
  */
 async function openMarkdownDocEditorUI(docId) {
@@ -764,8 +767,14 @@ async function openMarkdownDocEditorUI(docId) {
 
   const oldKeep = scopeSelect.querySelector('option[value="keep"]');
   if (oldKeep) oldKeep.remove();
+  const oldEmpty = scopeSelect.querySelector('option[value=""]');
+  if (oldEmpty) oldEmpty.remove();
   if (needsRebind) {
-    scopeSelect.value = scopeCtx.defaultImportScope;
+    const placeholderOpt = document.createElement('option');
+    placeholderOpt.value = '';
+    placeholderOpt.textContent = '请选择绑定范围';
+    scopeSelect.insertBefore(placeholderOpt, scopeSelect.firstChild);
+    scopeSelect.value = '';
   } else if (isOutOfScope) {
     const keepOpt = document.createElement('option');
     keepOpt.value = 'keep';
@@ -781,7 +790,7 @@ async function openMarkdownDocEditorUI(docId) {
 
   if (scopeHint) {
     scopeHint.textContent = needsRebind
-      ? '该文档缺少有效作用域归属键（已自动停用）。请明确选择“当前角色 / 当前聊天 / 全局”并点击保存完成重绑。'
+      ? '该文档缺少有效作用域归属键（已自动停用）。请先在上方下拉框显式选择“当前角色 / 当前聊天 / 全局”再点击保存完成重绑。'
       : isOutOfScope
         ? '该文档当前归属其他角色/会话；下拉改选“当前角色 / 当前聊天 / 全局”即可立即切换绑定。'
         : '切换作用域后将在保存修改时生效；仅本地存储标题与正文，不向模型泄露文件名。';
@@ -904,7 +913,15 @@ function createMarkdownDocCardElement(doc, isOutOfScope) {
     delBtn.disabled = true;
     const statusEl = queryPanelEl('st_sr_md_status');
     try {
-      await removePersistedMarkdownDoc(doc.docId, getHostContext);
+      const delRes = await removePersistedMarkdownDoc(doc.docId, getHostContext);
+      if (!delRes.ok) {
+        if (statusEl) {
+          statusEl.textContent = delRes.userMessage;
+        }
+        notifyToast('warning', delRes.userMessage);
+        delBtn.disabled = false;
+        return;
+      }
       if (editingDocState && editingDocState.docId === doc.docId) {
         closeMarkdownDocEditorUI();
       }
@@ -1189,6 +1206,10 @@ function renderSanitizedDebugPanel(state) {
     'st_sr_dbg_req_count',
     `${state.skippedRestrictedCount ?? 0} / ${state.totalAuxRequests}`,
   );
+  setText(
+    'st_sr_dbg_skip_stats',
+    `${state.duplicateMergedCount ?? 0} / ${state.budgetSkippedCount ?? 0}`,
+  );
   setText('st_sr_dbg_attempt_info', state.attemptInfo || '-');
 
   const triggersBlock = queryPanelEl('st_sr_dbg_triggers_block');
@@ -1247,7 +1268,15 @@ function renderSanitizedDebugPanel(state) {
           item.skippedRestrictedCount && item.skippedRestrictedCount > 0
             ? ` [条件过滤:${item.skippedRestrictedCount}]`
             : '';
-        li.textContent = `[${item.timestamp}] #${item.seq} | ${item.status} | ${item.reason}${modePart}${provPart}${codePart}${finishPart}${attemptPart}${filterPart} | ${item.elapsedMs ?? item.latencyMs}ms`;
+        const dedupPart =
+          item.duplicateMergedCount && item.duplicateMergedCount > 0
+            ? ` [去重:${item.duplicateMergedCount}]`
+            : '';
+        const budgetSkipPart =
+          item.budgetSkippedCount && item.budgetSkippedCount > 0
+            ? ` [超预算:${item.budgetSkippedCount}]`
+            : '';
+        li.textContent = `[${item.timestamp}] #${item.seq} | ${item.status} | ${item.reason}${modePart}${provPart}${codePart}${finishPart}${attemptPart}${filterPart}${dedupPart}${budgetSkipPart} | ${item.elapsedMs ?? item.latencyMs}ms`;
         logsList.appendChild(li);
       }
     }
@@ -1814,6 +1843,7 @@ function bindPanelControls() {
   if (importScopeSelect) {
     importScopeSelect.addEventListener('change', () => {
       importScopeSelect.dataset.userTouched = '1';
+      mdImportOpSeq += 1;
     });
   }
 
@@ -1830,6 +1860,7 @@ function bindPanelControls() {
     mdFileInput.addEventListener('change', async () => {
       const statusEl = queryPanelEl('st_sr_md_status');
       const myOpSeq = ++mdImportOpSeq;
+      const myStartSeq = ++mdImportStartSeq;
       const capturedGen = uiSessionGeneration;
       const capturedCtx = getHostContext();
       const capturedAccount = getHostAccountScope(capturedCtx);
@@ -1838,6 +1869,9 @@ function bindPanelControls() {
 
       const isMdImportStillValid = () => {
         if (myOpSeq !== mdImportOpSeq || capturedGen !== uiSessionGeneration) {
+          return false;
+        }
+        if (getSelectedImportScope() !== targetScope) {
           return false;
         }
         const liveCtx = getHostContext();
@@ -1856,11 +1890,24 @@ function bindPanelControls() {
         );
       };
 
+      const reportStaleImportIfLatest = () => {
+        if (capturedGen !== uiSessionGeneration || myStartSeq !== mdImportStartSeq) {
+          return;
+        }
+        if (statusEl) {
+          statusEl.textContent =
+            getSelectedImportScope() !== targetScope
+              ? '导入期间绑定范围已变更，已取消本次旧范围导入，请确认范围后重新导入。'
+              : '导入期间会话或账号状态已变更，已取消本次导入。';
+        }
+      };
+
       try {
         const files = mdFileInput.files ? Array.from(mdFileInput.files) : [];
         if (files.length === 0) return;
 
         if (!isMdImportStillValid()) {
+          reportStaleImportIfLatest();
           return;
         }
         if (statusEl) statusEl.textContent = `正在校验并导入 ${files.length} 个文件...`;
@@ -1868,6 +1915,8 @@ function bindPanelControls() {
         let importedCount = 0;
         let rejectedCount = 0;
         let credentialRejectedCount = 0;
+        let oversizedChunkTotal = 0;
+        let oversizedBudgetRef = 3000;
         let scopeErrorMsg = '';
         let abortedBySwitch = false;
 
@@ -1904,6 +1953,10 @@ function bindPanelControls() {
             }
             if (res.ok) {
               importedCount += 1;
+              if (res.oversizedChunkCount > 0) {
+                oversizedChunkTotal += res.oversizedChunkCount;
+                oversizedBudgetRef = res.mainInjectBudget || oversizedBudgetRef;
+              }
             } else {
               rejectedCount += 1;
               if (res.reason === 'credential_content_rejected') {
@@ -1921,20 +1974,28 @@ function bindPanelControls() {
           }
         }
 
-        if (abortedBySwitch || myOpSeq !== mdImportOpSeq || capturedGen !== uiSessionGeneration) {
+        if (abortedBySwitch || !isMdImportStillValid()) {
+          reportStaleImportIfLatest();
           return;
         }
 
         renderMarkdownDocsListUI();
+        const oversizedNotice =
+          oversizedChunkTotal > 0
+            ? `检测到 ${oversizedChunkTotal} 个分块超过当前主注入预算（${oversizedBudgetRef} Token），建议用 ## 二级标题分段以便按需召回。`
+            : '';
         if (statusEl) {
           if (importedCount > 0 && rejectedCount === 0) {
-            statusEl.textContent = `成功导入 ${importedCount} 个文档。`;
+            statusEl.textContent = oversizedNotice
+              ? `成功导入 ${importedCount} 个文档。${oversizedNotice}`
+              : `成功导入 ${importedCount} 个文档。`;
           } else if (importedCount > 0 && rejectedCount > 0) {
             const credNote =
               credentialRejectedCount > 0
                 ? `（含 ${credentialRejectedCount} 个凭证/私钥文件已拒绝）`
                 : '';
-            statusEl.textContent = `成功导入 ${importedCount} 个，拒绝 ${rejectedCount} 个不合规文件${credNote}。`;
+            const baseText = `成功导入 ${importedCount} 个，拒绝 ${rejectedCount} 个不合规文件${credNote}。`;
+            statusEl.textContent = oversizedNotice ? `${baseText}${oversizedNotice}` : baseText;
           } else if (credentialRejectedCount > 0) {
             statusEl.textContent =
               '已拒绝导入：检测到服务账号 JSON 或私钥内容（请移步 Vertex AI 凭证入口）。';
@@ -1946,6 +2007,9 @@ function bindPanelControls() {
         }
         if (credentialRejectedCount > 0) {
           notifyToast('warning', '设定文档入口已拒绝服务账号 JSON / 私钥文件，未写入任何数据。');
+        }
+        if (oversizedNotice) {
+          notifyToast('info', oversizedNotice);
         }
       } finally {
         mdFileInput.value = '';
@@ -1969,6 +2033,7 @@ function bindPanelControls() {
       }
 
       const myOpSeq = ++mdImportOpSeq;
+      const myStartSeq = ++mdImportStartSeq;
       const capturedGen = uiSessionGeneration;
       const capturedCtx = getHostContext();
       const capturedAccount = getHostAccountScope(capturedCtx);
@@ -1978,6 +2043,9 @@ function bindPanelControls() {
 
       const isPasteStillValid = () => {
         if (myOpSeq !== mdImportOpSeq || capturedGen !== uiSessionGeneration) {
+          return false;
+        }
+        if (getSelectedImportScope() !== targetScope) {
           return false;
         }
         const liveCtx = getHostContext();
@@ -2009,14 +2077,25 @@ function bindPanelControls() {
           },
           getHostContext,
         );
-        if (!isPasteStillValid()) {
+        if (!isPasteStillValid() || (!res.ok && res.reason === 'import_aborted_stale')) {
+          if (capturedGen === uiSessionGeneration && myStartSeq === mdImportStartSeq && statusEl) {
+            statusEl.textContent =
+              getSelectedImportScope() !== targetScope
+                ? '导入期间绑定范围已变更，已取消本次旧范围导入，请确认范围后重新导入。'
+                : '导入期间会话或账号状态已变更，已取消本次导入。';
+          }
           return;
         }
         if (res.ok) {
           if (nameEl) nameEl.value = '';
           if (contentEl) contentEl.value = '';
+          const oversizedHint = res.oversizedChunkHint || '';
           if (statusEl) {
-            statusEl.textContent = `已保存「${res.meta.name}」（拆分为 ${res.meta.chunkCount} 条词条）。`;
+            const baseText = `已保存「${res.meta.name}」（拆分为 ${res.meta.chunkCount} 条词条）。`;
+            statusEl.textContent = oversizedHint ? `${baseText}${oversizedHint}` : baseText;
+          }
+          if (oversizedHint) {
+            notifyToast('info', oversizedHint);
           }
           renderMarkdownDocsListUI();
         } else {
@@ -2037,7 +2116,7 @@ function bindPanelControls() {
     });
   }
 
-  // 在线查看 / 编辑面板按钮绑定 (v1.6.1 §2.1)
+  // 在线查看 / 编辑面板按钮绑定 (v1.6.1 §2.1 / v1.6.2 §2.3)
   const editorCloseBtn = queryPanelEl('st_sr_md_editor_close_btn');
   if (editorCloseBtn) {
     editorCloseBtn.addEventListener('click', () => {
@@ -2070,15 +2149,28 @@ function bindPanelControls() {
 
       const docId = editingDocState.docId;
       const nextName = nameInput?.value?.trim() || '';
-      const rawScopeChoice = scopeSelect?.value || 'global';
+      const rawScopeChoice = scopeSelect ? scopeSelect.value : '';
       const nextRawText = contentArea?.value ?? '';
+
+      const isExplicitValidScope =
+        rawScopeChoice === 'character' ||
+        rawScopeChoice === 'chat' ||
+        rawScopeChoice === 'global';
+
+      // v1.6.2 §2.3：待重绑文档必须由用户显式选择有效绑定范围，禁止仅改标题即自动认领
+      if (editingDocState.needsRebind && !isExplicitValidScope) {
+        const msg = '请先显式选择绑定范围（当前角色 / 当前聊天 / 全局）后再保存重绑。';
+        if (feedbackEl) feedbackEl.textContent = msg;
+        notifyToast('warning', msg);
+        return;
+      }
 
       /** @type {{ name?: string; rawText: string; scope?: 'chat' | 'character' | 'global'; rebindToCurrent?: boolean }} */
       const patch = {
         name: nextName || undefined,
         rawText: nextRawText,
       };
-      if (rawScopeChoice === 'character' || rawScopeChoice === 'chat' || rawScopeChoice === 'global') {
+      if (isExplicitValidScope) {
         patch.scope = rawScopeChoice;
         // 仅当文档为待重绑且用户明确选择并点击保存，或原本归属其他作用域/显式切换作用域时绑定至当前会话/角色
         patch.rebindToCurrent =
@@ -2102,8 +2194,13 @@ function bindPanelControls() {
         }
         closeMarkdownDocEditorUI();
         renderMarkdownDocsListUI();
+        const oversizedHint = res.oversizedChunkHint || '';
         if (statusEl) {
-          statusEl.textContent = `已保存修改「${res.meta.name}」（版本 ${res.meta.version} · ${res.meta.chunkCount} 条词条）。`;
+          const baseText = `已保存修改「${res.meta.name}」（版本 ${res.meta.version} · ${res.meta.chunkCount} 条词条）。`;
+          statusEl.textContent = oversizedHint ? `${baseText}${oversizedHint}` : baseText;
+        }
+        if (oversizedHint) {
+          notifyToast('info', oversizedHint);
         }
       } catch {
         if (feedbackEl) feedbackEl.textContent = '保存修改时发生持久化错误。';

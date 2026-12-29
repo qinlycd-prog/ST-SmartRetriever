@@ -114,8 +114,34 @@ export function sanitizeTriggerKeyword(rawKey) {
     .trim();
 }
 
+const EXACT_DEDUP_LONG_CONTENT_MIN_CHARS = 20;
+
 /**
- * 本地回表并按主注入预算与双轨注入模式拼装最终提示词 (§4.4, §4.6 & v1.6.1 §2.2 / §2.3)
+ * 轻量空白规整：统一换行符、去除首尾空白并折叠连续空白（不改写原文语义）
+ * @param {string} raw
+ * @returns {string}
+ */
+function normalizeForExactDedup(raw) {
+  if (typeof raw !== 'string') return '';
+  return raw.replace(/\r\n?/g, '\n').trim().replace(/\s+/g, ' ');
+}
+
+/**
+ * 检查已见来源集合中是否包含与当前来源不同的其他来源
+ * @param {Set<string> | undefined} seenSources
+ * @param {string} currentSource
+ * @returns {boolean}
+ */
+function hasDifferentSource(seenSources, currentSource) {
+  if (!seenSources || seenSources.size === 0) return false;
+  for (const s of seenSources) {
+    if (s !== currentSource) return true;
+  }
+  return false;
+}
+
+/**
+ * 本地回表并按主注入预算与双轨注入模式拼装最终提示词 (§4.4, §4.6, v1.6.1 §2.2/§2.3 & v1.6.2 §2.2)
  *
  * @param {{
  *   summary: string;
@@ -139,6 +165,7 @@ export function sanitizeTriggerKeyword(rawKey) {
  *   nativeFallbackCount: number;
  *   includedTitles: ReadonlyArray<string>;
  *   includedCount: number;
+ *   duplicateMergedCount: number;
  *   droppedByBudgetCount: number;
  *   summaryIncluded: boolean;
  *   estimatedTokens: number;
@@ -169,7 +196,7 @@ export function buildRetrievedContextPrompt(params) {
     snapshotMap.set(e.sourceKey, e);
   }
 
-  /** @type {Array<{ title: string; content: string }>} */
+  /** @type {Array<{ title: string; content: string; source: 'lorebook' | 'markdown' }>} */
   const directEntries = [];
   /** @type {string[]} */
   const nativeTriggeredTitles = [];
@@ -237,6 +264,7 @@ export function buildRetrievedContextPrompt(params) {
     directEntries.push({
       title: titleGuard.text,
       content: contentGuard.text,
+      source: found.source === 'markdown' ? 'markdown' : 'lorebook',
     });
   }
 
@@ -252,6 +280,7 @@ export function buildRetrievedContextPrompt(params) {
       nativeFallbackCount: 0,
       includedTitles: Object.freeze([]),
       includedCount: 0,
+      duplicateMergedCount: 0,
       droppedByBudgetCount: 0,
       summaryIncluded: false,
       estimatedTokens: 0,
@@ -262,13 +291,58 @@ export function buildRetrievedContextPrompt(params) {
   const triggerPrompt =
     triggerKeys.length > 0 ? `<!-- st-sr-triggers: ${triggerKeys.join(', ')} -->` : '';
 
+  // 1.5 跨来源确定性精确去重 (v1.6.2 §2.2)：
+  // 在装入主注入预算前，按相关性顺序保留靠前条目，跳过跨来源（世界书 vs 外挂 Markdown 文档）完全重复项，避免挤占预算
+  /** @type {Array<{ title: string; content: string; source: 'lorebook' | 'markdown' }>} */
+  const dedupedDirectEntries = [];
+  /** @type {Map<string, Set<string>>} */
+  const seenLongContentSources = new Map();
+  /** @type {Map<string, Set<string>>} */
+  const seenShortPairSources = new Map();
+  let duplicateMergedCount = 0;
+
+  for (const entry of directEntries) {
+    const normContent = normalizeForExactDedup(entry.content);
+    const contentCharLen = countUnicodeChars(normContent);
+
+    if (contentCharLen >= EXACT_DEDUP_LONG_CONTENT_MIN_CHARS) {
+      const existingSources = seenLongContentSources.get(normContent);
+      if (hasDifferentSource(existingSources, entry.source)) {
+        duplicateMergedCount += 1;
+        notes.push('duplicate_cross_source_merged');
+        continue;
+      }
+      if (existingSources) {
+        existingSources.add(entry.source);
+      } else {
+        seenLongContentSources.set(normContent, new Set([entry.source]));
+      }
+    } else if (contentCharLen > 0) {
+      const normTitle = normalizeForExactDedup(entry.title);
+      const shortKey = `${normTitle}\u0000${normContent}`;
+      const existingSources = seenShortPairSources.get(shortKey);
+      if (hasDifferentSource(existingSources, entry.source)) {
+        duplicateMergedCount += 1;
+        notes.push('duplicate_cross_source_merged');
+        continue;
+      }
+      if (existingSources) {
+        existingSources.add(entry.source);
+      } else {
+        seenShortPairSources.set(shortKey, new Set([entry.source]));
+      }
+    }
+
+    dedupedDirectEntries.push(entry);
+  }
+
   // 2. 证据优先预算分配 (v1.6.1 §2.3)：按相关性逐条尝试加入完整原文，单条超限仅跳过该条并继续检查后续独立短证据
-  const hadDirectEntries = directEntries.length > 0;
+  const hadDirectEntries = dedupedDirectEntries.length > 0;
   /** @type {Array<{ title: string; content: string }>} */
   const keptDirectEntries = [];
   let droppedByBudgetCount = 0;
 
-  for (const entry of directEntries) {
+  for (const entry of dedupedDirectEntries) {
     const candidateList = [...keptDirectEntries, entry];
     const candidateBlock = renderRetrievedContextBlock('', candidateList);
     if (estimateTokensConservative(candidateBlock) <= budget) {
@@ -294,6 +368,7 @@ export function buildRetrievedContextPrompt(params) {
         nativeFallbackCount,
         includedTitles: Object.freeze([]),
         includedCount: 0,
+        duplicateMergedCount,
         droppedByBudgetCount,
         summaryIncluded: false,
         estimatedTokens: 0,
@@ -347,6 +422,7 @@ export function buildRetrievedContextPrompt(params) {
       nativeFallbackCount,
       includedTitles: Object.freeze([]),
       includedCount: 0,
+      duplicateMergedCount,
       droppedByBudgetCount,
       summaryIncluded: false,
       estimatedTokens: 0,
@@ -378,6 +454,7 @@ export function buildRetrievedContextPrompt(params) {
     nativeFallbackCount,
     includedTitles: Object.freeze(includedTitles),
     includedCount: nativeTriggeredCount + keptDirectEntries.length,
+    duplicateMergedCount,
     droppedByBudgetCount,
     summaryIncluded: Boolean(activeSummary && finalPrompt),
     estimatedTokens,

@@ -392,9 +392,10 @@ export async function detectNativeLorebookOverlaps(selectedBooks, ctx = getHostC
 }
 
 /**
- * 提取当前会话中用于世界书限制条件比对的严格身份集合 (v1.5.1 P0-01)
- * - 角色：严格基于 activeChar.avatar 文件名及其去扩展名主干，绝不用角色显示名替代
- * - 标签：严格使用宿主 tagMap 中的原始标签 ID，不替换为显示名
+ * 提取当前会话中用于世界书限制条件比对的严格身份集合 (v1.5.1 P0-01 / v1.6.2 §2.1)
+ * - 角色：严格对齐宿主 getCharaFilename() 语义，仅基于 activeChar.avatar 去扩展名主干（如 Alice.png -> Alice），
+ *   禁止将带扩展名头像文件名（Alice.png）与角色标识（Alice）等价放行，也绝不用角色显示名替代
+ * - 标签：严格使用宿主 tagMap[characterAvatar] 中的原始标签 ID，不替换为显示名
  * - 人设：严格使用人设头像 ID（userAvatar / persona_selected），不用显示名替代
  *
  * @param {any} [ctx]
@@ -423,11 +424,8 @@ export function getActiveFilterIdentities(ctx = getHostContext()) {
       : '';
   const characterStem = characterAvatar ? stripAvatarExtension(characterAvatar) : '';
 
-  if (characterAvatar) {
-    characterFileTokens.add(characterAvatar);
-    if (characterStem) {
-      characterFileTokens.add(characterStem);
-    }
+  if (characterStem) {
+    characterFileTokens.add(characterStem);
   }
 
   // 解析角色标签 ID（严格使用 tagMap 中的原始标签 ID，绝不替换为显示名）
