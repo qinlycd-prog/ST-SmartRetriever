@@ -1285,3 +1285,153 @@
   word-break: break-word;
   overflow-wrap: anywhere;
 }
+
+/* ==================== v2.0 Batch 1A 前尘记忆管理与内联卡片样式 ==================== */
+.st-sr-ic-source-tag[data-source='memory'] {
+  border-color: rgba(168, 85, 247, 0.55);
+  background: rgba(168, 85, 247, 0.16);
+}
+
+.st-sr-ic-mode-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 5px;
+  border-radius: 4px;
+  font-size: 0.74em;
+  line-height: 1.3;
+  border: 1px solid var(--SmartThemeBorderColor, rgba(128, 138, 156, 0.34));
+  background: rgba(128, 138, 156, 0.12);
+  white-space: nowrap;
+}
+
+.st-sr-ic-degrade-note {
+  padding: 4px 7px;
+  border-radius: 5px;
+  border: 1px solid rgba(168, 85, 247, 0.42);
+  background: rgba(168, 85, 247, 0.1);
+  font-size: 0.79em;
+  line-height: 1.4;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+}
+
+.st-sr-mem-workspace {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+
+.st-sr-mem-status-box {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 7px 9px;
+  border-radius: 6px;
+  border: 1px solid var(--SmartThemeBorderColor, rgba(128, 138, 156, 0.28));
+  background: rgba(128, 138, 156, 0.08);
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+
+.st-sr-mem-kv {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 2px 8px;
+  font-size: 0.82em;
+  min-width: 0;
+}
+
+.st-sr-mem-kv .st-sr-kv-val {
+  word-break: break-all;
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+
+.st-sr-mem-btn-align {
+  justify-content: flex-end;
+}
+
+.st-sr-mem-draft-box {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 8px 9px;
+  border-radius: 6px;
+  border: 1px dashed var(--SmartThemeBorderColor, rgba(168, 85, 247, 0.48));
+  background: rgba(168, 85, 247, 0.06);
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+
+.st-sr-mem-draft-box[hidden] {
+  display: none;
+}
+
+.st-sr-mem-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+
+.st-sr-mem-entries-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.st-sr-mem-entry-item {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--SmartThemeBorderColor, rgba(128, 138, 156, 0.28));
+  background: rgba(128, 138, 156, 0.07);
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+
+.st-sr-mem-entry-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 6px;
+  min-width: 0;
+}
+
+.st-sr-mem-entry-title {
+  font-size: 0.84em;
+  font-weight: 600;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+
+.st-sr-mem-entry-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 6px;
+  align-items: center;
+  font-size: 0.76em;
+  opacity: 0.85;
+}
+
+.st-sr-mem-entry-preview {
+  font-size: 0.8em;
+  opacity: 0.86;
+  line-height: 1.4;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+}

@@ -1448,3 +1448,337 @@ export function inspectAndExtractTurn(rawChat, type, ctx, historyFloors = 3) {
     }),
   };
 }
+
+/**
+ * 构建用于展示书名（绝不承担归属身份）的安全角色短名
+ * @param {string} rawName
+ * @returns {string}
+ */
+function sanitizeDisplayShortName(rawName) {
+  const cleaned = String(rawName || '')
+    .replace(/[\r\n\t/\\:*?"<>|]+/g, ' ')
+    .replace(/\s+/g, '')
+    .trim();
+  if (!cleaned) return 'Chat';
+  const chars = Array.from(cleaned);
+  return chars.slice(0, 12).join('');
+}
+
+/**
+ * 提取当前会话的完整前尘记忆空间身份上下文 (v2.0 Batch 1A §2.1)
+ * - 完整保留 fullChatId，绝不截断（避免 Margaret - 2026-01-01 与 02 碰撞）
+ * - 提取 branchId（显式分支标识或父聊天关联），分支默认独立空间
+ * - 账号未确认或无法获取完整会话标识时，canBind 返回 false（保守拒绝自动建书与写入）
+ *
+ * @param {any} [ctx]
+ * @returns {{
+ *   accountConfirmed: boolean;
+ *   accountScopeKey: string;
+ *   charScopeKey: string;
+ *   charDisplayShort: string;
+ *   fullChatId: string;
+ *   branchId: string;
+ *   parentChatId: string;
+ *   chatMetaSpaceId: string;
+ *   isGroup: boolean;
+ *   canBind: boolean;
+ * }}
+ */
+export function getMemorySpaceIdentityContext(ctx = getHostContext()) {
+  const accountScope = getHostAccountScope(ctx);
+  const session = getSessionIdentity(ctx);
+  const identities = getActiveFilterIdentities(ctx);
+  const isGroup = Boolean(session.isGroup);
+
+  const charScopeKey = isGroup
+    ? typeof session.groupId === 'string' && session.groupId.trim()
+      ? `group:${session.groupId.trim()}`
+      : ''
+    : identities.characterStem
+      ? identities.characterStem.trim()
+      : '';
+
+  let rawDisplayName = '';
+  if (!isGroup && Array.isArray(ctx?.characters)) {
+    const ch = ctx.characters[ctx?.characterId];
+    if (ch && typeof ch.name === 'string' && ch.name.trim()) {
+      rawDisplayName = ch.name.trim();
+    }
+  }
+  if (!rawDisplayName && typeof ctx?.name2 === 'string' && ctx.name2.trim()) {
+    rawDisplayName = ctx.name2.trim();
+  }
+  const charDisplayShort = sanitizeDisplayShortName(rawDisplayName || charScopeKey || 'Chat');
+
+  const fullChatId = typeof session.chatId === 'string' ? session.chatId.trim() : '';
+  const chatMeta =
+    ctx?.chatMetadata && typeof ctx.chatMetadata === 'object' ? ctx.chatMetadata : {};
+  const explicitBranch =
+    typeof chatMeta.branch_id === 'string'
+      ? chatMeta.branch_id.trim()
+      : typeof chatMeta.branchId === 'string'
+        ? chatMeta.branchId.trim()
+        : typeof chatMeta.st_sr_branch_id === 'string'
+          ? chatMeta.st_sr_branch_id.trim()
+          : '';
+  const parentChatId =
+    typeof chatMeta.main_chat === 'string'
+      ? chatMeta.main_chat.trim()
+      : typeof chatMeta.parent_chat === 'string'
+        ? chatMeta.parent_chat.trim()
+        : '';
+  const branchId = explicitBranch || (parentChatId && parentChatId !== fullChatId ? `br:${parentChatId}` : '');
+  const chatMetaSpaceId =
+    typeof chatMeta.st_sr_memory_space_id === 'string'
+      ? chatMeta.st_sr_memory_space_id.trim()
+      : '';
+
+  const canBind = Boolean(accountScope.confirmed && charScopeKey && fullChatId);
+
+  return {
+    accountConfirmed: Boolean(accountScope.confirmed),
+    accountScopeKey: accountScope.confirmed ? accountScope.handle : '',
+    charScopeKey,
+    charDisplayShort,
+    fullChatId,
+    branchId,
+    parentChatId,
+    chatMetaSpaceId,
+    isGroup,
+    canBind,
+  };
+}
+
+/**
+ * 构造同源宿主世界书 API 请求头（含 CSRF 令牌）
+ * @param {any} ctx
+ * @returns {Record<string, string>}
+ */
+function buildHostWorldInfoHeaders(ctx) {
+  /** @type {Record<string, string>} */
+  const headers = { 'Content-Type': 'application/json' };
+  try {
+    if (typeof ctx?.getRequestHeaders === 'function') {
+      const hostHeaders = ctx.getRequestHeaders();
+      if (hostHeaders && typeof hostHeaders === 'object') {
+        for (const [k, v] of Object.entries(hostHeaders)) {
+          if (typeof v === 'string') {
+            headers[k] = v;
+          }
+        }
+      }
+    }
+  } catch {
+    // 忽略请求头获取异常
+  }
+  return headers;
+}
+
+/**
+ * 判断当前是否可通过同源 HTTP 世界书 API 直连持久化层
+ * @param {any} ctx
+ * @returns {boolean}
+ */
+function canUseSameOriginWorldInfoHttpApi(ctx) {
+  if (typeof fetch !== 'function') return false;
+  if (ctx?.useHttpWorldInfoApi === false) return false;
+  if (ctx?.useHttpWorldInfoApi === true) return true;
+  if (typeof ctx?.getRequestHeaders === 'function') return true;
+  const proto = typeof globalThis.location?.protocol === 'string' ? globalThis.location.protocol : '';
+  return proto === 'http:' || proto === 'https:';
+}
+
+/**
+ * 读取独立于前端工作缓存的宿主世界书持久化视图 (v2.0 Batch 1A §2.2)
+ * - 绝不把普通 loadWorldInfo() 前端工作缓存误判为已落盘成功（防 HTTP 500 假成功 V33）
+ * - 优先使用显式持久化读取接口、TauriTavern 桥接或同源 POST /api/worldinfo/get
+ *
+ * @param {string} bookName
+ * @param {{ ctx?: any; signal?: AbortSignal }} [options]
+ * @returns {Promise<(
+ *   | { ok: true; found: boolean; data: { entries: Record<string, any> } | null; source: string }
+ *   | { ok: false; reason: string; httpStatus?: number | null; data: null }
+ * )>}
+ */
+export async function readHostLorebookPersistent(bookName, options = {}) {
+  const target = typeof bookName === 'string' ? bookName.trim() : '';
+  if (!target) {
+    return { ok: false, reason: 'invalid_book_name', data: null };
+  }
+  const ctx = options.ctx ?? getHostContext();
+
+  // 1. 宿主或测试夹具提供的显式独立持久化读取器
+  const explicitReader =
+    typeof ctx?.readWorldInfoPersistent === 'function'
+      ? ctx.readWorldInfoPersistent
+      : typeof ctx?.loadWorldInfoPersistent === 'function'
+        ? ctx.loadWorldInfoPersistent
+        : null;
+  if (explicitReader) {
+    try {
+      const res = await explicitReader.call(ctx, target);
+      if (res === null || res === undefined) {
+        return { ok: true, found: false, data: null, source: 'ctx_persistent' };
+      }
+      if (typeof res === 'object' && res.entries && typeof res.entries === 'object') {
+        return {
+          ok: true,
+          found: true,
+          data: JSON.parse(JSON.stringify(res)),
+          source: 'ctx_persistent',
+        };
+      }
+      return { ok: true, found: false, data: null, source: 'ctx_persistent' };
+    } catch {
+      return { ok: false, reason: 'persistent_read_failed', data: null };
+    }
+  }
+
+  // 2. TauriTavern 原生持久化世界书接口（若暴露）
+  const ttWi = /** @type {any} */ (globalThis).__TAURITAVERN__?.api?.worldInfo;
+  if (ttWi && typeof ttWi.get === 'function') {
+    try {
+      const res = await ttWi.get(target);
+      if (!res || typeof res !== 'object' || !res.entries || typeof res.entries !== 'object') {
+        return { ok: true, found: false, data: null, source: 'tt_api' };
+      }
+      return {
+        ok: true,
+        found: true,
+        data: JSON.parse(JSON.stringify(res)),
+        source: 'tt_api',
+      };
+    } catch {
+      return { ok: false, reason: 'tt_persistent_read_failed', data: null };
+    }
+  }
+
+  // 3. 标准 ST / TT 同源持久化接口 POST /api/worldinfo/get（彻底绕过前端 loadWorldInfo 内存缓存）
+  if (canUseSameOriginWorldInfoHttpApi(ctx)) {
+    try {
+      const resp = await fetch('/api/worldinfo/get', {
+        method: 'POST',
+        headers: buildHostWorldInfoHeaders(ctx),
+        body: JSON.stringify({ name: target }),
+        signal: options.signal,
+      });
+      if (resp.status === 404) {
+        return { ok: true, found: false, data: null, source: 'http_worldinfo_get' };
+      }
+      if (!resp.ok) {
+        return {
+          ok: false,
+          reason: `http_${resp.status}`,
+          httpStatus: resp.status,
+          data: null,
+        };
+      }
+      const parsed = await resp.json().catch(() => null);
+      if (!parsed || typeof parsed !== 'object' || !parsed.entries || typeof parsed.entries !== 'object') {
+        return { ok: true, found: false, data: null, source: 'http_worldinfo_get' };
+      }
+      return {
+        ok: true,
+        found: true,
+        data: parsed,
+        source: 'http_worldinfo_get',
+      };
+    } catch {
+      return { ok: false, reason: 'persistent_http_network_error', data: null };
+    }
+  }
+
+  return { ok: false, reason: 'persistent_verifier_unavailable', data: null };
+}
+
+/**
+ * 安全写入专属记忆世界书（防 ST 另书延迟保存踩踏 + 如实返回 HTTP 错误，v2.0 Batch 1A §2.2）
+ * - 优先走直连写入接口（ctx.saveWorldInfoDirect / TT bridge / POST /api/worldinfo/edit），
+ *   绝不触发或取消宿主前端对「另一本世界书」尚未落盘的全局延迟保存计时器！
+ * - 仅在无直连接口时回退 ctx.saveWorldInfo(name, data, false)，绝不传 immediately = true 踩踏他书计时器。
+ * - 调用方必须紧随其后执行 readHostLorebookPersistent() 独立核验，严禁仅凭本函数返回 ok=true 判落盘成功。
+ *
+ * @param {string} bookName
+ * @param {{ entries: Record<string, any> }} bookData
+ * @param {{ ctx?: any; signal?: AbortSignal; refreshList?: boolean }} [options]
+ * @returns {Promise<{ ok: boolean; httpStatus?: number | null; reason?: string; method: string }>}
+ */
+export async function saveHostLorebookSafe(bookName, bookData, options = {}) {
+  const target = typeof bookName === 'string' ? bookName.trim() : '';
+  if (!target || !bookData || typeof bookData !== 'object' || !bookData.entries) {
+    return { ok: false, reason: 'invalid_save_payload', method: 'none' };
+  }
+  const ctx = options.ctx ?? getHostContext();
+  const payloadCopy = JSON.parse(JSON.stringify(bookData));
+
+  // 1. 宿主/测试夹具提供的隔离直写接口（不触碰全局防抖计时器）
+  if (typeof ctx?.saveWorldInfoDirect === 'function') {
+    try {
+      const res = await ctx.saveWorldInfoDirect(target, payloadCopy);
+      if (res && typeof res === 'object' && res.ok === false) {
+        return {
+          ok: false,
+          httpStatus: typeof res.status === 'number' ? res.status : null,
+          reason: typeof res.reason === 'string' ? res.reason : 'direct_save_rejected',
+          method: 'ctx_direct',
+        };
+      }
+      return { ok: true, httpStatus: 200, method: 'ctx_direct' };
+    } catch {
+      return { ok: false, reason: 'ctx_direct_save_threw', method: 'ctx_direct' };
+    }
+  }
+
+  // 2. TauriTavern 原生持久化保存接口（若暴露）
+  const ttWi = /** @type {any} */ (globalThis).__TAURITAVERN__?.api?.worldInfo;
+  if (ttWi && typeof ttWi.save === 'function') {
+    try {
+      await ttWi.save(target, payloadCopy);
+      return { ok: true, httpStatus: 200, method: 'tt_api' };
+    } catch {
+      return { ok: false, reason: 'tt_save_failed', method: 'tt_api' };
+    }
+  }
+
+  // 3. 标准 ST / TT 同源持久化接口 POST /api/worldinfo/edit（不触碰前端 saveWorldInfoTimer 防踩踏！）
+  if (canUseSameOriginWorldInfoHttpApi(ctx)) {
+    try {
+      const resp = await fetch('/api/worldinfo/edit', {
+        method: 'POST',
+        headers: buildHostWorldInfoHeaders(ctx),
+        body: JSON.stringify({ name: target, data: payloadCopy }),
+        signal: options.signal,
+      });
+      if (!resp.ok) {
+        return {
+          ok: false,
+          httpStatus: resp.status,
+          reason: `http_${resp.status}`,
+          method: 'http_worldinfo_edit',
+        };
+      }
+      if (options.refreshList && typeof ctx?.updateWorldInfoList === 'function') {
+        try {
+          await ctx.updateWorldInfoList();
+        } catch {
+          // 列表刷新异常不影响已落盘数据
+        }
+      }
+      return { ok: true, httpStatus: resp.status, method: 'http_worldinfo_edit' };
+    } catch {
+      return { ok: false, reason: 'http_save_network_error', method: 'http_worldinfo_edit' };
+    }
+  }
+
+  // 4. 兜底：若仅提供 ctx.saveWorldInfo，严禁传 immediately=true（防 ST 取消另书延迟计时器）
+  if (typeof ctx?.saveWorldInfo === 'function') {
+    try {
+      await ctx.saveWorldInfo(target, payloadCopy, false);
+      return { ok: true, httpStatus: null, method: 'ctx_save_non_immediate' };
+    } catch {
+      return { ok: false, reason: 'ctx_save_failed', method: 'ctx_save_non_immediate' };
+    }
+  }
+
+  return { ok: false, reason: 'host_save_api_unavailable', method: 'none' };
+}

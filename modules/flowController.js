@@ -62,6 +62,13 @@ import {
 import { createFullContextStrategyA } from './strategies/fullContextA.js';
 import { createFuzzySearchStrategyB } from './strategies/fuzzySearchB.js';
 import { createVectorHybridStrategyC } from './strategies/vectorHybridC.js';
+import {
+  handleLiveChatMutationForMemory,
+  registerForegroundBusyChecker,
+} from './memoryManager.js';
+
+let inFlightForegroundCount = 0;
+registerForegroundBusyChecker(() => inFlightForegroundCount > 0);
 
 const MAX_DEBUG_HISTORY = 12;
 const RETRIEVAL_CACHE_TTL_MS = 15 * 60 * 1000; // 15 分钟 TTL（不低于 10 分钟，单会话短时阅读后重生成可稳定复用）
@@ -142,11 +149,14 @@ const lifecycleUnsubscribers = [];
  *   constantIncludedCount: number;
  *   constantTokens: number;
  *   dynamicTokens: number;
+ *   memoryIncludedCount: number;
+ *   memoryTokens: number;
  *   constantLargeWarning: boolean;
+ *   auxDegradation: import('./strategies/baseStrategy.js').AuxDegradationInfo | null;
  *   yieldedDualBoundBooks: ReadonlyArray<{ book: string; scopes: ReadonlyArray<string>; label: string }>;
  *   hostBindingVerified: boolean;
  *   unverifiedPassthroughPausedBooks: ReadonlyArray<string>;
- *   memories: ReadonlyArray<any>;
+ *   memories: ReadonlyArray<import('./promptBuilder.js').IncludedCardEntry>;
  *   errorInfo: StructuredErrorInfo | null;
  * }} InlineCardSnapshot
  */
@@ -793,7 +803,10 @@ function createInitialDebugState() {
     constantIncludedCount: 0,
     constantTokens: 0,
     dynamicTokens: 0,
+    memoryIncludedCount: 0,
+    memoryTokens: 0,
     constantLargeWarning: false,
+    auxDegradation: /** @type {import('./strategies/baseStrategy.js').AuxDegradationInfo | null} */ (null),
     yieldedDualBoundBooks: /** @type {ReadonlyArray<{ book: string; scopes: ReadonlyArray<string>; label: string }>} */ (Object.freeze([])),
     hostBindingVerified: true,
     unverifiedPassthroughPausedBooks: /** @type {ReadonlyArray<string>} */ (Object.freeze([])),
@@ -1068,6 +1081,9 @@ function commitSanitizedDebugStateSync(update) {
         })
       : '';
   const errorInfo = update.errorInfo ?? null;
+  const memoryIncludedCount = Math.max(0, Number(update.memoryIncludedCount) || 0);
+  const memoryTokens = Math.max(0, Number(update.memoryTokens) || 0);
+  const auxDegradation = update.auxDegradation ?? null;
 
   const logEntry = Object.freeze({
     seq: update.seq,
@@ -1092,7 +1108,10 @@ function commitSanitizedDebugStateSync(update) {
     constantIncludedCount,
     constantTokens,
     dynamicTokens,
+    memoryIncludedCount,
+    memoryTokens,
     constantLargeWarning,
+    auxDegradedDroppedMemory: auxDegradation?.degraded ? auxDegradation.droppedMemoryCount : 0,
     yieldedDualBoundCount: yieldedDualBoundBooks.length,
     hostBindingVerified,
     summaryStatus,
@@ -1133,7 +1152,10 @@ function commitSanitizedDebugStateSync(update) {
     constantIncludedCount,
     constantTokens,
     dynamicTokens,
+    memoryIncludedCount,
+    memoryTokens,
     constantLargeWarning,
+    auxDegradation,
     yieldedDualBoundBooks,
     hostBindingVerified,
     unverifiedPassthroughPausedBooks,
@@ -1687,15 +1709,17 @@ export function bindFlowLifecycleHandlers() {
         clearPreview: true,
         clearCache: true,
       });
+      void handleLiveChatMutationForMemory(getHostContext(), 'chat_changed');
     };
 
     const onMessageEdited = (editedPayload) => {
-      // P1-04 (用例 20) & v1.6.5 §1.3：编辑消息时同步清除对应楼层旧折叠卡并使旧任务与缓存失效
+      // P1-04 (用例 20) & v1.6.5 §1.3 & v2.0 Batch 1A (V37)：编辑消息时同步清除对应楼层旧折叠卡、隔离失效前尘纪要并使旧任务与缓存失效
       handleInlineCardMessageEdited(editedPayload);
       invalidateAllInFlightAndClearKey('message_edited', {
         clearPreview: false,
         clearCache: true,
       });
+      void handleLiveChatMutationForMemory(getHostContext(), 'message_edited');
     };
 
     const onWorldInfoUpdated = (/** @type {any} */ bookName) => {
@@ -1745,8 +1769,8 @@ export function bindFlowLifecycleHandlers() {
     };
 
     const onMessageDeleted = (deletedPayload) => {
-      // v1.6.5 §1.2：删楼仍须取消在途任务、清理宿主提示键与对应楼层折叠卡，
-      // 但将主缓存转存为短期「待重生成候选快照」，供紧随其后的 ST/TT regenerate 严格复核复用
+      // v1.6.5 §1.2 & v2.0 Batch 1A (V37)：删楼仍须取消在途任务、清理宿主提示键与对应楼层折叠卡，
+      // 立即核查隔离来源失效的前尘纪要，并将主缓存转存为短期「待重生成候选快照」
       handleInlineCardMessageDeleted(deletedPayload);
       if (activeTaskGuard || activeInjection) {
         invalidateAllInFlightAndClearKey('message_deleted', {
@@ -1755,6 +1779,7 @@ export function bindFlowLifecycleHandlers() {
         });
       }
       stashRetrievalCacheForPendingRegen();
+      void handleLiveChatMutationForMemory(getHostContext(), 'message_deleted');
     };
 
     if (eventTypes.CHAT_COMPLETION_PROMPT_READY) {
@@ -1922,7 +1947,11 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
    *   constantIncludedCount?: number;
    *   constantTokens?: number;
    *   dynamicTokens?: number;
+   *   memoryIncludedCount?: number;
+   *   memoryTokens?: number;
    *   constantLargeWarning?: boolean;
+   *   auxDegradation?: import('./strategies/baseStrategy.js').AuxDegradationInfo | null;
+   *   memories?: ReadonlyArray<import('./promptBuilder.js').IncludedCardEntry>;
    *   yieldedDualBoundBooks?: ReadonlyArray<{ book: string; scopes: ReadonlyArray<string>; label: string }>;
    *   hostBindingVerified?: boolean;
    *   unverifiedPassthroughPausedBooks?: ReadonlyArray<string>;
@@ -1948,6 +1977,9 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
       payload.dynamicTokens !== undefined
         ? Math.max(0, Number(payload.dynamicTokens) || 0)
         : Math.max(0, safeDirectTokens - safeConstTokens);
+    const safeMemEntries = Array.isArray(payload.memories)
+      ? payload.memories
+      : EMPTY_CARD_MEMORIES;
     upsertInlineCardSnapshot({
       seq: mySeq,
       chatId: sessionAtStart.chatId,
@@ -1978,13 +2010,21 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
       constantIncludedCount: Math.max(0, Number(payload.constantIncludedCount) || 0),
       constantTokens: safeConstTokens,
       dynamicTokens: safeDynTokens,
+      memoryIncludedCount: Math.max(
+        0,
+        payload.memoryIncludedCount !== undefined
+          ? Number(payload.memoryIncludedCount) || 0
+          : safeMemEntries.length,
+      ),
+      memoryTokens: Math.max(0, Number(payload.memoryTokens) || 0),
       constantLargeWarning: Boolean(payload.constantLargeWarning),
+      auxDegradation: payload.auxDegradation ?? null,
       yieldedDualBoundBooks: Object.freeze([...(payload.yieldedDualBoundBooks || [])]),
       hostBindingVerified: payload.hostBindingVerified !== false,
       unverifiedPassthroughPausedBooks: Object.freeze([
         ...(payload.unverifiedPassthroughPausedBooks || []),
       ]),
-      memories: EMPTY_CARD_MEMORIES,
+      memories: safeMemEntries,
       errorInfo: payload.errorInfo ?? null,
     });
   };
@@ -2425,6 +2465,15 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
 
     const entries = sourceRes.entries;
     const constantEntries = sourceRes.constantEntries ?? Object.freeze([]);
+    const recentMemoryEntries = sourceRes.recentMemoryEntries ?? Object.freeze([]);
+    const memorySpaceSig = sourceRes.memorySpaceSig ?? '';
+    const memoryBookName = sourceRes.memoryBookName ?? '';
+    const memoryBudgetCap = Number(configSnapshot.memoryConfig?.memoryBudgetCap) || 1500;
+    const lorebookBudgetCap = Number(configSnapshot.memoryConfig?.lorebookBudgetCap) || 2500;
+    if (memoryBookName && !dependentBooks.has(memoryBookName)) {
+      /** @type {Set<string>} */ (dependentBooks).add(memoryBookName);
+    }
+
     const skippedRestrictedCount = sourceRes.skippedRestrictedCount ?? 0;
     const activeDocCount = sourceRes.activeDocCount ?? 0;
     const quarantinedDocCount = sourceRes.quarantinedDocCount ?? 0;
@@ -2443,8 +2492,8 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
     loadedUnconfirmedAccountPaused = unconfirmedAccountPaused;
     loadedSkippedRestrictedCount = skippedRestrictedCount;
 
-    // 零绿灯候选且零蓝灯直通：提前收口（不发任何辅助请求）
-    if (entries.length === 0 && constantEntries.length === 0) {
+    // 零绿灯候选、零蓝灯直通且零近期前尘：提前收口（不发任何辅助请求）
+    if (entries.length === 0 && constantEntries.length === 0 && recentMemoryEntries.length === 0) {
       settled = true;
       clearPendingRegenCache();
       const elapsedMs = performance.now() - startedAt;
@@ -2495,8 +2544,8 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
       return;
     }
 
-    // v1.7.0 §2.3.3 (V29)：纯蓝灯直通零请求快路径（有效绿灯候选与独立文档均为 0，仅存在经授权的蓝灯常驻词条）
-    if (entries.length === 0 && constantEntries.length > 0) {
+    // v1.7.0 §2.3.3 (V29) & v2.0 Batch 1A：零辅助请求快路径（有效按需候选为 0，仅存在蓝灯直通或近期衔接前尘纪要）
+    if (entries.length === 0 && (constantEntries.length > 0 || recentMemoryEntries.length > 0)) {
       const { liveBindings, filteredConstants, effectiveYielded } = filterByLiveHostBindingsSync(
         [],
         constantEntries,
@@ -2508,7 +2557,10 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
         ranked: Object.freeze([]),
         entries: Object.freeze([]),
         constantEntries: filteredConstants,
+        recentMemoryEntries,
         mainInjectBudget: Number(configSnapshot.retrieval?.mainInjectBudget) || 3000,
+        lorebookBudgetCap,
+        memoryBudgetCap,
         injectionMode,
         enableSummary: false,
         hostSupportsNone,
@@ -2551,6 +2603,8 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
             constantIncludedCount: 0,
             constantTokens: 0,
             dynamicTokens: 0,
+            memoryIncludedCount: 0,
+            memoryTokens: 0,
             constantLargeWarning: false,
             yieldedDualBoundBooks: effectiveYielded,
             hostBindingVerified: liveBindings.verified && hostBindingVerified,
@@ -2574,6 +2628,8 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
             constantIncludedCount: 0,
             constantTokens: 0,
             dynamicTokens: 0,
+            memoryIncludedCount: 0,
+            memoryTokens: 0,
             constantLargeWarning: false,
             yieldedDualBoundBooks: effectiveYielded,
             hostBindingVerified: liveBindings.verified && hostBindingVerified,
@@ -2601,10 +2657,14 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
         };
 
         const directInjectTokens = estimateTokensConservative(constOnlyBuilt.prompt);
+        const fastReason =
+          constOnlyBuilt.memoryIncludedCount > 0 && constOnlyBuilt.constantIncludedCount === 0
+            ? 'memory_continuity_only'
+            : 'constant_passthrough_only';
         commitSanitizedDebugStateSync({
           seq: mySeq,
           status: 'ok',
-          reason: 'constant_passthrough_only',
+          reason: fastReason,
           inputMode,
           injectionMode,
           activeDocCount,
@@ -2615,6 +2675,8 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
           constantIncludedCount: constOnlyBuilt.constantIncludedCount,
           constantTokens: constOnlyBuilt.constantTokens,
           dynamicTokens: constOnlyBuilt.dynamicTokens,
+          memoryIncludedCount: constOnlyBuilt.memoryIncludedCount,
+          memoryTokens: constOnlyBuilt.memoryTokens,
           constantLargeWarning: constOnlyBuilt.constantLargeWarning,
           yieldedDualBoundBooks: effectiveYielded,
           hostBindingVerified: liveBindings.verified && hostBindingVerified,
@@ -2628,7 +2690,7 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
         });
         publishInlineCard({
           status: 'ok',
-          reason: 'constant_passthrough_only',
+          reason: fastReason,
           fromCache: false,
           elapsedMs,
           injectTokens: directInjectTokens,
@@ -2637,10 +2699,13 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
           summaryStatus: enableSummary ? 'empty_from_model' : 'disabled',
           summaryPreview: '',
           includedEntries: constOnlyBuilt.includedEntries,
+          memories: constOnlyBuilt.memoryEntries,
           skippedEntries: constOnlyBuilt.skippedEntries,
           constantIncludedCount: constOnlyBuilt.constantIncludedCount,
           constantTokens: constOnlyBuilt.constantTokens,
           dynamicTokens: constOnlyBuilt.dynamicTokens,
+          memoryIncludedCount: constOnlyBuilt.memoryIncludedCount,
+          memoryTokens: constOnlyBuilt.memoryTokens,
           constantLargeWarning: constOnlyBuilt.constantLargeWarning,
           yieldedDualBoundBooks: effectiveYielded,
           hostBindingVerified: liveBindings.verified && hostBindingVerified,
@@ -2691,7 +2756,7 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
       return;
     }
 
-    // 阶段 B：计算同轮检索缓存键（含账号、follow_main 完整脱敏路由签名、实际有效书集合、enableSummary、有效提示词及作用域双键）
+    // 阶段 B：计算同轮检索缓存键（含账号、follow_main 完整脱敏路由签名、实际有效书集合、前尘空间签名、enableSummary、有效提示词及作用域双键）
     const liveCtxNow = getHostContext() ?? ctx;
     const accountHandle = getHostAccountHandle(liveCtxNow);
     let followMainRoute = {};
@@ -2709,6 +2774,7 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
     );
     const candidateFingerprint = computeCandidateManifestFingerprint([
       ...constantEntries,
+      ...recentMemoryEntries,
       ...entries,
     ]);
     const retrievalConfigFingerprint = getRetrievalConfigFingerprint(configSnapshot, {
@@ -2716,6 +2782,7 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
       effectiveWorldbooks: selectedBookList,
       passthroughBooks: activePassthroughBooks,
       yieldedDualBoundBooks: yieldedDualBoundBooks.map((y) => y.book),
+      memorySpaceSig,
     });
     const cacheKey = buildRetrievalCacheKey({
       accountHandle,
@@ -2807,6 +2874,7 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
         entries,
         Object.freeze({
           maxEntries: Number(configSnapshot.retrieval?.maxEntries) || 8,
+          maxMemoryEntries: Number(configSnapshot.memoryConfig?.maxOnDemandSummaries ?? 3),
           systemPrompt: effectiveSystemPrompt,
           retrievalInputMode: inputMode,
           indexPreviewChars,
@@ -2981,7 +3049,9 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
         ? 'preview_only_empty_hit'
         : 'empty_from_model';
     const built =
-      resolvedStatus === 'empty' && liveConstantEntries.length === 0
+      resolvedStatus === 'empty' &&
+      liveConstantEntries.length === 0 &&
+      recentMemoryEntries.length === 0
         ? {
             status: /** @type {'empty'} */ ('empty'),
             prompt: '',
@@ -2992,11 +3062,15 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
             nativeFallbackCount: 0,
             includedTitles: /** @type {ReadonlyArray<string>} */ (Object.freeze([])),
             includedEntries: EMPTY_CARD_ENTRIES,
+            memoryEntries: EMPTY_CARD_MEMORIES,
             skippedEntries: EMPTY_CARD_SKIPPED,
             includedCount: 0,
             constantIncludedCount: 0,
+            memoryIncludedCount: 0,
             constantTokens: 0,
             dynamicTokens: 0,
+            lorebookDynamicTokens: 0,
+            memoryTokens: 0,
             constantLargeWarning: false,
             duplicateMergedCount: 0,
             droppedByBudgetCount: 0,
@@ -3011,7 +3085,10 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
             ranked: resolvedStatus === 'ok' ? resolvedRanked : Object.freeze([]),
             entries: liveGreenEntries,
             constantEntries: liveConstantEntries,
+            recentMemoryEntries,
             mainInjectBudget: Number(configSnapshot.retrieval?.mainInjectBudget) || 3000,
+            lorebookBudgetCap,
+            memoryBudgetCap,
             injectionMode,
             enableSummary,
             hostSupportsNone,
@@ -3034,6 +3111,7 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
       turnCheck.normalizedType === 'normal' ? 'same_turn' : turnCheck.normalizedType;
     const elapsedMs = performance.now() - startedAt;
     const effectiveHostBindingVerified = preWriteBindings.verified && hostBindingVerified;
+    const liveAuxDegradation = fromCache ? null : lastDiagnostics?.auxDegradation ?? null;
 
     if (built.status === 'ok' && (built.prompt || built.triggerPrompt)) {
       const wroteOk = writeHostDualPromptsSync({
@@ -3078,7 +3156,10 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
           constantIncludedCount: 0,
           constantTokens: 0,
           dynamicTokens: 0,
+          memoryIncludedCount: 0,
+          memoryTokens: 0,
           constantLargeWarning: false,
+          auxDegradation: liveAuxDegradation,
           yieldedDualBoundBooks: effectiveYieldedBooks,
           hostBindingVerified: effectiveHostBindingVerified,
           unverifiedPassthroughPausedBooks,
@@ -3104,7 +3185,10 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
           constantIncludedCount: 0,
           constantTokens: 0,
           dynamicTokens: 0,
+          memoryIncludedCount: 0,
+          memoryTokens: 0,
           constantLargeWarning: false,
+          auxDegradation: liveAuxDegradation,
           yieldedDualBoundBooks: effectiveYieldedBooks,
           hostBindingVerified: effectiveHostBindingVerified,
           unverifiedPassthroughPausedBooks,
@@ -3161,7 +3245,10 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
         constantIncludedCount: built.constantIncludedCount,
         constantTokens: built.constantTokens,
         dynamicTokens: built.dynamicTokens,
+        memoryIncludedCount: built.memoryIncludedCount,
+        memoryTokens: built.memoryTokens,
         constantLargeWarning: built.constantLargeWarning,
+        auxDegradation: liveAuxDegradation,
         yieldedDualBoundBooks: effectiveYieldedBooks,
         hostBindingVerified: effectiveHostBindingVerified,
         unverifiedPassthroughPausedBooks,
@@ -3184,11 +3271,15 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
         summaryStatus: built.summaryStatus,
         summaryPreview: built.summaryPreview,
         includedEntries: built.includedEntries,
+        memories: built.memoryEntries,
         skippedEntries: built.skippedEntries,
         constantIncludedCount: built.constantIncludedCount,
         constantTokens: built.constantTokens,
         dynamicTokens: built.dynamicTokens,
+        memoryIncludedCount: built.memoryIncludedCount,
+        memoryTokens: built.memoryTokens,
         constantLargeWarning: built.constantLargeWarning,
+        auxDegradation: liveAuxDegradation,
         yieldedDualBoundBooks: effectiveYieldedBooks,
         hostBindingVerified: effectiveHostBindingVerified,
         unverifiedPassthroughPausedBooks,
@@ -3314,6 +3405,7 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
   // 吸收迟到未捕获拒绝，防止停止生成后悬挂 Promise 泄漏异常
   pipelinePromise.catch(() => {});
 
+  inFlightForegroundCount += 1;
   try {
     await Promise.race([pipelinePromise, deadlinePromise, abortPromise]);
   } catch {
@@ -3353,6 +3445,7 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
       emitFailureToastNotice(errorInfo, inlineCardMesId);
     }
   } finally {
+    inFlightForegroundCount = Math.max(0, inFlightForegroundCount - 1);
     if (deadlineTimer !== null) {
       clearTimeout(deadlineTimer);
       deadlineTimer = null;

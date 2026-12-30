@@ -1,7 +1,7 @@
 <div id="st_smart_retriever_settings" class="st-sr-root">
   <div class="inline-drawer">
     <div class="inline-drawer-toggle inline-drawer-header">
-      <b>ST-SmartRetriever 智能设定检索 (v1.7.1)</b>
+      <b>ST-SmartRetriever 智能设定检索 (v2.0.0-alpha.1)</b>
       <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
     </div>
 
@@ -403,6 +403,106 @@
               <button id="st_sr_md_edit_save_btn" type="button" class="menu_button st-sr-btn">保存修改</button>
               <button id="st_sr_md_edit_cancel_btn" type="button" class="menu_button st-sr-chip">取消</button>
               <span id="st_sr_md_edit_feedback" class="st-sr-hint" aria-live="polite"></span>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 3C. 前尘记忆管理（手动闭环 v2.0 Batch 1A） -->
+      <section class="st-sr-section" id="st_sr_memory_section">
+        <div class="st-sr-section-title">前尘记忆管理（手动区间纪要）</div>
+        <label class="checkbox_label st-sr-check-row" for="st_sr_memory_enabled">
+          <input id="st_sr_memory_enabled" type="checkbox" />
+          <span>启用前尘记忆联合召回（本会话专属绿灯记忆书，绝不改写原设世界书）</span>
+        </label>
+
+        <div id="st_sr_mem_unavailable_hint" class="st-sr-hint" hidden></div>
+
+        <div id="st_sr_mem_workspace" class="st-sr-mem-workspace">
+          <div id="st_sr_mem_warning" class="st-sr-warning" hidden>
+            <div id="st_sr_mem_warning_text"></div>
+            <button id="st_sr_mem_confirm_bind_btn" type="button" class="menu_button st-sr-chip" hidden>
+              确认当前空间归属
+            </button>
+          </div>
+
+          <div class="st-sr-mem-status-box">
+            <div class="st-sr-mem-kv">
+              <span class="st-sr-kv-label">记忆空间 ID</span>
+              <span id="st_sr_mem_space_id" class="st-sr-kv-val">-</span>
+            </div>
+            <div class="st-sr-mem-kv">
+              <span class="st-sr-kv-label">专属记忆书（展示名）</span>
+              <span id="st_sr_mem_book_name" class="st-sr-kv-val">-</span>
+            </div>
+            <div class="st-sr-mem-kv">
+              <span class="st-sr-kv-label">已确认区间</span>
+              <span id="st_sr_mem_confirmed_ranges" class="st-sr-kv-val">（尚无已确认区间）</span>
+            </div>
+            <div class="st-sr-mem-kv">
+              <span class="st-sr-kv-label">连续水位 / 总可见楼层</span>
+              <span id="st_sr_mem_watermark" class="st-sr-kv-val">0 / 0</span>
+            </div>
+          </div>
+
+          <div class="st-sr-grid-2">
+            <div class="st-sr-field">
+              <label for="st_sr_mem_start_floor">起始楼层</label>
+              <input id="st_sr_mem_start_floor" type="number" class="text_pole" min="1" step="1" value="1" />
+            </div>
+            <div class="st-sr-field">
+              <label for="st_sr_mem_end_floor">结束楼层</label>
+              <input id="st_sr_mem_end_floor" type="number" class="text_pole" min="1" step="1" value="10" />
+            </div>
+          </div>
+
+          <div class="st-sr-grid-2">
+            <div class="st-sr-field">
+              <label for="st_sr_mem_recent_window">近期衔接窗口（楼层数）</label>
+              <input id="st_sr_mem_recent_window" type="number" class="text_pole" min="0" max="100" step="1" value="10" />
+            </div>
+            <div class="st-sr-field st-sr-mem-btn-align">
+              <button id="st_sr_mem_extract_btn" type="button" class="menu_button st-sr-btn">
+                提炼纪要
+              </button>
+            </div>
+          </div>
+
+          <div id="st_sr_mem_feedback" class="st-sr-hint" aria-live="polite"></div>
+
+          <!-- 预览、手改与安全落盘确认区 -->
+          <div id="st_sr_mem_draft_box" class="st-sr-mem-draft-box" hidden>
+            <div class="st-sr-field">
+              <label for="st_sr_mem_draft_title">纪要标题（可手改）</label>
+              <input id="st_sr_mem_draft_title" type="text" class="text_pole" />
+            </div>
+            <div class="st-sr-field">
+              <label for="st_sr_mem_draft_content">纪要正文预览（可手改，确认后执行独立持久化核验）</label>
+              <textarea
+                id="st_sr_mem_draft_content"
+                class="text_pole st-sr-textarea"
+                rows="5"
+                placeholder="提炼结果将显示在此处，确认前可自由编辑..."
+              ></textarea>
+            </div>
+            <div class="st-sr-mem-actions">
+              <button id="st_sr_mem_commit_btn" type="button" class="menu_button st-sr-btn">
+                确认落盘
+              </button>
+              <button id="st_sr_mem_retry_btn" type="button" class="menu_button st-sr-btn" hidden>
+                仅重试同步
+              </button>
+              <button id="st_sr_mem_discard_btn" type="button" class="menu_button st-sr-chip">
+                放弃草稿
+              </button>
+            </div>
+          </div>
+
+          <!-- 已确认纪要列表（支持手动停用/启用，手改与失效状态一目了然） -->
+          <div class="st-sr-field">
+            <label>本会话前尘纪要列表</label>
+            <div id="st_sr_mem_entries_list" class="st-sr-mem-entries-list">
+              <div class="st-sr-hint">（尚无已确认纪要）</div>
             </div>
           </div>
         </div>

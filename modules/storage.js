@@ -9,7 +9,10 @@
 
 const STORE_NAMESPACE = 'st-smart-retriever';
 const DOCS_TABLE = 'markdown_docs';
+const MEMORY_TABLE = 'memory_spaces';
 const IDB_STORE_NAME = 'markdown_docs';
+const IDB_MEMORY_STORE_NAME = 'memory_spaces';
+const IDB_SCHEMA_VERSION = 2;
 const IDB_V2_PREFIX = 'ST_SmartRetriever_v2_';
 const IDB_LEGACY_PREFIX = 'ST_SmartRetriever_';
 
@@ -17,6 +20,9 @@ let dataVersion = 1;
 
 /** @type {Map<string, Promise<any>>} */
 const serialDocQueues = new Map();
+
+/** @type {Map<string, Map<string, Record<string, any>>>} 仅当 TT store 与 IndexedDB 均不可用（如纯 Node 离线测试）时使用的按账户内存回退存储 */
+const memoryFallbackStoreByAccount = new Map();
 
 /** @type {Set<(event: { dataVersion: number; reason: string; sourceKeyPrefix?: string }) => void>} */
 const invalidationListeners = new Set();
@@ -178,11 +184,14 @@ function openNamedIndexedDB(dbName) {
       reject(new Error('IndexedDB unavailable'));
       return;
     }
-    const req = indexedDB.open(dbName, 1);
+    const req = indexedDB.open(dbName, IDB_SCHEMA_VERSION);
     req.onupgradeneeded = () => {
       const db = req.result;
       if (!db.objectStoreNames.contains(IDB_STORE_NAME)) {
         db.createObjectStore(IDB_STORE_NAME, { keyPath: 'docId' });
+      }
+      if (!db.objectStoreNames.contains(IDB_MEMORY_STORE_NAME)) {
+        db.createObjectStore(IDB_MEMORY_STORE_NAME, { keyPath: 'recordKey' });
       }
     };
     req.onsuccess = () => resolve(req.result);
@@ -391,4 +400,176 @@ export async function deleteMarkdownDocumentRaw(docId, options = {}) {
 
 export function deleteMarkdownDocument(docId, options = {}) {
   return runSerialDocTask(docId, () => deleteMarkdownDocumentRaw(docId, options));
+}
+
+/**
+ * 获取指定账户的内存回退表（仅在既无 TauriTavern store 又无 IndexedDB 时使用）
+ * @param {string} accountHandle
+ * @returns {Map<string, Record<string, any>>}
+ */
+function getFallbackMemoryMap(accountHandle) {
+  const key = encodeAccountScope(accountHandle || 'default-user');
+  let bucket = memoryFallbackStoreByAccount.get(key);
+  if (!bucket) {
+    bucket = new Map();
+    memoryFallbackStoreByAccount.set(key, bucket);
+  }
+  return bucket;
+}
+
+/**
+ * 保存前尘记忆空间/待核对提案等本机持久化记录（按账户隔离 + 串行排队，v2.0 Batch 1A §2.2）
+ * @param {string} recordKey 仅含 [A-Za-z0-9_.-]
+ * @param {Record<string, any>} payload
+ * @param {{ accountHandle?: string; bumpVersion?: boolean }} [options]
+ * @returns {Promise<void>}
+ */
+export function saveMemoryRecord(recordKey, payload, options = {}) {
+  const safeKey = String(recordKey || '').trim();
+  if (!safeKey) {
+    return Promise.reject(new Error('Invalid memory recordKey'));
+  }
+  return runSerialDocTask(`memrec:${safeKey}`, async () => {
+    const cloned = JSON.parse(JSON.stringify(payload || {}));
+    const ttStore = await resolveTauriExtensionStore();
+    if (ttStore && typeof ttStore.setJson === 'function') {
+      await ttStore.setJson({
+        namespace: STORE_NAMESPACE,
+        table: MEMORY_TABLE,
+        key: safeKey,
+        value: cloned,
+      });
+    } else if (typeof indexedDB !== 'undefined') {
+      const handle = options.accountHandle || 'default-user';
+      const db = await openAccountIndexedDB(handle);
+      try {
+        await new Promise((resolve, reject) => {
+          const tx = db.transaction(IDB_MEMORY_STORE_NAME, 'readwrite');
+          tx.objectStore(IDB_MEMORY_STORE_NAME).put({
+            ...cloned,
+            recordKey: safeKey,
+            ownerHandle: handle,
+          });
+          tx.oncomplete = () => resolve(undefined);
+          tx.onerror = () => reject(tx.error || new Error('IDB memory put failed'));
+        });
+      } finally {
+        db.close();
+      }
+    } else {
+      const handle = options.accountHandle || 'default-user';
+      getFallbackMemoryMap(handle).set(safeKey, {
+        ...cloned,
+        recordKey: safeKey,
+        ownerHandle: handle,
+      });
+    }
+    if (options.bumpVersion !== false) {
+      bumpDataVersion('memory_record_saved', `mem:${safeKey}`);
+    }
+  });
+}
+
+/**
+ * 读取前尘记忆空间/待核对提案等本机持久化记录
+ * @param {string} recordKey
+ * @param {{ accountHandle?: string }} [options]
+ * @returns {Promise<Record<string, any> | null>}
+ */
+export async function loadMemoryRecord(recordKey, options = {}) {
+  const safeKey = String(recordKey || '').trim();
+  if (!safeKey) return null;
+
+  const ttStore = await resolveTauriExtensionStore();
+  if (ttStore && typeof ttStore.tryGetJson === 'function') {
+    const res = await ttStore.tryGetJson({
+      namespace: STORE_NAMESPACE,
+      table: MEMORY_TABLE,
+      key: safeKey,
+    });
+    return res?.found && res.value && typeof res.value === 'object'
+      ? JSON.parse(JSON.stringify(res.value))
+      : null;
+  }
+
+  if (typeof indexedDB !== 'undefined') {
+    const handle = options.accountHandle || 'default-user';
+    const db = await openAccountIndexedDB(handle);
+    try {
+      const rec = await new Promise((resolve, reject) => {
+        if (!db.objectStoreNames.contains(IDB_MEMORY_STORE_NAME)) {
+          resolve(null);
+          return;
+        }
+        const tx = db.transaction(IDB_MEMORY_STORE_NAME, 'readonly');
+        const req = tx.objectStore(IDB_MEMORY_STORE_NAME).get(safeKey);
+        req.onsuccess = () => resolve(req.result ?? null);
+        req.onerror = () => reject(req.error || new Error('IDB memory get failed'));
+      });
+      return rec && typeof rec === 'object' ? JSON.parse(JSON.stringify(rec)) : null;
+    } finally {
+      db.close();
+    }
+  }
+
+  const handle = options.accountHandle || 'default-user';
+  const hit = getFallbackMemoryMap(handle).get(safeKey);
+  return hit ? JSON.parse(JSON.stringify(hit)) : null;
+}
+
+/**
+ * 删除指定前尘持久化记录
+ * @param {string} recordKey
+ * @param {{ accountHandle?: string; bumpVersion?: boolean }} [options]
+ * @returns {Promise<void>}
+ */
+export function deleteMemoryRecord(recordKey, options = {}) {
+  const safeKey = String(recordKey || '').trim();
+  if (!safeKey) return Promise.resolve();
+
+  return runSerialDocTask(`memrec:${safeKey}`, async () => {
+    const ttStore = await resolveTauriExtensionStore();
+    if (ttStore && typeof ttStore.deleteJson === 'function') {
+      await ttStore.deleteJson({
+        namespace: STORE_NAMESPACE,
+        table: MEMORY_TABLE,
+        key: safeKey,
+      });
+    } else if (typeof indexedDB !== 'undefined') {
+      const handle = options.accountHandle || 'default-user';
+      const db = await openAccountIndexedDB(handle);
+      try {
+        await new Promise((resolve, reject) => {
+          if (!db.objectStoreNames.contains(IDB_MEMORY_STORE_NAME)) {
+            resolve(undefined);
+            return;
+          }
+          const tx = db.transaction(IDB_MEMORY_STORE_NAME, 'readwrite');
+          tx.objectStore(IDB_MEMORY_STORE_NAME).delete(safeKey);
+          tx.oncomplete = () => resolve(undefined);
+          tx.onerror = () => reject(tx.error || new Error('IDB memory delete failed'));
+        });
+      } finally {
+        db.close();
+      }
+    } else {
+      const handle = options.accountHandle || 'default-user';
+      getFallbackMemoryMap(handle).delete(safeKey);
+    }
+    if (options.bumpVersion !== false) {
+      bumpDataVersion('memory_record_deleted', `mem:${safeKey}`);
+    }
+  });
+}
+
+/**
+ * 清理纯内存回退存储（仅用于离线测试环境隔离）
+ * @param {string} [accountHandle]
+ */
+export function clearMemoryFallbackStore(accountHandle) {
+  if (typeof accountHandle === 'string' && accountHandle.trim()) {
+    memoryFallbackStoreByAccount.delete(encodeAccountScope(accountHandle.trim()));
+  } else {
+    memoryFallbackStoreByAccount.clear();
+  }
 }

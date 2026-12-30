@@ -66,7 +66,7 @@ export function guardClosingTagBreakout(raw) {
 /**
  * 按给定摘要与词条列表渲染最终的 <retrieved_context> 块
  * @param {string} cleanSummary
- * @param {ReadonlyArray<{ title: string; content: string }>} resolvedEntries
+ * @param {ReadonlyArray<{ title: string; content: string; source?: string }>} resolvedEntries
  * @returns {string}
  */
 function renderRetrievedContextBlock(cleanSummary, resolvedEntries) {
@@ -82,12 +82,29 @@ function renderRetrievedContextBlock(cleanSummary, resolvedEntries) {
     lines.push(cleanSummary);
   }
 
-  if (resolvedEntries.length > 0) {
-    if (cleanSummary) {
+  const staticEntries = resolvedEntries.filter((e) => e.source !== 'memory');
+  const memoryEntries = resolvedEntries.filter((e) => e.source === 'memory');
+
+  if (staticEntries.length > 0) {
+    if (lines.length > 1) {
       lines.push('');
     }
     lines.push('### 核心参考原文（按重要度排序）');
-    resolvedEntries.forEach((entry, index) => {
+    staticEntries.forEach((entry, index) => {
+      if (index > 0) {
+        lines.push('');
+      }
+      lines.push(`#### ${entry.title}`);
+      lines.push(entry.content);
+    });
+  }
+
+  if (memoryEntries.length > 0) {
+    if (lines.length > 1) {
+      lines.push('');
+    }
+    lines.push('### 前尘记忆（近期衔接与剧情纪要）');
+    memoryEntries.forEach((entry, index) => {
       if (index > 0) {
         lines.push('');
       }
@@ -148,17 +165,20 @@ function hasDifferentSource(seenSources, currentSource) {
  * @typedef {{
  *   title: string;
  *   content: string;
- *   source: 'lorebook' | 'markdown';
+ *   source: 'lorebook' | 'markdown' | 'memory';
  *   estimatedTokens: number;
  *   nativeTriggered: boolean;
  *   passthroughConstant?: boolean;
+ *   memoryKind?: 'summary';
+ *   memoryMode?: 'recent_continuity' | 'on_demand';
+ *   floorRange?: [number, number];
  * }} IncludedCardEntry
  */
 
 /**
  * @typedef {{
  *   title: string;
- *   source: 'lorebook' | 'markdown';
+ *   source: 'lorebook' | 'markdown' | 'memory';
  *   reason: 'duplicate_merged' | 'over_budget';
  * }} SkippedCardEntry
  */
@@ -166,16 +186,20 @@ function hasDifferentSource(seenSources, currentSource) {
 const CONSTANT_LARGE_WARNING_SOFT_TOKENS = 4000;
 
 /**
- * 本地回表并按主注入预算与双轨注入模式拼装最终提示词 (§4.4, §4.6, v1.6.1–v1.7.1)
+ * 本地回表并按主注入预算与双轨注入模式拼装最终提示词 (§4.4, §4.6, v1.6.1–v2.0 Batch 1A)
  * - 蓝灯直通词条无条件全量透传，不参与检索预算扣减、绝不截断或因预算跳过
- * - mainInjectBudget 仅独立约束绿灯/外挂文档等按需检索词条（及可选摘要），从 0 开始计费
+ * - mainInjectBudget 独立约束全部动态内容（绿灯/外挂文档 + 前尘近期衔接/按需纪要 + 可选摘要），从 0 起算
+ * - 当存在前尘记忆时，按卷宗动态参考上限（默认 2500t）与前尘参考上限（默认 1500t）分账，合计受 mainInjectBudget 约束
  *
  * @param {{
  *   summary: string;
  *   ranked: ReadonlyArray<import('./strategies/baseStrategy.js').RankedEntryRef>;
  *   entries: ReadonlyArray<Readonly<import('./strategies/baseStrategy.js').StandardEntry>>;
  *   constantEntries?: ReadonlyArray<Readonly<import('./strategies/baseStrategy.js').StandardEntry>>;
+ *   recentMemoryEntries?: ReadonlyArray<Readonly<import('./strategies/baseStrategy.js').StandardEntry>>;
  *   mainInjectBudget: number;
+ *   lorebookBudgetCap?: number;
+ *   memoryBudgetCap?: number;
  *   injectionMode?: 'cache_first' | 'native_trigger';
  *   enableSummary?: boolean;
  *   hostSupportsNone?: boolean;
@@ -193,11 +217,15 @@ const CONSTANT_LARGE_WARNING_SOFT_TOKENS = 4000;
  *   nativeFallbackCount: number;
  *   includedTitles: ReadonlyArray<string>;
  *   includedEntries: ReadonlyArray<IncludedCardEntry>;
+ *   memoryEntries: ReadonlyArray<IncludedCardEntry>;
  *   skippedEntries: ReadonlyArray<SkippedCardEntry>;
  *   includedCount: number;
  *   constantIncludedCount: number;
+ *   memoryIncludedCount: number;
  *   constantTokens: number;
  *   dynamicTokens: number;
+ *   lorebookDynamicTokens: number;
+ *   memoryTokens: number;
  *   constantLargeWarning: boolean;
  *   duplicateMergedCount: number;
  *   droppedByBudgetCount: number;
@@ -249,6 +277,46 @@ export function buildRetrievedContextPrompt(params) {
     });
   }
 
+  // 0.5 准备近期衔接直发的前尘纪要（v2.0 Batch 1A §2.4.2，按 sourceKey 去重，受前尘参考上限与动态总上限约束）
+  /**
+   * @typedef {{
+   *   sourceKey: string;
+   *   title: string;
+   *   content: string;
+   *   source: 'memory';
+   *   passthroughConstant: false;
+   *   memoryKind: 'summary';
+   *   memoryMode: 'recent_continuity' | 'on_demand';
+   *   floorRange?: [number, number];
+   * }} PreparedMemoryEntry
+   */
+  /** @type {PreparedMemoryEntry[]} */
+  const preparedRecentMemories = [];
+  const seenMemorySourceKeys = new Set();
+  for (const mEntry of params.recentMemoryEntries || []) {
+    if (!mEntry || typeof mEntry.content !== 'string' || !mEntry.content.trim()) continue;
+    const sk = typeof mEntry.sourceKey === 'string' ? mEntry.sourceKey : '';
+    if (sk && seenMemorySourceKeys.has(sk)) continue;
+    if (sk) seenMemorySourceKeys.add(sk);
+    const titleGuard = guardClosingTagBreakout(mEntry.title);
+    const contentGuard = guardClosingTagBreakout(mEntry.content);
+    if (titleGuard.escaped || contentGuard.escaped) {
+      notes.push('escaped_closing_tag_in_entry');
+    }
+    preparedRecentMemories.push({
+      sourceKey: sk,
+      title: titleGuard.text,
+      content: contentGuard.text,
+      source: 'memory',
+      passthroughConstant: false,
+      memoryKind: 'summary',
+      memoryMode: 'recent_continuity',
+      ...(Array.isArray(mEntry.meta?.floorRange)
+        ? { floorRange: /** @type {[number, number]} */ ([...mEntry.meta.floorRange]) }
+        : {}),
+    });
+  }
+
   // 1. 构建当前候选快照索引并按 (sourceKey, version) 严格回表
   /** @type {Map<string, Readonly<import('./strategies/baseStrategy.js').StandardEntry>>} */
   const snapshotMap = new Map();
@@ -257,7 +325,9 @@ export function buildRetrievedContextPrompt(params) {
   }
 
   /** @type {Array<{ title: string; content: string; source: 'lorebook' | 'markdown'; passthroughConstant: false }>} */
-  const directEntries = [];
+  const directStaticEntries = [];
+  /** @type {PreparedMemoryEntry[]} */
+  const directOnDemandMemories = [];
   /** @type {string[]} */
   const nativeTriggeredTitles = [];
   /** @type {IncludedCardEntry[]} */
@@ -273,6 +343,31 @@ export function buildRetrievedContextPrompt(params) {
     const found = snapshotMap.get(ref.sourceKey);
     if (!found || found.version !== ref.version) {
       notes.push(`version_mismatch_or_missing:${ref.sourceKey}`);
+      continue;
+    }
+
+    if (found.source === 'memory') {
+      if (seenMemorySourceKeys.has(found.sourceKey)) {
+        continue;
+      }
+      seenMemorySourceKeys.add(found.sourceKey);
+      const titleGuard = guardClosingTagBreakout(found.title);
+      const contentGuard = guardClosingTagBreakout(found.content);
+      if (titleGuard.escaped || contentGuard.escaped) {
+        notes.push('escaped_closing_tag_in_entry');
+      }
+      directOnDemandMemories.push({
+        sourceKey: found.sourceKey,
+        title: titleGuard.text,
+        content: contentGuard.text,
+        source: 'memory',
+        passthroughConstant: false,
+        memoryKind: 'summary',
+        memoryMode: found.meta?.memoryMode === 'recent_continuity' ? 'recent_continuity' : 'on_demand',
+        ...(Array.isArray(found.meta?.floorRange)
+          ? { floorRange: /** @type {[number, number]} */ ([...found.meta.floorRange]) }
+          : {}),
+      });
       continue;
     }
 
@@ -343,7 +438,7 @@ export function buildRetrievedContextPrompt(params) {
     if (titleGuard.escaped || contentGuard.escaped) {
       notes.push('escaped_closing_tag_in_entry');
     }
-    directEntries.push({
+    directStaticEntries.push({
       title: titleGuard.text,
       content: contentGuard.text,
       source: found.source === 'markdown' ? 'markdown' : 'lorebook',
@@ -351,12 +446,13 @@ export function buildRetrievedContextPrompt(params) {
     });
   }
 
-  // P1-06 & v1.6.3 §2.1：若无任何有效回表命中的词条（且无蓝灯直通词条），禁止仅凭摘要注入主提示；
-  // 但开启摘要且模型返回了非空摘要时，保留用于调试面板仅预览展示 (preview_only_empty_hit)
+  // P1-06 & v1.6.3 §2.1：若无任何有效回表命中词条（且无蓝灯直通与近期前尘），禁止仅凭摘要注入主提示；
   if (
     nativeTriggeredCount === 0 &&
-    directEntries.length === 0 &&
-    preparedConstantEntries.length === 0
+    directStaticEntries.length === 0 &&
+    preparedConstantEntries.length === 0 &&
+    preparedRecentMemories.length === 0 &&
+    directOnDemandMemories.length === 0
   ) {
     /** @type {SummaryStatus} */
     const emptySummaryStatus = !enableSummary
@@ -374,11 +470,15 @@ export function buildRetrievedContextPrompt(params) {
       nativeFallbackCount: 0,
       includedTitles: Object.freeze([]),
       includedEntries: Object.freeze([]),
+      memoryEntries: Object.freeze([]),
       skippedEntries: Object.freeze([]),
       includedCount: 0,
       constantIncludedCount: 0,
+      memoryIncludedCount: 0,
       constantTokens: 0,
       dynamicTokens: 0,
+      lorebookDynamicTokens: 0,
+      memoryTokens: 0,
       constantLargeWarning: false,
       duplicateMergedCount: 0,
       droppedByBudgetCount: 0,
@@ -394,10 +494,9 @@ export function buildRetrievedContextPrompt(params) {
     triggerKeys.length > 0 ? `<!-- st-sr-triggers: ${triggerKeys.join(', ')} -->` : '';
 
   // 1.5 跨来源确定性精确去重 (v1.6.5 §1.1)：
-  // 在装入主注入预算前，按相关性顺序保留靠前条目；所有长度统一按「规整标题 + 规整正文」联合判断跨来源重复，
-  // 避免异名同文（如「北门」与「南门」共用同句规则）丢失独立主体
+  // 在装入主注入预算前，按相关性顺序保留靠前条目；所有长度统一按「规整标题 + 规整正文」联合判断跨来源重复
   /** @type {Array<{ title: string; content: string; source: 'lorebook' | 'markdown'; passthroughConstant: false }>} */
-  const dedupedDirectEntries = [];
+  const dedupedStaticEntries = [];
   /** @type {SkippedCardEntry[]} */
   const skippedEntries = [];
   /** @type {Map<string, Set<string>>} */
@@ -419,7 +518,7 @@ export function buildRetrievedContextPrompt(params) {
     }
   }
 
-  for (const entry of directEntries) {
+  for (const entry of directStaticEntries) {
     const normContent = normalizeForExactDedup(entry.content);
     const contentCharLen = countUnicodeChars(normContent);
 
@@ -446,24 +545,70 @@ export function buildRetrievedContextPrompt(params) {
       }
     }
 
-    dedupedDirectEntries.push(entry);
+    dedupedStaticEntries.push(entry);
   }
 
-  // 2. 蓝灯与检索预算彻底剥离 (v1.7.1 §2.1)：
+  // 2. 蓝灯独立拆账 + 动态总预算分账 (v1.7.1 §2.1 & v2.0 Batch 1A §2.4.2)：
   //    - 蓝灯常驻直通词条一律无条件全量透传，不参与 mainInjectBudget 扣减、绝不截断或因预算跳过
-  //    - mainInjectBudget 专供绿灯/文档按需检索词条，从 0 开始独立计费，单条超限仅跳过该条
-  const hadDirectEntries = preparedConstantEntries.length > 0 || dedupedDirectEntries.length > 0;
+  //    - mainInjectBudget 专供动态内容（卷宗绿灯/文档 + 前尘近期衔接/按需纪要 + 可选摘要），从 0 起算
+  //    - 存在前尘记忆时按卷宗参考上限（默认 2500t）与前尘参考上限（默认 1500t）分账，合计受 mainInjectBudget 约束
+  const hasAnyMemoryCandidates =
+    preparedRecentMemories.length > 0 || directOnDemandMemories.length > 0;
+  const hadDirectEntries =
+    preparedConstantEntries.length > 0 ||
+    dedupedStaticEntries.length > 0 ||
+    hasAnyMemoryCandidates;
+
   const keptConstantEntries = [...preparedConstantEntries];
   const constantIncludedCount = keptConstantEntries.length;
 
+  const effectiveLorebookCap = hasAnyMemoryCandidates
+    ? Math.min(budget, Math.max(100, Number(params.lorebookBudgetCap) || 2500))
+    : budget;
+  const effectiveMemoryCap = Math.min(
+    budget,
+    Math.max(100, Number(params.memoryBudgetCap) || 1500),
+  );
+
   /** @type {Array<{ title: string; content: string; source: 'lorebook' | 'markdown'; passthroughConstant: false }>} */
   const keptGreenEntries = [];
+  /** @type {PreparedMemoryEntry[]} */
+  const keptMemoryEntries = [];
   let droppedByBudgetCount = 0;
 
-  for (const entry of dedupedDirectEntries) {
-    const candidateGreenList = [...keptGreenEntries, entry];
-    const candidateGreenBlock = renderRetrievedContextBlock('', candidateGreenList);
-    if (estimateTokensConservative(candidateGreenBlock) <= budget) {
+  // 2A. 优先装入近期衔接前尘纪要（<=3条，受前尘上限与动态总上限约束）
+  for (const mEntry of preparedRecentMemories) {
+    const candMemOnly = [...keptMemoryEntries, mEntry];
+    const candAllDynamic = [...keptGreenEntries, ...candMemOnly];
+    if (
+      estimateTokensConservative(renderRetrievedContextBlock('', candMemOnly)) <= effectiveMemoryCap &&
+      estimateTokensConservative(renderRetrievedContextBlock('', candAllDynamic)) <= budget
+    ) {
+      keptMemoryEntries.push(mEntry);
+    } else {
+      droppedByBudgetCount += 1;
+      skippedEntries.push(
+        Object.freeze({
+          title: mEntry.title,
+          source: /** @type {const} */ ('memory'),
+          reason: /** @type {const} */ ('over_budget'),
+        }),
+      );
+      notes.push('memory_entry_skipped_over_budget');
+    }
+  }
+
+  // 2B. 装入卷宗绿灯与外挂文档（受卷宗参考上限与动态总上限约束）
+  for (const entry of dedupedStaticEntries) {
+    const candStaticOnly = [...keptGreenEntries, entry];
+    const candAllDynamic = [...candStaticOnly, ...keptMemoryEntries];
+    const fitsStaticCap = hasAnyMemoryCandidates
+      ? estimateTokensConservative(renderRetrievedContextBlock('', candStaticOnly)) <= effectiveLorebookCap
+      : true;
+    if (
+      fitsStaticCap &&
+      estimateTokensConservative(renderRetrievedContextBlock('', candAllDynamic)) <= budget
+    ) {
       keptGreenEntries.push(entry);
     } else {
       droppedByBudgetCount += 1;
@@ -478,10 +623,32 @@ export function buildRetrievedContextPrompt(params) {
     }
   }
 
-  /** @type {Array<{ title: string; content: string; source: 'lorebook' | 'markdown'; passthroughConstant: boolean }>} */
-  const keptDirectEntries = [...keptConstantEntries, ...keptGreenEntries];
+  // 2C. 装入按需召回的前尘历史纪要（与近期衔接累计受前尘参考上限及动态总上限约束）
+  for (const mEntry of directOnDemandMemories) {
+    const candMemOnly = [...keptMemoryEntries, mEntry];
+    const candAllDynamic = [...keptGreenEntries, ...candMemOnly];
+    if (
+      estimateTokensConservative(renderRetrievedContextBlock('', candMemOnly)) <= effectiveMemoryCap &&
+      estimateTokensConservative(renderRetrievedContextBlock('', candAllDynamic)) <= budget
+    ) {
+      keptMemoryEntries.push(mEntry);
+    } else {
+      droppedByBudgetCount += 1;
+      skippedEntries.push(
+        Object.freeze({
+          title: mEntry.title,
+          source: /** @type {const} */ ('memory'),
+          reason: /** @type {const} */ ('over_budget'),
+        }),
+      );
+      notes.push('memory_entry_skipped_over_budget');
+    }
+  }
 
-  // 若全部直注原文均超出预算（且无蓝灯透传、无原生触发词），直接返回 budget_skipped（绝不单独注入摘要；但保留调试面板预览）
+  const keptDynamicEntries = [...keptGreenEntries, ...keptMemoryEntries];
+  const keptDirectEntries = [...keptConstantEntries, ...keptDynamicEntries];
+
+  // 若全部直注原文均超出预算（且无蓝灯透传、无原生触发词），直接返回 budget_skipped
   if (hadDirectEntries && keptDirectEntries.length === 0) {
     notes.push('all_entries_dropped_by_budget');
     if (!triggerPrompt) {
@@ -502,11 +669,15 @@ export function buildRetrievedContextPrompt(params) {
         nativeFallbackCount,
         includedTitles: Object.freeze([]),
         includedEntries: Object.freeze([]),
+        memoryEntries: Object.freeze([]),
         skippedEntries: Object.freeze(skippedEntries),
         includedCount: 0,
         constantIncludedCount: 0,
+        memoryIncludedCount: 0,
         constantTokens: 0,
         dynamicTokens: 0,
+        lorebookDynamicTokens: 0,
+        memoryTokens: 0,
         constantLargeWarning: false,
         duplicateMergedCount,
         droppedByBudgetCount,
@@ -519,12 +690,11 @@ export function buildRetrievedContextPrompt(params) {
     }
   }
 
-  // 3. 摘要仅在显式开启、存在完整保留的按需检索原文、未裁剪证据且不挤出任何原文的独立检索剩余预算内注入主提示；
-  // 预算紧张未注入时仍保留 summaryPreview 供调试面板预览 (v1.6.3 §2.1 & v1.7.1 §2.1)
+  // 3. 摘要仅在显式开启、存在完整保留的按需检索原文、未裁剪证据且不挤出任何原文的独立动态剩余预算内注入主提示
   let activeSummary = '';
   if (
     enableSummary &&
-    keptGreenEntries.length > 0 &&
+    keptDynamicEntries.length > 0 &&
     droppedByBudgetCount === 0 &&
     rawSummary
   ) {
@@ -532,8 +702,8 @@ export function buildRetrievedContextPrompt(params) {
     if (sumGuard.escaped) {
       notes.push('escaped_closing_tag_in_summary');
     }
-    const candidateGreenWithSummary = renderRetrievedContextBlock(sumGuard.text, keptGreenEntries);
-    if (estimateTokensConservative(candidateGreenWithSummary) <= budget) {
+    const candidateDynamicWithSummary = renderRetrievedContextBlock(sumGuard.text, keptDynamicEntries);
+    if (estimateTokensConservative(candidateDynamicWithSummary) <= budget) {
       activeSummary = sumGuard.text;
     } else {
       notes.push('summary_rejected_over_remaining_budget');
@@ -565,11 +735,15 @@ export function buildRetrievedContextPrompt(params) {
       nativeFallbackCount,
       includedTitles: Object.freeze([]),
       includedEntries: Object.freeze([]),
+      memoryEntries: Object.freeze([]),
       skippedEntries: Object.freeze(skippedEntries),
       includedCount: 0,
       constantIncludedCount: 0,
+      memoryIncludedCount: 0,
       constantTokens: 0,
       dynamicTokens: 0,
+      lorebookDynamicTokens: 0,
+      memoryTokens: 0,
       constantLargeWarning: false,
       duplicateMergedCount,
       droppedByBudgetCount,
@@ -585,11 +759,11 @@ export function buildRetrievedContextPrompt(params) {
   const triggerBlockTokens = triggerPrompt ? estimateTokensConservative(triggerPrompt) : 0;
   const estimatedTokens = directBlockTokens + triggerBlockTokens;
 
-  // 拆分统计常驻蓝灯与按需绿灯 Token（两者相加严格等于直注块估算 Token v1.7.1 §2.2）
+  // 拆分统计常驻蓝灯与动态检索（含卷宗绿灯 + 前尘）Token（两者相加严格等于直注块估算 Token v1.7.1 §2.2 & v2.0 §3.1）
   let constantTokens = 0;
   let dynamicTokens = directBlockTokens;
   if (keptConstantEntries.length > 0) {
-    if (keptGreenEntries.length === 0 && !activeSummary) {
+    if (keptDynamicEntries.length === 0 && !activeSummary) {
       constantTokens = directBlockTokens;
       dynamicTokens = 0;
     } else {
@@ -600,6 +774,22 @@ export function buildRetrievedContextPrompt(params) {
       dynamicTokens = Math.max(0, directBlockTokens - constantTokens);
     }
   }
+
+  let memoryTokens = 0;
+  let lorebookDynamicTokens = dynamicTokens;
+  if (keptMemoryEntries.length > 0) {
+    if (keptGreenEntries.length === 0 && !activeSummary) {
+      memoryTokens = dynamicTokens;
+      lorebookDynamicTokens = 0;
+    } else {
+      const pureMemTokens = estimateTokensConservative(
+        renderRetrievedContextBlock('', keptMemoryEntries),
+      );
+      memoryTokens = Math.min(dynamicTokens, pureMemTokens);
+      lorebookDynamicTokens = Math.max(0, dynamicTokens - memoryTokens);
+    }
+  }
+
   const constantLargeWarning =
     constantTokens > 0 &&
     (constantTokens > budget || constantTokens >= CONSTANT_LARGE_WARNING_SOFT_TOKENS);
@@ -611,7 +801,24 @@ export function buildRetrievedContextPrompt(params) {
     ...keptConstantEntries.map((e) => e.title),
     ...nativeTriggeredTitles,
     ...keptGreenEntries.map((e) => e.title),
+    ...keptMemoryEntries.map((e) => e.title),
   ];
+
+  /** @type {IncludedCardEntry[]} */
+  const memoryCardEntries = keptMemoryEntries.map((e) =>
+    Object.freeze({
+      title: e.title,
+      content: e.content,
+      source: /** @type {const} */ ('memory'),
+      estimatedTokens: estimateTokensConservative(e.content),
+      nativeTriggered: false,
+      passthroughConstant: false,
+      memoryKind: e.memoryKind,
+      memoryMode: e.memoryMode,
+      ...(e.floorRange ? { floorRange: e.floorRange } : {}),
+    }),
+  );
+
   /** @type {IncludedCardEntry[]} */
   const includedEntries = [
     ...keptConstantEntries.map((e) =>
@@ -635,6 +842,7 @@ export function buildRetrievedContextPrompt(params) {
         passthroughConstant: false,
       }),
     ),
+    ...memoryCardEntries,
   ];
   /** @type {'none' | 'submitted_unconfirmed' | 'fallback_only'} */
   const nativeTriggerStatus =
@@ -663,11 +871,15 @@ export function buildRetrievedContextPrompt(params) {
     nativeFallbackCount,
     includedTitles: Object.freeze(includedTitles),
     includedEntries: Object.freeze(includedEntries),
+    memoryEntries: Object.freeze(memoryCardEntries),
     skippedEntries: Object.freeze(skippedEntries),
     includedCount: nativeTriggeredCount + keptDirectEntries.length,
     constantIncludedCount,
+    memoryIncludedCount: memoryCardEntries.length,
     constantTokens,
     dynamicTokens,
+    lorebookDynamicTokens,
+    memoryTokens,
     constantLargeWarning,
     duplicateMergedCount,
     droppedByBudgetCount,

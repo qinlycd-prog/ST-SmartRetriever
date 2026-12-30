@@ -37,6 +37,10 @@ import {
 } from './storage.js';
 import { estimateTokensConservative } from './promptBuilder.js';
 import { countUnicodeChars } from './strategies/baseStrategy.js';
+import {
+  isDedicatedMemoryBook,
+  loadActiveMemoryForRetrieval,
+} from './memoryManager.js';
 
 export const MAX_MARKDOWN_IMPORT_BYTES = 5 * 1024 * 1024; // 5 MiB
 
@@ -1849,7 +1853,9 @@ export async function loadCandidateEntries(config, turnMeta, options) {
     charScopeKey: activeScopeCtx.charScopeKey,
     isGroup: activeScopeCtx.isGroup,
   });
-  const selectedBooks = resolvedBooks.effectiveBooks;
+  const selectedBooks = resolvedBooks.effectiveBooks.filter(
+    (b) => !isDedicatedMemoryBook(b, null, config),
+  );
 
   // v1.6.1 §2.1：读取外挂文档前强制检查账户确认状态、enabled === true、!needsRebind 及双键作用域匹配
   const rawSchemaVersion = Number(config.schemaVersion) || undefined;
@@ -1876,6 +1882,7 @@ export async function loadCandidateEntries(config, turnMeta, options) {
       ok: true,
       entries: Object.freeze([]),
       constantEntries: Object.freeze([]),
+      recentMemoryEntries: Object.freeze([]),
       skippedRestrictedCount: 0,
       activeDocCount: 0,
       quarantinedDocCount: 0,
@@ -1886,6 +1893,10 @@ export async function loadCandidateEntries(config, turnMeta, options) {
       hostBindingVerified: true,
       hostBindingUnverifiedReason: '',
       unverifiedPassthroughPausedBooks: Object.freeze([]),
+      memorySpaceSig: '',
+      memoryBookName: '',
+      memoryNativeBindConflict: false,
+      memoryNativeBindConflictLabel: '',
     };
   }
 
@@ -1902,7 +1913,7 @@ export async function loadCandidateEntries(config, turnMeta, options) {
   /** @type {string[]} */
   const unverifiedPassthroughPausedBooks = [];
 
-  // 1. 核验宿主 4 个作用域绑定状态并读取过滤所有有效外挂世界书 (v1.7.0 §2.2 & §2.3)
+  // 1. 核验宿主 4 个作用域绑定状态并读取过滤所有有效外挂世界书 (v1.7.0 §2.2 & §2.3, v2.0 Batch 1A §2.1)
   let hostBindings = {
     verified: true,
     unverifiedReason: '',
@@ -1910,7 +1921,7 @@ export async function loadCandidateEntries(config, turnMeta, options) {
     getScopesForBook: (/** @type {string} */ _b) => /** @type {Array<'全局' | '角色' | '聊天' | '人设'>} */ ([]),
     formatScopesForBook: (/** @type {string} */ _b) => '',
   };
-  if (selectedBooks.length > 0) {
+  if (selectedBooks.length > 0 || memoryEnabled) {
     try {
       hostBindings = await raceWithAbortSignal(
         inspectHostWorldbookBindings(turnMeta.ctx),
@@ -1966,6 +1977,11 @@ export async function loadCandidateEntries(config, turnMeta, options) {
 
     if (!bookData || !bookData.entries || typeof bookData.entries !== 'object') {
       return { ok: false, reason: 'source_unavailable' };
+    }
+
+    // v2.0 Batch 1A §2.1.2：即使专属记忆书被改名，也通过内部 __SR_MEM_META__ 锚点同步排除出普通外挂候选
+    if (isDedicatedMemoryBook(bookName, bookData, config)) {
+      continue;
     }
 
     const rawEntries = Object.entries(bookData.entries).map(([dictKey, val]) => ({
@@ -2250,43 +2266,82 @@ export async function loadCandidateEntries(config, turnMeta, options) {
     }
   }
 
-  // 3. 预留记忆模块数据源合并钩子 (v1.6 §2.4，默认返回 [])
+  // 3. 前尘专属记忆数据源加载（v2.0 Batch 1A §2.4：独立 source: 'memory'，近期衔接直发移出目录，跨界与更早历史进入按需候选）
+  /** @type {Array<Omit<import('./strategies/baseStrategy.js').StandardEntry, 'id'>>} */
+  const recentMemoryCollected = [];
+  let memorySpaceSig = '';
+  let memoryBookName = '';
+  let memoryNativeBindConflict = false;
+  let memoryNativeBindConflictLabel = '';
+
   if (memoryEnabled) {
     if (options.signal.aborted) {
       return { ok: false, reason: 'aborted' };
     }
-    let memEntries = [];
+    let memLoad = null;
     try {
-      memEntries = Array.from(
-        await raceWithAbortSignal(
-          loadMemoryEntries(activeScopeCtx, { signal: options.signal, config }),
-          options.signal,
-        ),
+      memLoad = await raceWithAbortSignal(
+        loadActiveMemoryForRetrieval(turnMeta.ctx, config, {
+          hostBindings,
+          signal: options.signal,
+          previewChars,
+        }),
+        options.signal,
       );
     } catch {
       return { ok: false, reason: options.signal.aborted ? 'aborted' : 'source_unavailable' };
     }
-    for (const mem of memEntries) {
-      if (!mem || typeof mem.content !== 'string' || !mem.content.trim()) continue;
-      collected.push({
-        sourceKey: mem.sourceKey,
-        version: mem.version || hashStringFNV1a(`${mem.title || ''}\0${mem.content}`),
-        title: mem.title || formatShortEntryId(collected.length),
-        content: mem.content.trim(),
-        tags: Object.freeze(Array.isArray(mem.tags) ? [...mem.tags] : []),
-        source: 'memory',
-        scope: mem.scope || config.memoryConfig?.defaultScope || 'chat',
-        bookName: '',
-        primaryKey: '',
-        nativeTriggerEligible: false,
-        nativeTriggerBlockReason: 'memory_direct_only',
-        preview: mem.preview || buildEntryPreview(mem.content, previewChars),
-        meta: mem.meta,
-      });
+    if (options.signal.aborted) {
+      return { ok: false, reason: 'aborted' };
+    }
+
+    if (memLoad) {
+      memorySpaceSig = memLoad.memorySpaceSig || '';
+      memoryBookName = memLoad.bookName || '';
+      memoryNativeBindConflict = Boolean(memLoad.nativeBindConflict);
+      memoryNativeBindConflictLabel = memLoad.nativeBindConflictLabel || '';
+
+      for (const recentMem of memLoad.recentDirectEntries || []) {
+        if (!recentMem || typeof recentMem.content !== 'string' || !recentMem.content.trim()) continue;
+        recentMemoryCollected.push({
+          sourceKey: recentMem.sourceKey,
+          version: recentMem.version || hashStringFNV1a(`${recentMem.title || ''}\0${recentMem.content}`),
+          title: recentMem.title,
+          content: recentMem.content.trim(),
+          tags: Object.freeze(Array.isArray(recentMem.tags) ? [...recentMem.tags] : []),
+          source: 'memory',
+          scope: 'chat',
+          bookName: recentMem.bookName || memoryBookName,
+          primaryKey: '',
+          nativeTriggerEligible: false,
+          nativeTriggerBlockReason: 'memory_direct_only',
+          preview: recentMem.preview || buildEntryPreview(recentMem.content, previewChars),
+          meta: recentMem.meta,
+        });
+      }
+
+      for (const mem of memLoad.onDemandEntries || []) {
+        if (!mem || typeof mem.content !== 'string' || !mem.content.trim()) continue;
+        collected.push({
+          sourceKey: mem.sourceKey,
+          version: mem.version || hashStringFNV1a(`${mem.title || ''}\0${mem.content}`),
+          title: mem.title || formatShortEntryId(collected.length),
+          content: mem.content.trim(),
+          tags: Object.freeze(Array.isArray(mem.tags) ? [...mem.tags] : []),
+          source: 'memory',
+          scope: 'chat',
+          bookName: mem.bookName || memoryBookName,
+          primaryKey: '',
+          nativeTriggerEligible: false,
+          nativeTriggerBlockReason: 'memory_direct_only',
+          preview: mem.preview || buildEntryPreview(mem.content, previewChars),
+          meta: mem.meta,
+        });
+      }
     }
   }
 
-  // 4. 分配仅限本轮请求内有效的临时短 ID (E001/C001...) 并冻结整个快照
+  // 4. 分配仅限本轮请求内有效的临时短 ID (E001/C001/M001...) 并冻结整个快照
   const frozenEntries = collected.map((item, idx) =>
     Object.freeze({
       id: formatShortEntryId(idx),
@@ -2325,19 +2380,48 @@ export async function loadCandidateEntries(config, turnMeta, options) {
     }),
   );
 
+  const frozenRecentMemoryEntries = recentMemoryCollected.map((item, idx) =>
+    Object.freeze({
+      id: `M${String(idx + 1).padStart(3, '0')}`,
+      sourceKey: item.sourceKey,
+      version: item.version,
+      title: item.title,
+      content: item.content,
+      tags: item.tags,
+      source: /** @type {const} */ ('memory'),
+      scope: /** @type {const} */ ('chat'),
+      bookName: item.bookName || memoryBookName,
+      primaryKey: '',
+      nativeTriggerEligible: false,
+      nativeTriggerBlockReason: 'memory_direct_only',
+      preview: item.preview || '',
+      ...(item.meta ? { meta: Object.freeze({ ...item.meta }) } : {}),
+    }),
+  );
+
+  const allDependentBooks =
+    memoryBookName && !selectedBooks.includes(memoryBookName)
+      ? [...selectedBooks, memoryBookName]
+      : [...selectedBooks];
+
   return {
     ok: true,
     entries: Object.freeze(frozenEntries),
     constantEntries: Object.freeze(frozenConstantEntries),
+    recentMemoryEntries: Object.freeze(frozenRecentMemoryEntries),
     skippedRestrictedCount,
     activeDocCount: activeMdMetas.length - quarantinedDocCount,
     quarantinedDocCount,
     unconfirmedAccountPaused,
-    dependentBooks: Object.freeze(selectedBooks),
+    dependentBooks: Object.freeze(allDependentBooks),
     effectiveBooks: Object.freeze(selectedBooks),
     yieldedDualBoundBooks: Object.freeze(yieldedDualBoundBooks),
     hostBindingVerified: hostBindings.verified,
     hostBindingUnverifiedReason: hostBindings.unverifiedReason,
     unverifiedPassthroughPausedBooks: Object.freeze(unverifiedPassthroughPausedBooks),
+    memorySpaceSig,
+    memoryBookName,
+    memoryNativeBindConflict,
+    memoryNativeBindConflictLabel,
   };
 }

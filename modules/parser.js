@@ -214,6 +214,16 @@ export function extractJsonPayload(rawText) {
       top_ids: topIdsIsArray ? parsed.top_ids : parsed.top_ids,
       topIdsIsArray,
       summaryCharLength,
+      ...(typeof parsed.title === 'string' ? { title: parsed.title.trim() } : {}),
+      ...(typeof parsed.no_new_facts === 'boolean' ? { no_new_facts: parsed.no_new_facts } : {}),
+      ...(Array.isArray(parsed.tags)
+        ? {
+            tags: parsed.tags
+              .filter((/** @type {any} */ t) => typeof t === 'string' && t.trim())
+              .map((/** @type {string} */ t) => t.trim())
+              .slice(0, 12),
+          }
+        : {}),
     },
   };
 }

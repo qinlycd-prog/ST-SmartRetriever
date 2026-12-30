@@ -68,6 +68,18 @@ import {
   updatePersistedMarkdownDoc,
 } from './modules/dataSources.js';
 import {
+  commitMemorySummaryProposal,
+  confirmCurrentMemorySpaceBinding,
+  discardPendingMemoryBatch,
+  extractManualSummaryProposal,
+  formatConfirmedRangesLabel,
+  inspectCurrentMemorySpaceForUI,
+  isDedicatedMemoryBook,
+  retrySyncPendingMemoryBatch,
+  setMemoryEntryUserDisabled,
+  subscribeMemoryState,
+} from './modules/memoryManager.js';
+import {
   clearVertexTokenCache,
   fetchModelsForProfile,
   testAuxiliaryConnection,
@@ -229,6 +241,9 @@ function resolveInlineCardPill(snapshot) {
   if (snapshot.reason === 'constant_passthrough_only') {
     return { label: '蓝灯直通', variant: 'ok' };
   }
+  if (snapshot.reason === 'memory_continuity_only') {
+    return { label: '前尘衔接', variant: 'ok' };
+  }
   if (snapshot.nativeTriggerStatus === 'submitted_unconfirmed') {
     return {
       label: snapshot.fromCache ? '缓存 · 待宿主激活' : '待宿主激活',
@@ -277,6 +292,9 @@ function resolveInlineCardMetaLeft(snapshot) {
   if (snapshot.reason === 'constant_passthrough_only') {
     return '蓝灯直通（0 辅助请求）';
   }
+  if (snapshot.reason === 'memory_continuity_only') {
+    return '前尘近期衔接（0 辅助请求）';
+  }
   const triggerLabel =
     snapshot.normalizedType === 'swipe'
       ? 'Swipe 重生成'
@@ -286,7 +304,9 @@ function resolveInlineCardMetaLeft(snapshot) {
   const modeLabel = snapshot.fromCache ? '缓存复用' : snapshot.inputMode === 'full' ? 'full' : 'index';
   const constSuffix =
     snapshot.constantIncludedCount > 0 ? ` · 含蓝灯 ${snapshot.constantIncludedCount} 条` : '';
-  return `${triggerLabel} · ${modeLabel}${constSuffix}`;
+  const memSuffix =
+    snapshot.memoryIncludedCount > 0 ? ` · 前尘 ${snapshot.memoryIncludedCount} 条` : '';
+  return `${triggerLabel} · ${modeLabel}${constSuffix}${memSuffix}`;
 }
 
 /**
@@ -449,7 +469,15 @@ function buildInlineCardElement(snapshot, prevState = {}) {
     bodyEl.appendChild(constWarnEl);
   }
 
-  // 2A-2. 双绑避让或绑定状态待确认元信息提示 (v1.7.0 §2.2)
+  // 2A-2. 辅助输入超限降级提示（v2.0 Batch 1A §2.4.3 & V39）
+  if (snapshot.auxDegradation?.degraded && snapshot.auxDegradation.summaryText) {
+    const degradeNote = document.createElement('div');
+    degradeNote.className = 'st-sr-ic-degrade-note';
+    degradeNote.textContent = snapshot.auxDegradation.summaryText;
+    bodyEl.appendChild(degradeNote);
+  }
+
+  // 2A-3. 双绑避让或绑定状态待确认元信息提示 (v1.7.0 §2.2)
   const yieldedList = Array.isArray(snapshot.yieldedDualBoundBooks)
     ? snapshot.yieldedDualBoundBooks
     : [];
@@ -470,7 +498,8 @@ function buildInlineCardElement(snapshot, prevState = {}) {
     bodyEl.appendChild(unverifiedNote);
   }
 
-  // 2B. 两字短 Tab 栏（数据驱动：无记忆时不渲染空「前尘」Tab）
+  // 2B. 两字短 Tab 栏（数据驱动：无记忆时不渲染空「前尘」Tab；有前尘时亮出「提要 | 卷宗 (N) | 前尘 (K)」）
+  const archiveEntries = snapshot.includedEntries.filter((e) => e.source !== 'memory');
   const tabBar = document.createElement('div');
   tabBar.className = 'st-sr-ic-tabs';
   tabBar.setAttribute('role', 'tablist');
@@ -478,7 +507,7 @@ function buildInlineCardElement(snapshot, prevState = {}) {
   /** @type {Array<{ id: 'summary' | 'archive' | 'memory'; label: string }>} */
   const tabDefs = [
     { id: 'summary', label: '提要' },
-    { id: 'archive', label: `卷宗 (${snapshot.includedEntries.length})` },
+    { id: 'archive', label: `卷宗 (${archiveEntries.length})` },
   ];
   if (hasMemories) {
     tabDefs.push({ id: 'memory', label: `前尘 (${snapshot.memories.length})` });
@@ -617,19 +646,21 @@ function buildInlineCardElement(snapshot, prevState = {}) {
   archivePanel.setAttribute('data-sr-tab-panel', 'archive');
   archivePanel.hidden = activeTab !== 'archive';
 
-  if (snapshot.includedEntries.length === 0) {
+  if (archiveEntries.length === 0) {
     const emptyArchive = document.createElement('div');
     emptyArchive.className = 'st-sr-ic-muted';
     emptyArchive.textContent = isError
       ? '本轮检索未完成，未注入任何卷宗条目。'
       : snapshot.reason === 'dual_bound_yielded_to_host'
         ? '本轮所选世界书均已由宿主原生绑定，已让位交由宿主处理。'
-        : isZeroCandidateEmpty
-          ? '本轮未注入（无可用候选条目）。'
-          : '本轮未注入设定条目。';
+        : snapshot.reason === 'memory_continuity_only'
+          ? '本轮仅直发前尘近期衔接纪要，请切换至「前尘」Tab 查看。'
+          : isZeroCandidateEmpty
+            ? '本轮未注入（无可用候选条目）。'
+            : '本轮未注入卷宗设定条目。';
     archivePanel.appendChild(emptyArchive);
   } else {
-    for (const entry of snapshot.includedEntries) {
+    for (const entry of archiveEntries) {
       const entryCard = document.createElement('div');
       entryCard.className = 'st-sr-ic-entry';
 
@@ -687,7 +718,8 @@ function buildInlineCardElement(snapshot, prevState = {}) {
     skippedList.className = 'st-sr-ic-skipped-list';
     for (const item of snapshot.skippedEntries) {
       const li = document.createElement('li');
-      const srcName = item.source === 'markdown' ? '文档' : '世书';
+      const srcName =
+        item.source === 'memory' ? '前尘' : item.source === 'markdown' ? '文档' : '世书';
       const reasonText =
         item.reason === 'duplicate_merged' ? '跨来源去重合并' : '单条超预算跳过';
       li.textContent = `${item.title}（${srcName}）— ${reasonText}`;
@@ -699,7 +731,7 @@ function buildInlineCardElement(snapshot, prevState = {}) {
   tabPanels.set('archive', archivePanel);
   bodyEl.appendChild(archivePanel);
 
-  // 2E. 预留「前尘」数据驱动扩展位（仅存在记忆数据时挂载）
+  // 2E. 「前尘」Tab 面板（数据驱动亮出，展示 纪要 来源角标与 近期衔接/按需召回 模式 v2.0 Batch 1A §2.4.2）
   if (hasMemories) {
     const memoryPanel = document.createElement('div');
     memoryPanel.className = 'st-sr-ic-panel';
@@ -709,7 +741,49 @@ function buildInlineCardElement(snapshot, prevState = {}) {
     for (const mem of snapshot.memories) {
       const itemEl = document.createElement('div');
       itemEl.className = 'st-sr-ic-entry';
-      itemEl.textContent = typeof mem === 'string' ? mem : String(mem?.content || mem?.title || '');
+
+      const head = document.createElement('div');
+      head.className = 'st-sr-ic-entry-head';
+
+      const memTitle = document.createElement('span');
+      memTitle.className = 'st-sr-ic-entry-title';
+      memTitle.textContent = typeof mem === 'string' ? '前尘纪要' : String(mem?.title || '前尘纪要');
+
+      const tagsBox = document.createElement('span');
+      tagsBox.className = 'st-sr-ic-entry-tags';
+
+      const srcTag = document.createElement('span');
+      srcTag.className = 'st-sr-ic-source-tag';
+      srcTag.setAttribute('data-source', 'memory');
+      srcTag.textContent = '纪要';
+
+      const modeTag = document.createElement('span');
+      modeTag.className = 'st-sr-ic-mode-tag';
+      modeTag.textContent =
+        typeof mem === 'object' && mem?.memoryMode === 'recent_continuity'
+          ? '近期衔接'
+          : '按需召回';
+
+      tagsBox.appendChild(srcTag);
+      tagsBox.appendChild(modeTag);
+
+      if (typeof mem === 'object' && typeof mem?.estimatedTokens === 'number') {
+        const tokTag = document.createElement('span');
+        tokTag.className = 'st-sr-ic-entry-tok';
+        tokTag.textContent = `~${mem.estimatedTokens}t`;
+        tagsBox.appendChild(tokTag);
+      }
+
+      head.appendChild(memTitle);
+      head.appendChild(tagsBox);
+
+      const memBody = document.createElement('div');
+      memBody.className = 'st-sr-ic-entry-body';
+      memBody.textContent =
+        typeof mem === 'string' ? mem : String(mem?.content || mem?.title || '');
+
+      itemEl.appendChild(head);
+      itemEl.appendChild(memBody);
       memoryPanel.appendChild(itemEl);
     }
     tabPanels.set('memory', memoryPanel);
@@ -1309,17 +1383,30 @@ async function renderLorebookChecklistUI(opts = {}) {
   const availableSet = new Set(available);
   const globalSet = new Set(resolved.globalBooks);
   const charSet = new Set(resolved.characterBooks);
-  const allNames = Array.from(new Set([...available, ...resolved.characterBooks, ...resolved.globalBooks]));
+  const rawNames = Array.from(new Set([...available, ...resolved.characterBooks, ...resolved.globalBooks]));
 
-  // 只读统计当前已勾选世界书的蓝灯（常驻）条数、Token 估算与特殊属性提示
+  // 只读统计当前已勾选世界书的蓝灯（常驻）条数、Token 估算与特殊属性提示，同时排除改名后的专属前尘记忆书 (v2.0 Batch 1A §2.1.2)
   /** @type {Map<string, { totalEnabledConstants: number; estimatedTokens: number; specialWarningCount: number }>} */
   const constantStatsByBook = new Map();
-  const booksToInspect = resolved.effectiveBooks.filter((b) => availableSet.has(b));
+  /** @type {Set<string>} */
+  const excludedMemoryBooks = new Set();
+  for (const name of rawNames) {
+    if (isDedicatedMemoryBook(name, null, cfg)) {
+      excludedMemoryBooks.add(name);
+    }
+  }
+  const booksToInspect = resolved.effectiveBooks.filter(
+    (b) => availableSet.has(b) && !excludedMemoryBooks.has(b),
+  );
   await Promise.all(
     booksToInspect.map(async (bookName) => {
       try {
         const data = await readHostLorebook(bookName);
         if (data) {
+          if (isDedicatedMemoryBook(bookName, data, cfg)) {
+            excludedMemoryBooks.add(bookName);
+            return;
+          }
           constantStatsByBook.set(bookName, inspectLorebookConstantEntries(data));
         }
       } catch {
@@ -1328,6 +1415,8 @@ async function renderLorebookChecklistUI(opts = {}) {
     }),
   );
   if (genAtStart !== uiSessionGeneration) return;
+
+  const allNames = rawNames.filter((name) => !excludedMemoryBooks.has(name));
 
   /**
    * 构造单本世界书卡片 DOM（纯 DOM，零 innerHTML）
@@ -2050,6 +2139,9 @@ function syncFormFromConfig() {
   setVal('st_sr_inject_role', cfg.retrieval?.injectRole || 'system');
   setVal('st_sr_system_prompt', resolveEffectiveSystemPrompt(cfg));
 
+  setCheck('st_sr_memory_enabled', Boolean(cfg.memoryConfig?.enabled));
+  setVal('st_sr_mem_recent_window', cfg.memoryConfig?.recentWindowFloors ?? 10);
+
   setCheck('st_sr_mock_enabled', cfg.stage1Mock?.enabled);
   setVal('st_sr_mock_scenario', cfg.stage1Mock?.scenario || 'ok');
   setVal('st_sr_mock_read_delay', cfg.stage1Mock?.readDelayMs ?? 60);
@@ -2269,13 +2361,25 @@ function renderSanitizedDebugPanel(state) {
               ? ` [蓝灯直通:${item.constantIncludedCount}${constTokSuffix}·0辅助请求]`
               : ` [蓝灯直通:${item.constantIncludedCount}${constTokSuffix}]`
             : '';
+        const memTokSuffix =
+          typeof item.memoryTokens === 'number' && item.memoryTokens > 0
+            ? `·~${item.memoryTokens}t`
+            : '';
+        const memPart =
+          item.memoryIncludedCount && item.memoryIncludedCount > 0
+            ? ` [前尘:${item.memoryIncludedCount}${memTokSuffix}]`
+            : '';
+        const degradePart =
+          item.auxDegradedDroppedMemory && item.auxDegradedDroppedMemory > 0
+            ? ` [前尘降级:-${item.auxDegradedDroppedMemory}]`
+            : '';
         const yieldPart =
           item.yieldedDualBoundCount && item.yieldedDualBoundCount > 0
             ? ` [双绑避让:${item.yieldedDualBoundCount}]`
             : '';
         const summaryTag = formatSummaryLogTag(item.summaryStatus);
         const errorTag = item.errorShortLabel ? ` [错误:${item.errorShortLabel}]` : '';
-        li.textContent = `[${item.timestamp}] #${item.seq} | ${item.status} | ${item.reason}${modePart}${provPart}${codePart}${finishPart}${attemptPart}${filterPart}${dedupPart}${budgetSkipPart}${constPart}${yieldPart}${summaryTag}${errorTag} | ${item.elapsedMs ?? item.latencyMs}ms`;
+        li.textContent = `[${item.timestamp}] #${item.seq} | ${item.status} | ${item.reason}${modePart}${provPart}${codePart}${finishPart}${attemptPart}${filterPart}${dedupPart}${budgetSkipPart}${constPart}${memPart}${degradePart}${yieldPart}${summaryTag}${errorTag} | ${item.elapsedMs ?? item.latencyMs}ms`;
         logsList.appendChild(li);
       }
     }
@@ -3370,6 +3474,346 @@ function bindPanelControls() {
     },
     { bumpVersion: false },
   );
+
+  // 3C. 前尘记忆管理（手动区间纪要）交互绑定 (v2.0 Batch 1A §2.3.2)
+  bindCheckbox(
+    'st_sr_memory_enabled',
+    (d, _ch, checked) => {
+      if (!d.memoryConfig || typeof d.memoryConfig !== 'object') {
+        d.memoryConfig = {};
+      }
+      d.memoryConfig.enabled = checked;
+    },
+    { bumpVersion: true, reason: 'memory_enabled_toggled' },
+  );
+
+  bindValue(
+    'st_sr_mem_recent_window',
+    (d, _ch, v) => {
+      if (!d.memoryConfig || typeof d.memoryConfig !== 'object') {
+        d.memoryConfig = {};
+      }
+      d.memoryConfig.recentWindowFloors = Math.max(0, Math.min(100, Math.floor(Number(v) || 0)));
+    },
+    { bumpVersion: true, reason: 'memory_recent_window_changed' },
+  );
+
+  bindMemoryManagementControls();
+}
+
+/** @type {import('./modules/memoryManager.js').MemorySummaryRecord | null} */
+let activeMemoryDraft = null;
+let memoryOpInProgress = false;
+let memoryRenderGen = 0;
+
+/**
+ * 渲染设置面板「前尘记忆管理（手动区间纪要）」区块 (v2.0 Batch 1A §2.3.2 & V41)
+ * - 纯 DOM 渲染，零 innerHTML，360px 移动端零横向溢出
+ * @param {{ preserveInputs?: boolean }} [opts]
+ */
+async function renderMemoryManagementUI(opts = {}) {
+  if (!mountedPanelRoot) return;
+  const gen = ++memoryRenderGen;
+
+  const unavailableHint = queryPanelEl('st_sr_mem_unavailable_hint');
+  const workspaceEl = queryPanelEl('st_sr_mem_workspace');
+  const warnBox = queryPanelEl('st_sr_mem_warning');
+  const warnText = queryPanelEl('st_sr_mem_warning_text');
+  const confirmBindBtn = queryPanelEl('st_sr_mem_confirm_bind_btn');
+  const spaceIdEl = queryPanelEl('st_sr_mem_space_id');
+  const bookNameEl = queryPanelEl('st_sr_mem_book_name');
+  const rangesEl = queryPanelEl('st_sr_mem_confirmed_ranges');
+  const watermarkEl = queryPanelEl('st_sr_mem_watermark');
+  const startInput = /** @type {HTMLInputElement | null} */ (queryPanelEl('st_sr_mem_start_floor'));
+  const endInput = /** @type {HTMLInputElement | null} */ (queryPanelEl('st_sr_mem_end_floor'));
+  const draftBox = queryPanelEl('st_sr_mem_draft_box');
+  const draftTitleInput = /** @type {HTMLInputElement | null} */ (queryPanelEl('st_sr_mem_draft_title'));
+  const draftContentArea = /** @type {HTMLTextAreaElement | null} */ (queryPanelEl('st_sr_mem_draft_content'));
+  const commitBtn = /** @type {HTMLButtonElement | null} */ (queryPanelEl('st_sr_mem_commit_btn'));
+  const retryBtn = /** @type {HTMLButtonElement | null} */ (queryPanelEl('st_sr_mem_retry_btn'));
+  const entriesList = queryPanelEl('st_sr_mem_entries_list');
+
+  const info = await inspectCurrentMemorySpaceForUI(getHostContext());
+  if (gen !== memoryRenderGen || !mountedPanelRoot) return;
+
+  if (!info.available || !info.space) {
+    if (unavailableHint) {
+      unavailableHint.textContent = info.reason || '当前会话暂不可用前尘记忆管理。';
+      unavailableHint.hidden = false;
+    }
+    if (workspaceEl) workspaceEl.hidden = true;
+    return;
+  }
+
+  if (unavailableHint) unavailableHint.hidden = true;
+  if (workspaceEl) workspaceEl.hidden = false;
+
+  const space = info.space;
+
+  // 警告横幅：宿主原生绑定冲突 或 改名/复制/导入待确认
+  if (warnBox && warnText && confirmBindBtn) {
+    if (space.bindingStatus === 'needs_confirm') {
+      warnText.textContent =
+        space.bindingConflictReason || '当前记忆空间归属待确认，已暂停自动写入。';
+      confirmBindBtn.hidden = false;
+      warnBox.hidden = false;
+    } else if (info.nativeBindConflict) {
+      warnText.textContent = `专属记忆书「${space.bookName}」已被宿主原生绑定（${info.nativeBindConflictLabel}），已暂停插件重复注入，建议先在酒馆解绑。`;
+      confirmBindBtn.hidden = true;
+      warnBox.hidden = false;
+    } else {
+      warnBox.hidden = true;
+      confirmBindBtn.hidden = true;
+    }
+  }
+
+  if (spaceIdEl) spaceIdEl.textContent = space.spaceId;
+  if (bookNameEl) bookNameEl.textContent = space.bookName || '-';
+  if (rangesEl) rangesEl.textContent = formatConfirmedRangesLabel(space.confirmedRanges);
+  if (watermarkEl) {
+    watermarkEl.textContent = `第 ${space.lastSummarizedFloor} 楼 / 共 ${info.totalVisibleFloors} 可见楼层`;
+  }
+
+  // 智能预填未整理空档（不覆盖用户手动输入值）
+  if (!opts.preserveInputs && startInput && endInput) {
+    if (info.suggestedRange) {
+      if (!startInput.dataset.userEdited) {
+        startInput.value = String(info.suggestedRange.startFloor);
+      }
+      if (!endInput.dataset.userEdited) {
+        endInput.value = String(info.suggestedRange.endFloor);
+      }
+    } else if (info.totalVisibleFloors > 0) {
+      if (!startInput.dataset.userEdited) startInput.value = '1';
+      if (!endInput.dataset.userEdited) endInput.value = String(info.totalVisibleFloors);
+    }
+  }
+
+  // 待核对/同步失败提案 或 预览草稿展示
+  const activePending = space.pendingBatch;
+  const shownDraft = activePending || activeMemoryDraft;
+  if (draftBox && draftTitleInput && draftContentArea && commitBtn && retryBtn) {
+    if (shownDraft) {
+      draftBox.hidden = false;
+      if (!opts.preserveInputs || activePending) {
+        draftTitleInput.value = shownDraft.title || '';
+        draftContentArea.value = shownDraft.noNewFacts
+          ? '（本区间经核查无新增剧情事实，确认后将推进区间记录）'
+          : shownDraft.content || '';
+      }
+      draftContentArea.readOnly = Boolean(shownDraft.noNewFacts);
+      const isRetryPending = Boolean(
+        activePending &&
+          (activePending.status === 'sync_failed' ||
+            activePending.status === 'deferred_foreground_busy' ||
+            activePending.status === 'pending_commit'),
+      );
+      retryBtn.hidden = !isRetryPending;
+      commitBtn.hidden = isRetryPending;
+    } else {
+      draftBox.hidden = true;
+      retryBtn.hidden = true;
+      commitBtn.hidden = false;
+    }
+  }
+
+  // 已确认/已停用/已失效纪要列表
+  if (entriesList) {
+    entriesList.replaceChildren();
+    const visibleRecords = (space.entries || []).filter((e) => !e.noNewFacts);
+    if (visibleRecords.length === 0) {
+      const emptyEl = document.createElement('div');
+      emptyEl.className = 'st-sr-hint';
+      emptyEl.textContent = '（尚无已确认纪要）';
+      entriesList.appendChild(emptyEl);
+    } else {
+      for (const rec of visibleRecords) {
+        const item = document.createElement('div');
+        item.className = 'st-sr-mem-entry-item';
+        item.dataset.entryId = rec.entryId;
+
+        const head = document.createElement('div');
+        head.className = 'st-sr-mem-entry-head';
+
+        const titleEl = document.createElement('span');
+        titleEl.className = 'st-sr-mem-entry-title';
+        titleEl.textContent = rec.title;
+
+        const toggleBtn = document.createElement('button');
+        toggleBtn.type = 'button';
+        toggleBtn.className = 'menu_button st-sr-chip';
+        const isInvalidated = rec.disableReason === 'source_invalidated';
+        const isUserDisabled = rec.disableReason === 'user_disabled';
+        toggleBtn.textContent = isInvalidated
+          ? '已失效隔离'
+          : isUserDisabled
+            ? '重新启用'
+            : '手动停用';
+        toggleBtn.disabled = isInvalidated;
+        toggleBtn.addEventListener('click', async () => {
+          await setMemoryEntryUserDisabled(getHostContext, rec.entryId, !isUserDisabled);
+          await renderMemoryManagementUI({ preserveInputs: true });
+        });
+
+        head.appendChild(titleEl);
+        head.appendChild(toggleBtn);
+
+        const metaEl = document.createElement('div');
+        metaEl.className = 'st-sr-mem-entry-meta';
+        const statusLabel = isInvalidated
+          ? '来源楼层已变动 · 已隔离'
+          : isUserDisabled
+            ? '用户已停用（不复活）'
+            : '生效中（绿灯按需/衔接）';
+        const editLabel = rec.userEdited ? ' · 已手改保护' : '';
+        metaEl.textContent = `区间 ${rec.startFloor}–${rec.endFloor} 层 · ${statusLabel}${editLabel}`;
+
+        const previewEl = document.createElement('div');
+        previewEl.className = 'st-sr-mem-entry-preview';
+        const previewChars = Array.from(rec.content || '');
+        previewEl.textContent =
+          previewChars.length > 90
+            ? `${previewChars.slice(0, 90).join('')}…`
+            : rec.content || '';
+
+        item.appendChild(head);
+        item.appendChild(metaEl);
+        item.appendChild(previewEl);
+        entriesList.appendChild(item);
+      }
+    }
+  }
+}
+
+/**
+ * 绑定「前尘记忆管理」交互事件（提炼预览、手改落盘、仅重试同步、放弃草稿、归属确认）
+ */
+function bindMemoryManagementControls() {
+  const startInput = /** @type {HTMLInputElement | null} */ (queryPanelEl('st_sr_mem_start_floor'));
+  const endInput = /** @type {HTMLInputElement | null} */ (queryPanelEl('st_sr_mem_end_floor'));
+  const extractBtn = /** @type {HTMLButtonElement | null} */ (queryPanelEl('st_sr_mem_extract_btn'));
+  const commitBtn = /** @type {HTMLButtonElement | null} */ (queryPanelEl('st_sr_mem_commit_btn'));
+  const retryBtn = /** @type {HTMLButtonElement | null} */ (queryPanelEl('st_sr_mem_retry_btn'));
+  const discardBtn = /** @type {HTMLButtonElement | null} */ (queryPanelEl('st_sr_mem_discard_btn'));
+  const confirmBindBtn = /** @type {HTMLButtonElement | null} */ (queryPanelEl('st_sr_mem_confirm_bind_btn'));
+  const feedbackEl = queryPanelEl('st_sr_mem_feedback');
+  const draftTitleInput = /** @type {HTMLInputElement | null} */ (queryPanelEl('st_sr_mem_draft_title'));
+  const draftContentArea = /** @type {HTMLTextAreaElement | null} */ (queryPanelEl('st_sr_mem_draft_content'));
+
+  const setFeedback = (/** @type {string} */ msg) => {
+    if (feedbackEl) feedbackEl.textContent = msg;
+  };
+
+  if (startInput) {
+    startInput.addEventListener('input', () => {
+      startInput.dataset.userEdited = '1';
+    });
+  }
+  if (endInput) {
+    endInput.addEventListener('input', () => {
+      endInput.dataset.userEdited = '1';
+    });
+  }
+
+  if (confirmBindBtn) {
+    confirmBindBtn.addEventListener('click', async () => {
+      const res = await confirmCurrentMemorySpaceBinding(getHostContext);
+      setFeedback(res.ok ? '已确认当前记忆空间归属。' : '当前会话无法确认记忆空间归属。');
+      await renderMemoryManagementUI({ preserveInputs: true });
+    });
+  }
+
+  if (extractBtn) {
+    extractBtn.addEventListener('click', async () => {
+      if (memoryOpInProgress) return;
+      memoryOpInProgress = true;
+      extractBtn.disabled = true;
+      setFeedback('正在调用辅助模型提炼所选区间纪要（仅取材授权可见对话）...');
+      try {
+        const sFloor = Number(startInput?.value) || 1;
+        const eFloor = Number(endInput?.value) || sFloor;
+        const res = await extractManualSummaryProposal(getHostContext, {
+          startFloor: sFloor,
+          endFloor: eFloor,
+          onlyFillGaps: true,
+        });
+        if (!res.ok) {
+          setFeedback(res.userMessage);
+          return;
+        }
+        activeMemoryDraft = res.proposal;
+        setFeedback(
+          res.proposal.noNewFacts
+            ? `已核查 ${res.targetRange[0]}–${res.targetRange[1]} 层：无新增剧情事实，点「确认落盘」即可推进水位。`
+            : `已提炼 ${res.targetRange[0]}–${res.targetRange[1]} 层纪要草稿，可在下方手改后点击「确认落盘」。`,
+        );
+        await renderMemoryManagementUI({ preserveInputs: true });
+      } finally {
+        memoryOpInProgress = false;
+        extractBtn.disabled = false;
+      }
+    });
+  }
+
+  if (commitBtn) {
+    commitBtn.addEventListener('click', async () => {
+      if (memoryOpInProgress || !activeMemoryDraft) return;
+      memoryOpInProgress = true;
+      commitBtn.disabled = true;
+      setFeedback('正在安全落盘并执行独立持久化核验...');
+      try {
+        const res = await commitMemorySummaryProposal(getHostContext, activeMemoryDraft, {
+          editedTitle: draftTitleInput?.value ?? activeMemoryDraft.title,
+          editedContent: activeMemoryDraft.noNewFacts
+            ? ''
+            : draftContentArea?.value ?? activeMemoryDraft.content,
+        });
+        setFeedback(res.userMessage);
+        if (res.ok) {
+          activeMemoryDraft = null;
+          if (startInput) delete startInput.dataset.userEdited;
+          if (endInput) delete endInput.dataset.userEdited;
+          await renderLorebookChecklistUI({ forceHostRefresh: false });
+        }
+        await renderMemoryManagementUI();
+      } finally {
+        memoryOpInProgress = false;
+        commitBtn.disabled = false;
+      }
+    });
+  }
+
+  if (retryBtn) {
+    retryBtn.addEventListener('click', async () => {
+      if (memoryOpInProgress) return;
+      memoryOpInProgress = true;
+      retryBtn.disabled = true;
+      setFeedback('正在执行仅重试同步（0 额外辅助 AI 调用，先对账独立持久化视图）...');
+      try {
+        const res = await retrySyncPendingMemoryBatch(getHostContext);
+        setFeedback(res.userMessage);
+        if (res.ok) {
+          activeMemoryDraft = null;
+          if (startInput) delete startInput.dataset.userEdited;
+          if (endInput) delete endInput.dataset.userEdited;
+          await renderLorebookChecklistUI({ forceHostRefresh: false });
+        }
+        await renderMemoryManagementUI();
+      } finally {
+        memoryOpInProgress = false;
+        retryBtn.disabled = false;
+      }
+    });
+  }
+
+  if (discardBtn) {
+    discardBtn.addEventListener('click', async () => {
+      activeMemoryDraft = null;
+      await discardPendingMemoryBatch(getHostContext);
+      setFeedback('已放弃待核对草稿。');
+      await renderMemoryManagementUI({ preserveInputs: true });
+    });
+  }
 }
 
 /**
@@ -3406,8 +3850,12 @@ async function mountSettingsPanelIfPossible() {
     syncFormFromConfig();
     bindPanelControls();
     await renderLorebookChecklistUI({ forceHostRefresh: false });
+    await renderMemoryManagementUI();
     subscribeDebugState(renderSanitizedDebugPanel);
     subscribeCooldownState(renderFailoverPanelUI);
+    subscribeMemoryState(() => {
+      void renderMemoryManagementUI({ preserveInputs: true });
+    });
   } catch {
     // 静默隔离 UI 面板加载错误，不影响拦截器核心功能
   } finally {
@@ -3450,6 +3898,7 @@ async function initExtension() {
         void mountSettingsPanelIfPossible();
         void renderLorebookChecklistUI({ forceHostRefresh: false });
         renderMarkdownDocsListUI();
+        void renderMemoryManagementUI();
       });
     }
     if (evTypes.CHAT_CHANGED) {
@@ -3457,24 +3906,34 @@ async function initExtension() {
         uiSessionGeneration += 1;
         mdImportOpSeq += 1;
         vertexImportOpSeq += 1;
+        activeMemoryDraft = null;
         closeMarkdownDocEditorUI();
         const importScopeEl = queryPanelEl('st_sr_md_import_scope');
         if (importScopeEl) delete importScopeEl.dataset.userTouched;
+        const memStartEl = queryPanelEl('st_sr_mem_start_floor');
+        const memEndEl = queryPanelEl('st_sr_mem_end_floor');
+        if (memStartEl) delete memStartEl.dataset.userEdited;
+        if (memEndEl) delete memEndEl.dataset.userEdited;
+        const memFbEl = queryPanelEl('st_sr_mem_feedback');
+        if (memFbEl) memFbEl.textContent = '';
         syncImportScopeSelectorUI({ resetSelection: true });
         renderMarkdownDocsListUI();
         const testStatus = queryPanelEl('st_sr_test_conn_status');
         if (testStatus) testStatus.textContent = '';
         void renderLorebookChecklistUI({ forceHostRefresh: false });
+        void renderMemoryManagementUI();
       });
     }
     if (evTypes.SETTINGS_UPDATED) {
       evSrc.on(evTypes.SETTINGS_UPDATED, () => {
         void renderLorebookChecklistUI({ forceHostRefresh: false });
+        void renderMemoryManagementUI({ preserveInputs: true });
       });
     }
     if (evTypes.WORLDINFO_UPDATED) {
       evSrc.on(evTypes.WORLDINFO_UPDATED, () => {
         void renderLorebookChecklistUI({ forceHostRefresh: false });
+        void renderMemoryManagementUI({ preserveInputs: true });
       });
     }
   }

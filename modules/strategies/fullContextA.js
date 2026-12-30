@@ -18,7 +18,13 @@ import { buildEntryPreview } from '../dataSources.js';
  * @returns {string}
  */
 export function formatIndexCandidateLine(entry, previewChars = 80) {
-  const parts = [`[${entry.id}] ${entry.title}`];
+  const sourcePrefix =
+    entry.source === 'memory'
+      ? entry.meta?.memoryKind === 'summary'
+        ? '[前尘·纪要] '
+        : '[前尘] '
+      : '';
+  const parts = [`[${entry.id}] ${sourcePrefix}${entry.title}`];
   const topTags = Array.isArray(entry.tags)
     ? entry.tags.filter((t) => typeof t === 'string' && t.trim()).map((t) => t.trim()).slice(0, 6)
     : [];
@@ -34,16 +40,18 @@ export function formatIndexCandidateLine(entry, previewChars = 80) {
 }
 
 /**
- * 构造仅含最小外发字段的辅助模型用户载荷 (§4.2 & v1.6 §2.2)
+ * 构造仅含最小外发字段的辅助模型用户载荷 (§4.2, v1.6 §2.2 & v2.0 Batch 1A §2.4)
  * @param {import('./baseStrategy.js').RetrievalContext} context
  * @param {ReadonlyArray<Readonly<import('./baseStrategy.js').StandardEntry>>} entries
  * @param {number} maxEntries
- * @param {{ retrievalInputMode?: 'index' | 'full'; indexPreviewChars?: number }} [modeOpts]
+ * @param {{ retrievalInputMode?: 'index' | 'full'; indexPreviewChars?: number; maxMemoryEntries?: number }} [modeOpts]
  * @returns {string}
  */
 export function buildStrategyAUserPayload(context, entries, maxEntries, modeOpts = {}) {
   const inputMode = modeOpts.retrievalInputMode === 'full' ? 'full' : 'index';
   const previewChars = Number(modeOpts.indexPreviewChars) || 80;
+  const hasMemoryEntries = entries.some((e) => e.source === 'memory');
+  const maxMemoryEntries = Math.max(0, Number(modeOpts.maxMemoryEntries ?? 3));
   const isAssistantContinue = Boolean(context.isContinue && context.latestRole === 'assistant');
 
   /** @type {ReadonlyArray<import('./baseStrategy.js').RetrievalMessage>} */
@@ -80,15 +88,21 @@ export function buildStrategyAUserPayload(context, entries, maxEntries, modeOpts
       ]
     : ['【本轮最新用户输入】：', context.latestInput];
 
+  const quotaHint =
+    hasMemoryEntries && maxMemoryEntries > 0
+      ? `【检索数量上限】：卷宗静态设定最多选择 ${maxEntries} 条，前尘记忆最多另选 ${maxMemoryEntries} 条（各自独立名额，宁缺毋滥）。`
+      : `【检索数量上限】：最多选择 ${maxEntries} 条最相关词条（宁缺毋滥）。`;
+
   if (inputMode === 'full') {
     const minimalCandidates = entries.map((e) => ({
       id: e.id,
+      ...(e.source === 'memory' ? { kind: 'memory' } : {}),
       title: e.title,
       content: e.content,
     }));
 
     return [
-      `【检索数量上限】：最多选择 ${maxEntries} 条最相关词条（宁缺毋滥）。`,
+      quotaHint,
       '',
       '【近期对话历史】：',
       historyLines.length > 0 ? historyLines.join('\n\n') : '（无更早历史）',
@@ -103,7 +117,7 @@ export function buildStrategyAUserPayload(context, entries, maxEntries, modeOpts
   // 默认 index 模式：紧凑目录清单，大幅节省辅助模型输入 Token
   const catalogLines = entries.map((e) => formatIndexCandidateLine(e, previewChars));
   return [
-    `【检索数量上限】：最多选择 ${maxEntries} 条最相关词条（宁缺毋滥）。`,
+    quotaHint,
     '',
     '【近期对话历史】：',
     historyLines.length > 0 ? historyLines.join('\n\n') : '（无更早历史）',
@@ -113,6 +127,170 @@ export function buildStrategyAUserPayload(context, entries, maxEntries, modeOpts
     '【候选设定目录（仅允许从以下 [id] 中选择）】：',
     catalogLines.join('\n'),
   ].join('\n');
+}
+
+/**
+ * 辅助输入超限降级保护（v2.0 Batch 1A §2.4.3 & V39）：
+ * 当新增记忆导致辅助输入超出 auxTokenBudget 时，优先裁减较早/低优先级旧前尘记忆，
+ * 绝不让新增记忆导致整轮卷宗静态设定停止检索（aux_over_budget）。
+ *
+ * @param {import('./baseStrategy.js').RetrievalContext} context
+ * @param {ReadonlyArray<Readonly<import('./baseStrategy.js').StandardEntry>>} entries
+ * @param {import('./baseStrategy.js').RetrievalConfig} config
+ * @param {number} auxTokenBudget
+ * @returns {{
+ *   ok: boolean;
+ *   effectiveEntries: ReadonlyArray<Readonly<import('./baseStrategy.js').StandardEntry>>;
+ *   userPayload: string;
+ *   estimatedInputTokens: number;
+ *   auxDegradation: import('./baseStrategy.js').AuxDegradationInfo | null;
+ * }}
+ */
+function prepareAuxPayloadWithMemoryDegradation(context, entries, config, auxTokenBudget) {
+  const modeOpts = {
+    retrievalInputMode: /** @type {'index' | 'full'} */ (
+      config.retrievalInputMode === 'full' ? 'full' : 'index'
+    ),
+    indexPreviewChars: config.indexPreviewChars || 80,
+    maxMemoryEntries: config.maxMemoryEntries ?? 3,
+  };
+  const systemTokens = estimateTokensConservative(config.systemPrompt);
+
+  const measure = (/** @type {ReadonlyArray<Readonly<import('./baseStrategy.js').StandardEntry>>} */ list) => {
+    const payload = buildStrategyAUserPayload(context, list, config.maxEntries, modeOpts);
+    return {
+      payload,
+      tokens: systemTokens + estimateTokensConservative(payload),
+    };
+  };
+
+  const fullMeasure = measure(entries);
+  if (fullMeasure.tokens <= auxTokenBudget) {
+    return {
+      ok: true,
+      effectiveEntries: entries,
+      userPayload: fullMeasure.payload,
+      estimatedInputTokens: fullMeasure.tokens,
+      auxDegradation: null,
+    };
+  }
+
+  // 分离静态卷宗与前尘记忆；若无记忆可裁减则沿用既有 aux_over_budget 行为
+  /** @type {Array<{ entry: Readonly<import('./baseStrategy.js').StandardEntry>; origIdx: number }>} */
+  const staticItems = [];
+  /** @type {Array<{ entry: Readonly<import('./baseStrategy.js').StandardEntry>; origIdx: number; endFloor: number }>} */
+  const memoryItems = [];
+
+  for (let i = 0; i < entries.length; i += 1) {
+    const item = entries[i];
+    if (item.source === 'memory') {
+      const endFloor = Array.isArray(item.meta?.floorRange)
+        ? Number(item.meta.floorRange[1]) || 0
+        : 0;
+      memoryItems.push({ entry: item, origIdx: i, endFloor });
+    } else {
+      staticItems.push({ entry: item, origIdx: i });
+    }
+  }
+
+  if (memoryItems.length === 0) {
+    return {
+      ok: false,
+      effectiveEntries: entries,
+      userPayload: fullMeasure.payload,
+      estimatedInputTokens: fullMeasure.tokens,
+      auxDegradation: null,
+    };
+  }
+
+  // 校验只保留静态卷宗（0 条前尘）是否可装入预算；若连静态卷宗都装不下则如实返回 aux_over_budget
+  const staticOnlyEntries = staticItems.map((s) => s.entry);
+  if (staticOnlyEntries.length > 0) {
+    const staticOnlyMeasure = measure(staticOnlyEntries);
+    if (staticOnlyMeasure.tokens > auxTokenBudget) {
+      return {
+        ok: false,
+        effectiveEntries: entries,
+        userPayload: fullMeasure.payload,
+        estimatedInputTokens: fullMeasure.tokens,
+        auxDegradation: null,
+      };
+    }
+  }
+
+  // 按最新优先排序前尘记忆（较晚楼层优先保留，较早旧记忆优先裁减）
+  const prioritizedMemories = [...memoryItems].sort((a, b) =>
+    b.endFloor !== a.endFloor ? b.endFloor - a.endFloor : b.origIdx - a.origIdx,
+  );
+
+  /**
+   * 构造保留前 k 条最高优先前尘记忆的组合列表（还原原始相对顺序）
+   * @param {number} k
+   */
+  const combineTopK = (k) => {
+    const keptSet = new Set(prioritizedMemories.slice(0, k).map((m) => m.origIdx));
+    return entries.filter((e, idx) => e.source !== 'memory' || keptSet.has(idx));
+  };
+
+  // 二分查找在 auxTokenBudget 内可保留的最大前尘记忆数 k
+  let lo = staticOnlyEntries.length > 0 ? 0 : 1;
+  let hi = prioritizedMemories.length - 1;
+  let bestK = -1;
+  let bestPayload = '';
+  let bestTokens = Infinity;
+  /** @type {ReadonlyArray<Readonly<import('./baseStrategy.js').StandardEntry>>} */
+  let bestEntries = staticOnlyEntries;
+
+  while (lo <= hi) {
+    const mid = Math.floor((lo + hi) / 2);
+    const candidate = combineTopK(mid);
+    if (candidate.length === 0) {
+      lo = mid + 1;
+      continue;
+    }
+    const m = measure(candidate);
+    if (m.tokens <= auxTokenBudget) {
+      bestK = mid;
+      bestPayload = m.payload;
+      bestTokens = m.tokens;
+      bestEntries = candidate;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+
+  if (bestK < 0) {
+    return {
+      ok: false,
+      effectiveEntries: entries,
+      userPayload: fullMeasure.payload,
+      estimatedInputTokens: fullMeasure.tokens,
+      auxDegradation: null,
+    };
+  }
+
+  const droppedMemoryCount = memoryItems.length - bestK;
+  /** @type {import('./baseStrategy.js').AuxDegradationInfo} */
+  const auxDegradation = Object.freeze({
+    degraded: droppedMemoryCount > 0,
+    droppedMemoryCount,
+    keptMemoryCount: bestK,
+    originalMemoryCount: memoryItems.length,
+    reason: 'aux_input_budget_trim_old_memory',
+    summaryText:
+      bestK > 0
+        ? `辅助输入超限：已优先裁减 ${droppedMemoryCount} 条较早旧前尘记忆（保留 ${bestK}/${memoryItems.length} 条），以保全卷宗正常检索。`
+        : `辅助输入超限：已临时裁减全部 ${droppedMemoryCount} 条按需前尘记忆，以保全卷宗正常检索。`,
+  });
+
+  return {
+    ok: true,
+    effectiveEntries: bestEntries,
+    userPayload: bestPayload,
+    estimatedInputTokens: bestTokens,
+    auxDegradation,
+  };
 }
 
 /**
@@ -150,29 +328,40 @@ export function createFullContextStrategyA(deps) {
         return { status: 'skipped', reason: 'aux_over_budget' };
       }
 
-      const userPayload = buildStrategyAUserPayload(context, entries, config.maxEntries, {
-        retrievalInputMode: config.retrievalInputMode === 'full' ? 'full' : 'index',
-        indexPreviewChars: config.indexPreviewChars || 80,
-      });
-      const estimatedInputTokens =
-        estimateTokensConservative(config.systemPrompt) + estimateTokensConservative(userPayload);
-
-      if (estimatedInputTokens > options.auxTokenBudget) {
+      const prepared = prepareAuxPayloadWithMemoryDegradation(
+        context,
+        entries,
+        config,
+        options.auxTokenBudget,
+      );
+      if (!prepared.ok) {
         return { status: 'skipped', reason: 'aux_over_budget' };
       }
+
+      const effectiveEntries = prepared.effectiveEntries;
+      const userPayload = prepared.userPayload;
+      const estimatedInputTokens = prepared.estimatedInputTokens;
+      const auxDegradation = prepared.auxDegradation;
 
       const response = await deps.requestSelectionJson({
         systemPrompt: config.systemPrompt,
         userPayload,
-        entriesCount: entries.length,
-        candidateIds: entries.map((e) => e.id),
+        entriesCount: effectiveEntries.length,
+        candidateIds: effectiveEntries.map((e) => e.id),
         signal: options.signal,
         deadlineMs: options.deadlineMs,
       });
 
       const diagWithAuxTokens = response.diagnostics
-        ? { ...response.diagnostics, auxInputTokens: estimatedInputTokens }
-        : { auxInputTokens: estimatedInputTokens };
+        ? {
+            ...response.diagnostics,
+            auxInputTokens: estimatedInputTokens,
+            ...(auxDegradation ? { auxDegradation } : {}),
+          }
+        : {
+            auxInputTokens: estimatedInputTokens,
+            ...(auxDegradation ? { auxDegradation } : {}),
+          };
 
       if (!response.ok) {
         return {
@@ -182,13 +371,29 @@ export function createFullContextStrategyA(deps) {
         };
       }
 
-      return validateAndMapModelSelection(
+      const validated = validateAndMapModelSelection(
         response.data,
-        entries,
+        effectiveEntries,
         config.maxEntries,
         diagWithAuxTokens,
-        { enableSummary: Boolean(config.enableSummary) },
+        {
+          enableSummary: Boolean(config.enableSummary),
+          maxMemoryEntries: config.maxMemoryEntries ?? 3,
+        },
       );
+
+      if (auxDegradation?.degraded && (validated.status === 'ok' || validated.status === 'empty')) {
+        const mergedWarnings = Object.freeze([
+          ...(validated.warnings || []),
+          `aux_memory_degraded:${auxDegradation.droppedMemoryCount}`,
+        ]);
+        return {
+          ...validated,
+          warnings: mergedWarnings,
+        };
+      }
+
+      return validated;
     },
   };
 }

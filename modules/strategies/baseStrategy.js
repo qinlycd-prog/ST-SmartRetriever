@@ -14,6 +14,12 @@ export { MAX_SUMMARY_CHARS };
  * @property {number} [timestamp]
  * @property {number} [importance]
  * @property {string} [category]
+ * @property {boolean} [passthroughConstant]
+ * @property {'summary'} [memoryKind]
+ * @property {'recent_continuity' | 'on_demand'} [memoryMode]
+ * @property {string} [spaceId]
+ * @property {string} [entryId]
+ * @property {string} [batchId]
  */
 
 /**
@@ -52,6 +58,7 @@ export { MAX_SUMMARY_CHARS };
 /**
  * @typedef {Object} RetrievalConfig
  * @property {number} maxEntries
+ * @property {number} [maxMemoryEntries]
  * @property {string} systemPrompt
  * @property {'index' | 'full'} [retrievalInputMode]
  * @property {number} [indexPreviewChars]
@@ -70,6 +77,16 @@ export { MAX_SUMMARY_CHARS };
  */
 
 /**
+ * @typedef {Object} AuxDegradationInfo
+ * @property {boolean} degraded
+ * @property {number} droppedMemoryCount
+ * @property {number} keptMemoryCount
+ * @property {number} originalMemoryCount
+ * @property {string} reason
+ * @property {string} summaryText
+ */
+
+/**
  * @typedef {Object} RetrievalDiagnostics
  * @property {string | null} [finishReason]
  * @property {string} [rawPreview]
@@ -80,6 +97,7 @@ export { MAX_SUMMARY_CHARS };
  * @property {number | null} [httpStatus]
  * @property {number} [elapsedMs]
  * @property {number} [auxInputTokens]
+ * @property {AuxDegradationInfo | null} [auxDegradation]
  */
 
 /**
@@ -233,6 +251,14 @@ export function validateAndMapModelSelection(
   /** @type {RankedEntryRef[]} */
   const ranked = [];
   const limit = Math.max(1, Number(maxEntries) || 8);
+  const memoryLimit = Math.max(
+    0,
+    options?.maxMemoryEntries !== undefined && Number.isFinite(Number(options.maxMemoryEntries))
+      ? Number(options.maxMemoryEntries)
+      : 3,
+  );
+  let staticCount = 0;
+  let memoryCount = 0;
 
   for (const rawId of rawJson.top_ids) {
     if (typeof rawId !== 'string') {
@@ -250,7 +276,13 @@ export function validateAndMapModelSelection(
       continue;
     }
     seenSourceKeys.add(matched.sourceKey);
-    if (ranked.length < limit) {
+    if (matched.source === 'memory') {
+      if (memoryCount < memoryLimit) {
+        memoryCount += 1;
+        ranked.push(Object.freeze({ sourceKey: matched.sourceKey, version: matched.version }));
+      }
+    } else if (staticCount < limit) {
+      staticCount += 1;
       ranked.push(Object.freeze({ sourceKey: matched.sourceKey, version: matched.version }));
     }
   }

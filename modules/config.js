@@ -765,6 +765,12 @@ export function createDefaultConfig() {
     memoryConfig: {
       enabled: false,
       defaultScope: 'chat',
+      recentWindowFloors: 10,
+      memoryBudgetCap: 1500,
+      lorebookBudgetCap: 2500,
+      maxRecentSummaries: 3,
+      maxOnDemandSummaries: 3,
+      knownSpaceBooks: {},
     },
     dataSources: {
       lorebooks: [],
@@ -1409,6 +1415,50 @@ export function migrateAndNormalizeConfig(raw) {
       defaultScope: ['chat', 'character', 'global'].includes(memRaw.defaultScope)
         ? memRaw.defaultScope
         : 'chat',
+      recentWindowFloors: clampInt(
+        memRaw.recentWindowFloors,
+        0,
+        100,
+        defaults.memoryConfig.recentWindowFloors,
+      ),
+      memoryBudgetCap: clampInt(
+        memRaw.memoryBudgetCap,
+        100,
+        50000,
+        defaults.memoryConfig.memoryBudgetCap,
+      ),
+      lorebookBudgetCap: clampInt(
+        memRaw.lorebookBudgetCap,
+        100,
+        100000,
+        defaults.memoryConfig.lorebookBudgetCap,
+      ),
+      maxRecentSummaries: clampInt(
+        memRaw.maxRecentSummaries,
+        0,
+        10,
+        defaults.memoryConfig.maxRecentSummaries,
+      ),
+      maxOnDemandSummaries: clampInt(
+        memRaw.maxOnDemandSummaries,
+        0,
+        10,
+        defaults.memoryConfig.maxOnDemandSummaries,
+      ),
+      knownSpaceBooks: (() => {
+        /** @type {Record<string, string>} */
+        const out = {};
+        if (memRaw.knownSpaceBooks && typeof memRaw.knownSpaceBooks === 'object' && !Array.isArray(memRaw.knownSpaceBooks)) {
+          for (const [bookName, spaceId] of Object.entries(memRaw.knownSpaceBooks)) {
+            const cleanBook = typeof bookName === 'string' ? bookName.trim() : '';
+            const cleanSpace = typeof spaceId === 'string' ? spaceId.trim() : '';
+            if (cleanBook && cleanSpace) {
+              out[cleanBook] = cleanSpace;
+            }
+          }
+        }
+        return out;
+      })(),
     },
     dataSources: {
       lorebooks: [...globalSelectedWorldbooks],
@@ -2167,8 +2217,66 @@ export function getRetrievalConfigFingerprint(cfg, runtimeRoute = {}) {
     lorebooks: effectiveBooks,
     passthroughBooks,
     yieldedDualBoundBooks,
+    memoryEnabled: Boolean(cfg.memoryConfig?.enabled),
+    memoryRecentWindowFloors: Number(cfg.memoryConfig?.recentWindowFloors ?? 10),
+    memoryMaxRecent: Number(cfg.memoryConfig?.maxRecentSummaries ?? 3),
+    memoryMaxOnDemand: Number(cfg.memoryConfig?.maxOnDemandSummaries ?? 3),
+    memorySpaceSig: typeof runtimeRoute.memorySpaceSig === 'string' ? runtimeRoute.memorySpaceSig : '',
     mockEnabled: Boolean(cfg.stage1Mock?.enabled),
     mockScenario: cfg.stage1Mock?.enabled ? cfg.stage1Mock?.scenario : 'off',
   });
   return hashStringFNV1a(payload);
+}
+
+/**
+ * 登记已知的专属前尘记忆世界书名称映射（用于普通外挂书 UI 与 dataSources 候选加载双处同步排除，v2.0 Batch 1A §2.1）
+ * 绝不把专属记忆书加入全局或角色普通外挂列表。
+ *
+ * @param {() => any} getContextFn
+ * @param {string} bookName
+ * @param {string} spaceId
+ * @returns {Record<string, any>}
+ */
+export function registerKnownMemorySpaceBook(getContextFn, bookName, spaceId) {
+  const cleanBook = typeof bookName === 'string' ? bookName.trim() : '';
+  const cleanSpace = typeof spaceId === 'string' ? spaceId.trim() : '';
+  if (!cleanBook || !cleanSpace) {
+    return getConfig(getContextFn);
+  }
+  return mutateConfig(
+    getContextFn,
+    (draft) => {
+      if (!draft.memoryConfig || typeof draft.memoryConfig !== 'object') {
+        draft.memoryConfig = createDefaultConfig().memoryConfig;
+      }
+      if (!draft.memoryConfig.knownSpaceBooks || typeof draft.memoryConfig.knownSpaceBooks !== 'object') {
+        draft.memoryConfig.knownSpaceBooks = {};
+      }
+      draft.memoryConfig.knownSpaceBooks[cleanBook] = cleanSpace;
+      // 同步确保该专属记忆书不会残留于普通外挂列表或蓝灯直通映射中
+      if (Array.isArray(draft.dataSources?.globalSelectedWorldbooks)) {
+        draft.dataSources.globalSelectedWorldbooks =
+          draft.dataSources.globalSelectedWorldbooks.filter((/** @type {string} */ b) => b !== cleanBook);
+      }
+      if (Array.isArray(draft.dataSources?.lorebooks)) {
+        draft.dataSources.lorebooks = draft.dataSources.lorebooks.filter(
+          (/** @type {string} */ b) => b !== cleanBook,
+        );
+      }
+      if (
+        draft.dataSources?.characterWorldbookBindings &&
+        typeof draft.dataSources.characterWorldbookBindings === 'object'
+      ) {
+        for (const [k, arr] of Object.entries(draft.dataSources.characterWorldbookBindings)) {
+          if (Array.isArray(arr) && arr.includes(cleanBook)) {
+            draft.dataSources.characterWorldbookBindings[k] = arr.filter((b) => b !== cleanBook);
+          }
+        }
+      }
+      if (draft.dataSources?.constantPassthroughBooks?.[cleanBook]) {
+        delete draft.dataSources.constantPassthroughBooks[cleanBook];
+      }
+    },
+    { bumpVersion: false, reason: 'register_memory_space_book' },
+  );
 }
