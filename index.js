@@ -362,12 +362,18 @@ function buildInlineCardElement(snapshot, prevState = {}) {
   iconEl.setAttribute('aria-hidden', 'true');
   iconEl.textContent = isError ? '⚠' : '📜';
 
+  const constTok = Math.max(0, Number(snapshot.constantTokens) || 0);
+  const dynTok =
+    snapshot.dynamicTokens !== undefined
+      ? Math.max(0, Number(snapshot.dynamicTokens) || 0)
+      : Math.max(0, Math.max(0, Number(snapshot.injectTokens) || 0) - constTok);
+
   const titleEl = document.createElement('span');
   titleEl.className = 'st-sr-ic-title';
   if (isError && snapshot.errorInfo) {
     titleEl.textContent =
       snapshot.constantIncludedCount > 0
-        ? `SR 绿灯失败 · 已保留蓝灯 ~${snapshot.injectTokens}t`
+        ? `SR 绿灯失败 · 已保留蓝灯 ~${constTok || snapshot.injectTokens}t`
         : `SR 检索失败 · ${snapshot.errorInfo.shortLabel}`;
   } else if (isZeroCandidateEmpty) {
     const emptySub =
@@ -384,12 +390,13 @@ function buildInlineCardElement(snapshot, prevState = {}) {
     const trigCount = Math.max(0, Number(snapshot.nativeTriggeredCount) || 0);
     titleEl.textContent =
       directTok > 0
-        ? `SR 注入 ~${directTok}t · 已提交 ${trigCount} 条触发词（未确认）`
+        ? `SR 注入 ~${directTok}t（蓝灯 ~${constTok}t + 绿灯 ~${dynTok}t）· 已提交 ${trigCount} 条触发词（未确认）`
         : 'SR 已提交触发词 · 待宿主激活（未确认）';
   } else {
     const totalTok = Math.max(0, snapshot.userTokens) + Math.max(0, snapshot.injectTokens);
-    titleEl.textContent = `SR 注入 ~${snapshot.injectTokens}t · 本条合计 ~${totalTok}t`;
+    titleEl.textContent = `SR 注入 ~${snapshot.injectTokens}t（蓝灯 ~${constTok}t + 绿灯 ~${dynTok}t）· 本条合计 ~${totalTok}t`;
   }
+  titleEl.title = titleEl.textContent;
 
   leftBox.appendChild(iconEl);
   leftBox.appendChild(titleEl);
@@ -420,16 +427,27 @@ function buildInlineCardElement(snapshot, prevState = {}) {
   bodyEl.className = 'st-sr-ic-body';
   bodyEl.hidden = !expanded;
 
-  // 2A. 顶部紧凑元信息条
+  // 2A. 顶部紧凑元信息条（含拆显蓝灯/绿灯 Token，窄屏展开后完整可读 v1.7.1 §2.2）
   const metaRow = document.createElement('div');
   metaRow.className = 'st-sr-ic-meta';
   const metaLeft = document.createElement('span');
   metaLeft.textContent = resolveInlineCardMetaLeft(snapshot);
   const metaRight = document.createElement('span');
-  metaRight.textContent = `辅助输入 ~${snapshot.auxInputTokens}t · ${formatInlineCardElapsed(snapshot.elapsedMs)}`;
+  metaRight.textContent =
+    constTok > 0
+      ? `蓝灯 ~${constTok}t + 绿灯 ~${dynTok}t · 辅助输入 ~${snapshot.auxInputTokens}t · ${formatInlineCardElapsed(snapshot.elapsedMs)}`
+      : `辅助输入 ~${snapshot.auxInputTokens}t · ${formatInlineCardElapsed(snapshot.elapsedMs)}`;
   metaRow.appendChild(metaLeft);
   metaRow.appendChild(metaRight);
   bodyEl.appendChild(metaRow);
+
+  // 2A-1. 超大蓝灯非阻断轻量提醒（绝不丢弃或截断蓝灯 v1.7.1 §2.2）
+  if (snapshot.constantLargeWarning && constTok > 0) {
+    const constWarnEl = document.createElement('div');
+    constWarnEl.className = 'st-sr-ic-const-warn';
+    constWarnEl.textContent = `提示：本轮常驻蓝灯合计约 ~${constTok}t，体积较大（已无条件全量透传，不占绿灯检索预算）；如需精简请前往世界书调整灯色。`;
+    bodyEl.appendChild(constWarnEl);
+  }
 
   // 2A-2. 双绑避让或绑定状态待确认元信息提示 (v1.7.0 §2.2)
   const yieldedList = Array.isArray(snapshot.yieldedDualBoundBooks)
@@ -669,18 +687,9 @@ function buildInlineCardElement(snapshot, prevState = {}) {
     skippedList.className = 'st-sr-ic-skipped-list';
     for (const item of snapshot.skippedEntries) {
       const li = document.createElement('li');
-      const srcName =
-        item.reason === 'constant_over_budget'
-          ? '世书·蓝灯'
-          : item.source === 'markdown'
-            ? '文档'
-            : '世书';
+      const srcName = item.source === 'markdown' ? '文档' : '世书';
       const reasonText =
-        item.reason === 'duplicate_merged'
-          ? '跨来源去重合并'
-          : item.reason === 'constant_over_budget'
-            ? '蓝灯超预算跳过'
-            : '单条超预算跳过';
+        item.reason === 'duplicate_merged' ? '跨来源去重合并' : '单条超预算跳过';
       li.textContent = `${item.title}（${srcName}）— ${reasonText}`;
       skippedList.appendChild(li);
     }
@@ -1459,7 +1468,7 @@ async function renderLorebookChecklistUI(opts = {}) {
       } else if (!hostBindings.verified) {
         constTitleSpan.textContent = '蓝灯直通（绑定状态待确认 · 已暂停自动直通）';
       } else {
-        constTitleSpan.textContent = '蓝灯直通（将本书常驻词条直注主提示，计入主注入预算）';
+        constTitleSpan.textContent = '蓝灯直通（将本书常驻词条无条件全量透传，不占绿灯检索预算）';
       }
 
       constToggleLabel.appendChild(constCheckbox);
@@ -2136,7 +2145,17 @@ function renderSanitizedDebugPanel(state) {
 
   setText('st_sr_dbg_seq', `#${state.seq}`);
   setText('st_sr_dbg_latency', `${state.elapsedMs ?? state.latencyMs} ms`);
-  setText('st_sr_dbg_tokens', `${state.estimatedTokens} tok`);
+  const dbgConstTok = Number(state.constantTokens) || 0;
+  const dbgDynTok =
+    typeof state.dynamicTokens === 'number'
+      ? state.dynamicTokens
+      : Math.max(0, (Number(state.estimatedTokens) || 0) - dbgConstTok);
+  setText(
+    'st_sr_dbg_tokens',
+    dbgConstTok > 0
+      ? `${state.estimatedTokens} tok（蓝灯 ${dbgConstTok} + 绿灯 ${dbgDynTok}）`
+      : `${state.estimatedTokens} tok`,
+  );
   setText(
     'st_sr_dbg_key_state',
     state.clearFailure
@@ -2240,15 +2259,15 @@ function renderSanitizedDebugPanel(state) {
           item.budgetSkippedCount && item.budgetSkippedCount > 0
             ? ` [超预算:${item.budgetSkippedCount}]`
             : '';
+        const constTokSuffix =
+          typeof item.constantTokens === 'number' && item.constantTokens > 0
+            ? `·~${item.constantTokens}t`
+            : '';
         const constPart =
           item.constantIncludedCount && item.constantIncludedCount > 0
             ? item.reason === 'constant_passthrough_only'
-              ? ` [蓝灯直通:${item.constantIncludedCount}·0辅助请求]`
-              : ` [蓝灯直通:${item.constantIncludedCount}]`
-            : '';
-        const constSkipPart =
-          item.constantBudgetSkippedCount && item.constantBudgetSkippedCount > 0
-            ? ` [蓝灯超预算:${item.constantBudgetSkippedCount}]`
+              ? ` [蓝灯直通:${item.constantIncludedCount}${constTokSuffix}·0辅助请求]`
+              : ` [蓝灯直通:${item.constantIncludedCount}${constTokSuffix}]`
             : '';
         const yieldPart =
           item.yieldedDualBoundCount && item.yieldedDualBoundCount > 0
@@ -2256,7 +2275,7 @@ function renderSanitizedDebugPanel(state) {
             : '';
         const summaryTag = formatSummaryLogTag(item.summaryStatus);
         const errorTag = item.errorShortLabel ? ` [错误:${item.errorShortLabel}]` : '';
-        li.textContent = `[${item.timestamp}] #${item.seq} | ${item.status} | ${item.reason}${modePart}${provPart}${codePart}${finishPart}${attemptPart}${filterPart}${dedupPart}${budgetSkipPart}${constPart}${constSkipPart}${yieldPart}${summaryTag}${errorTag} | ${item.elapsedMs ?? item.latencyMs}ms`;
+        li.textContent = `[${item.timestamp}] #${item.seq} | ${item.status} | ${item.reason}${modePart}${provPart}${codePart}${finishPart}${attemptPart}${filterPart}${dedupPart}${budgetSkipPart}${constPart}${yieldPart}${summaryTag}${errorTag} | ${item.elapsedMs ?? item.latencyMs}ms`;
         logsList.appendChild(li);
       }
     }

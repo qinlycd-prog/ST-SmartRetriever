@@ -159,12 +159,16 @@ function hasDifferentSource(seenSources, currentSource) {
  * @typedef {{
  *   title: string;
  *   source: 'lorebook' | 'markdown';
- *   reason: 'duplicate_merged' | 'over_budget' | 'constant_over_budget';
+ *   reason: 'duplicate_merged' | 'over_budget';
  * }} SkippedCardEntry
  */
 
+const CONSTANT_LARGE_WARNING_SOFT_TOKENS = 4000;
+
 /**
- * 本地回表并按主注入预算与双轨注入模式拼装最终提示词 (§4.4, §4.6, v1.6.1 §2.2/§2.3, v1.6.2 §2.2, v1.6.3 §2.1, v1.6.4 §2.1 & v1.7.0 §2.3)
+ * 本地回表并按主注入预算与双轨注入模式拼装最终提示词 (§4.4, §4.6, v1.6.1–v1.7.1)
+ * - 蓝灯直通词条无条件全量透传，不参与检索预算扣减、绝不截断或因预算跳过
+ * - mainInjectBudget 仅独立约束绿灯/外挂文档等按需检索词条（及可选摘要），从 0 开始计费
  *
  * @param {{
  *   summary: string;
@@ -192,7 +196,9 @@ function hasDifferentSource(seenSources, currentSource) {
  *   skippedEntries: ReadonlyArray<SkippedCardEntry>;
  *   includedCount: number;
  *   constantIncludedCount: number;
- *   constantBudgetSkippedCount: number;
+ *   constantTokens: number;
+ *   dynamicTokens: number;
+ *   constantLargeWarning: boolean;
  *   duplicateMergedCount: number;
  *   droppedByBudgetCount: number;
  *   summaryIncluded: boolean;
@@ -221,7 +227,7 @@ export function buildRetrievedContextPrompt(params) {
   /** @type {string[]} */
   const notes = [];
 
-  // 0. 准备经授权的蓝灯常驻直通词条（按 sourceKey 严格去重，绝不重复注入 v1.7.0 §2.3）
+  // 0. 准备经授权的蓝灯常驻直通词条（按 sourceKey 严格去重，无条件全量透传，不参与检索预算扣减 v1.7.1 §2.1）
   /** @type {Array<{ title: string; content: string; source: 'lorebook'; passthroughConstant: true }>} */
   const preparedConstantEntries = [];
   const seenConstantSourceKeys = new Set();
@@ -371,7 +377,9 @@ export function buildRetrievedContextPrompt(params) {
       skippedEntries: Object.freeze([]),
       includedCount: 0,
       constantIncludedCount: 0,
-      constantBudgetSkippedCount: 0,
+      constantTokens: 0,
+      dynamicTokens: 0,
+      constantLargeWarning: false,
       duplicateMergedCount: 0,
       droppedByBudgetCount: 0,
       summaryIncluded: false,
@@ -441,41 +449,22 @@ export function buildRetrievedContextPrompt(params) {
     dedupedDirectEntries.push(entry);
   }
 
-  // 2. 统一主注入预算分配 (v1.6.1 §2.3 & v1.7.0 §2.3)：
-  //    蓝灯直通词条与绿灯/文档词条共享同一 mainInjectBudget 上限，优先尝试装入蓝灯词条，再按相关性装入绿灯词条；
-  //    单条超限时整条跳过（绝不截断、绝不扩预算），分别记录 constant_over_budget 与 over_budget。
+  // 2. 蓝灯与检索预算彻底剥离 (v1.7.1 §2.1)：
+  //    - 蓝灯常驻直通词条一律无条件全量透传，不参与 mainInjectBudget 扣减、绝不截断或因预算跳过
+  //    - mainInjectBudget 专供绿灯/文档按需检索词条，从 0 开始独立计费，单条超限仅跳过该条
   const hadDirectEntries = preparedConstantEntries.length > 0 || dedupedDirectEntries.length > 0;
-  /** @type {Array<{ title: string; content: string; source: 'lorebook' | 'markdown'; passthroughConstant: boolean }>} */
-  const keptDirectEntries = [];
-  let constantIncludedCount = 0;
-  let constantBudgetSkippedCount = 0;
+  const keptConstantEntries = [...preparedConstantEntries];
+  const constantIncludedCount = keptConstantEntries.length;
+
+  /** @type {Array<{ title: string; content: string; source: 'lorebook' | 'markdown'; passthroughConstant: false }>} */
+  const keptGreenEntries = [];
   let droppedByBudgetCount = 0;
 
-  for (const cEntry of preparedConstantEntries) {
-    const candidateList = [...keptDirectEntries, cEntry];
-    const candidateBlock = renderRetrievedContextBlock('', candidateList);
-    if (estimateTokensConservative(candidateBlock) <= budget) {
-      keptDirectEntries.push(cEntry);
-      constantIncludedCount += 1;
-    } else {
-      constantBudgetSkippedCount += 1;
-      droppedByBudgetCount += 1;
-      skippedEntries.push(
-        Object.freeze({
-          title: cEntry.title,
-          source: 'lorebook',
-          reason: /** @type {const} */ ('constant_over_budget'),
-        }),
-      );
-      notes.push('constant_entry_skipped_over_budget');
-    }
-  }
-
   for (const entry of dedupedDirectEntries) {
-    const candidateList = [...keptDirectEntries, entry];
-    const candidateBlock = renderRetrievedContextBlock('', candidateList);
-    if (estimateTokensConservative(candidateBlock) <= budget) {
-      keptDirectEntries.push(entry);
+    const candidateGreenList = [...keptGreenEntries, entry];
+    const candidateGreenBlock = renderRetrievedContextBlock('', candidateGreenList);
+    if (estimateTokensConservative(candidateGreenBlock) <= budget) {
+      keptGreenEntries.push(entry);
     } else {
       droppedByBudgetCount += 1;
       skippedEntries.push(
@@ -489,7 +478,10 @@ export function buildRetrievedContextPrompt(params) {
     }
   }
 
-  // 若全部直注原文均超出预算且无原生触发词，直接返回 budget_skipped（绝不单独注入摘要；但保留调试面板预览）
+  /** @type {Array<{ title: string; content: string; source: 'lorebook' | 'markdown'; passthroughConstant: boolean }>} */
+  const keptDirectEntries = [...keptConstantEntries, ...keptGreenEntries];
+
+  // 若全部直注原文均超出预算（且无蓝灯透传、无原生触发词），直接返回 budget_skipped（绝不单独注入摘要；但保留调试面板预览）
   if (hadDirectEntries && keptDirectEntries.length === 0) {
     notes.push('all_entries_dropped_by_budget');
     if (!triggerPrompt) {
@@ -513,7 +505,9 @@ export function buildRetrievedContextPrompt(params) {
         skippedEntries: Object.freeze(skippedEntries),
         includedCount: 0,
         constantIncludedCount: 0,
-        constantBudgetSkippedCount,
+        constantTokens: 0,
+        dynamicTokens: 0,
+        constantLargeWarning: false,
         duplicateMergedCount,
         droppedByBudgetCount,
         summaryIncluded: false,
@@ -525,12 +519,12 @@ export function buildRetrievedContextPrompt(params) {
     }
   }
 
-  // 3. 摘要仅在显式开启、存在完整保留原文、未裁剪证据且不挤出任何原文的剩余预算内注入主提示；
-  // 预算紧张未注入时仍保留 summaryPreview 供调试面板预览 (v1.6.3 §2.1)
+  // 3. 摘要仅在显式开启、存在完整保留的按需检索原文、未裁剪证据且不挤出任何原文的独立检索剩余预算内注入主提示；
+  // 预算紧张未注入时仍保留 summaryPreview 供调试面板预览 (v1.6.3 §2.1 & v1.7.1 §2.1)
   let activeSummary = '';
   if (
     enableSummary &&
-    keptDirectEntries.length > 0 &&
+    keptGreenEntries.length > 0 &&
     droppedByBudgetCount === 0 &&
     rawSummary
   ) {
@@ -538,8 +532,8 @@ export function buildRetrievedContextPrompt(params) {
     if (sumGuard.escaped) {
       notes.push('escaped_closing_tag_in_summary');
     }
-    const candidateWithSummary = renderRetrievedContextBlock(sumGuard.text, keptDirectEntries);
-    if (estimateTokensConservative(candidateWithSummary) <= budget) {
+    const candidateGreenWithSummary = renderRetrievedContextBlock(sumGuard.text, keptGreenEntries);
+    if (estimateTokensConservative(candidateGreenWithSummary) <= budget) {
       activeSummary = sumGuard.text;
     } else {
       notes.push('summary_rejected_over_remaining_budget');
@@ -574,7 +568,9 @@ export function buildRetrievedContextPrompt(params) {
       skippedEntries: Object.freeze(skippedEntries),
       includedCount: 0,
       constantIncludedCount: 0,
-      constantBudgetSkippedCount,
+      constantTokens: 0,
+      dynamicTokens: 0,
+      constantLargeWarning: false,
       duplicateMergedCount,
       droppedByBudgetCount,
       summaryIncluded: false,
@@ -585,11 +581,31 @@ export function buildRetrievedContextPrompt(params) {
     };
   }
 
-  const estimatedTokens =
-    estimateTokensConservative(finalPrompt) + estimateTokensConservative(triggerPrompt);
+  const directBlockTokens = finalPrompt ? estimateTokensConservative(finalPrompt) : 0;
+  const triggerBlockTokens = triggerPrompt ? estimateTokensConservative(triggerPrompt) : 0;
+  const estimatedTokens = directBlockTokens + triggerBlockTokens;
 
-  const keptConstantEntries = keptDirectEntries.filter((e) => e.passthroughConstant);
-  const keptGreenEntries = keptDirectEntries.filter((e) => !e.passthroughConstant);
+  // 拆分统计常驻蓝灯与按需绿灯 Token（两者相加严格等于直注块估算 Token v1.7.1 §2.2）
+  let constantTokens = 0;
+  let dynamicTokens = directBlockTokens;
+  if (keptConstantEntries.length > 0) {
+    if (keptGreenEntries.length === 0 && !activeSummary) {
+      constantTokens = directBlockTokens;
+      dynamicTokens = 0;
+    } else {
+      const pureConstTokens = estimateTokensConservative(
+        renderRetrievedContextBlock('', keptConstantEntries),
+      );
+      constantTokens = Math.min(directBlockTokens, pureConstTokens);
+      dynamicTokens = Math.max(0, directBlockTokens - constantTokens);
+    }
+  }
+  const constantLargeWarning =
+    constantTokens > 0 &&
+    (constantTokens > budget || constantTokens >= CONSTANT_LARGE_WARNING_SOFT_TOKENS);
+  if (constantLargeWarning) {
+    notes.push('constant_passthrough_large_non_blocking');
+  }
 
   const includedTitles = [
     ...keptConstantEntries.map((e) => e.title),
@@ -650,7 +666,9 @@ export function buildRetrievedContextPrompt(params) {
     skippedEntries: Object.freeze(skippedEntries),
     includedCount: nativeTriggeredCount + keptDirectEntries.length,
     constantIncludedCount,
-    constantBudgetSkippedCount,
+    constantTokens,
+    dynamicTokens,
+    constantLargeWarning,
     duplicateMergedCount,
     droppedByBudgetCount,
     summaryIncluded,

@@ -1274,3 +1274,14 @@
   word-break: break-word;
   overflow-wrap: anywhere;
 }
+
+.st-sr-ic-const-warn {
+  padding: 4px 7px;
+  border-radius: 5px;
+  border: 1px solid rgba(59, 130, 246, 0.45);
+  background: rgba(59, 130, 246, 0.11);
+  font-size: 0.79em;
+  line-height: 1.4;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+}

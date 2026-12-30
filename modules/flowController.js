@@ -140,7 +140,9 @@ const lifecycleUnsubscribers = [];
  *   includedEntries: ReadonlyArray<import('./promptBuilder.js').IncludedCardEntry>;
  *   skippedEntries: ReadonlyArray<import('./promptBuilder.js').SkippedCardEntry>;
  *   constantIncludedCount: number;
- *   constantBudgetSkippedCount: number;
+ *   constantTokens: number;
+ *   dynamicTokens: number;
+ *   constantLargeWarning: boolean;
  *   yieldedDualBoundBooks: ReadonlyArray<{ book: string; scopes: ReadonlyArray<string>; label: string }>;
  *   hostBindingVerified: boolean;
  *   unverifiedPassthroughPausedBooks: ReadonlyArray<string>;
@@ -789,7 +791,9 @@ function createInitialDebugState() {
     duplicateMergedCount: 0,
     budgetSkippedCount: 0,
     constantIncludedCount: 0,
-    constantBudgetSkippedCount: 0,
+    constantTokens: 0,
+    dynamicTokens: 0,
+    constantLargeWarning: false,
     yieldedDualBoundBooks: /** @type {ReadonlyArray<{ book: string; scopes: ReadonlyArray<string>; label: string }>} */ (Object.freeze([])),
     hostBindingVerified: true,
     unverifiedPassthroughPausedBooks: /** @type {ReadonlyArray<string>} */ (Object.freeze([])),
@@ -994,7 +998,9 @@ function writeHostDualPromptsSync(payload) {
  *   duplicateMergedCount?: number;
  *   budgetSkippedCount?: number;
  *   constantIncludedCount?: number;
- *   constantBudgetSkippedCount?: number;
+ *   constantTokens?: number;
+ *   dynamicTokens?: number;
+ *   constantLargeWarning?: boolean;
  *   yieldedDualBoundBooks?: ReadonlyArray<{ book: string; scopes: ReadonlyArray<string>; label: string }>;
  *   hostBindingVerified?: boolean;
  *   unverifiedPassthroughPausedBooks?: ReadonlyArray<string>;
@@ -1013,7 +1019,12 @@ function commitSanitizedDebugStateSync(update) {
   const duplicateMerged = Math.max(0, Number(update.duplicateMergedCount) || 0);
   const budgetSkipped = Math.max(0, Number(update.budgetSkippedCount) || 0);
   const constantIncludedCount = Math.max(0, Number(update.constantIncludedCount) || 0);
-  const constantBudgetSkippedCount = Math.max(0, Number(update.constantBudgetSkippedCount) || 0);
+  const constantTokens = Math.max(0, Number(update.constantTokens) || 0);
+  const dynamicTokens =
+    update.dynamicTokens !== undefined
+      ? Math.max(0, Number(update.dynamicTokens) || 0)
+      : Math.max(0, (Number(update.estimatedTokens) || 0) - constantTokens);
+  const constantLargeWarning = Boolean(update.constantLargeWarning);
   const yieldedDualBoundBooks = Object.freeze([...(update.yieldedDualBoundBooks || [])]);
   const hostBindingVerified = update.hostBindingVerified !== false;
   const unverifiedPassthroughPausedBooks = Object.freeze([
@@ -1079,7 +1090,9 @@ function commitSanitizedDebugStateSync(update) {
     duplicateMergedCount: duplicateMerged,
     budgetSkippedCount: budgetSkipped,
     constantIncludedCount,
-    constantBudgetSkippedCount,
+    constantTokens,
+    dynamicTokens,
+    constantLargeWarning,
     yieldedDualBoundCount: yieldedDualBoundBooks.length,
     hostBindingVerified,
     summaryStatus,
@@ -1118,7 +1131,9 @@ function commitSanitizedDebugStateSync(update) {
     duplicateMergedCount: duplicateMerged,
     budgetSkippedCount: budgetSkipped,
     constantIncludedCount,
-    constantBudgetSkippedCount,
+    constantTokens,
+    dynamicTokens,
+    constantLargeWarning,
     yieldedDualBoundBooks,
     hostBindingVerified,
     unverifiedPassthroughPausedBooks,
@@ -1185,7 +1200,9 @@ export function clearMemoryDebugPreview(options = {}) {
     duplicateMergedCount: 0,
     budgetSkippedCount: 0,
     constantIncludedCount: 0,
-    constantBudgetSkippedCount: 0,
+    constantTokens: 0,
+    dynamicTokens: 0,
+    constantLargeWarning: false,
     yieldedDualBoundBooks: Object.freeze([]),
     hostBindingVerified: true,
     unverifiedPassthroughPausedBooks: Object.freeze([]),
@@ -1256,7 +1273,9 @@ export function invalidateAllInFlightAndClearKey(reason, opts = {}) {
       duplicateMergedCount: 0,
       budgetSkippedCount: 0,
       constantIncludedCount: 0,
-      constantBudgetSkippedCount: 0,
+      constantTokens: 0,
+      dynamicTokens: 0,
+      constantLargeWarning: false,
       yieldedDualBoundBooks: Object.freeze([]),
       hostBindingVerified: true,
       unverifiedPassthroughPausedBooks: Object.freeze([]),
@@ -1901,7 +1920,9 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
    *   includedEntries?: ReadonlyArray<import('./promptBuilder.js').IncludedCardEntry>;
    *   skippedEntries?: ReadonlyArray<import('./promptBuilder.js').SkippedCardEntry>;
    *   constantIncludedCount?: number;
-   *   constantBudgetSkippedCount?: number;
+   *   constantTokens?: number;
+   *   dynamicTokens?: number;
+   *   constantLargeWarning?: boolean;
    *   yieldedDualBoundBooks?: ReadonlyArray<{ book: string; scopes: ReadonlyArray<string>; label: string }>;
    *   hostBindingVerified?: boolean;
    *   unverifiedPassthroughPausedBooks?: ReadonlyArray<string>;
@@ -1922,6 +1943,11 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
       payload.directInjectTokens !== undefined
         ? Math.max(0, Number(payload.directInjectTokens) || 0)
         : safeInjectTokens;
+    const safeConstTokens = Math.max(0, Number(payload.constantTokens) || 0);
+    const safeDynTokens =
+      payload.dynamicTokens !== undefined
+        ? Math.max(0, Number(payload.dynamicTokens) || 0)
+        : Math.max(0, safeDirectTokens - safeConstTokens);
     upsertInlineCardSnapshot({
       seq: mySeq,
       chatId: sessionAtStart.chatId,
@@ -1950,7 +1976,9 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
       includedEntries: payload.includedEntries ?? EMPTY_CARD_ENTRIES,
       skippedEntries: payload.skippedEntries ?? EMPTY_CARD_SKIPPED,
       constantIncludedCount: Math.max(0, Number(payload.constantIncludedCount) || 0),
-      constantBudgetSkippedCount: Math.max(0, Number(payload.constantBudgetSkippedCount) || 0),
+      constantTokens: safeConstTokens,
+      dynamicTokens: safeDynTokens,
+      constantLargeWarning: Boolean(payload.constantLargeWarning),
       yieldedDualBoundBooks: Object.freeze([...(payload.yieldedDualBoundBooks || [])]),
       hostBindingVerified: payload.hostBindingVerified !== false,
       unverifiedPassthroughPausedBooks: Object.freeze([
@@ -2205,7 +2233,9 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
       skippedRestrictedCount: loadedSkippedRestrictedCount,
       budgetSkippedCount: fallbackBuilt.droppedByBudgetCount,
       constantIncludedCount: fallbackBuilt.constantIncludedCount,
-      constantBudgetSkippedCount: fallbackBuilt.constantBudgetSkippedCount,
+      constantTokens: fallbackBuilt.constantTokens,
+      dynamicTokens: fallbackBuilt.dynamicTokens,
+      constantLargeWarning: fallbackBuilt.constantLargeWarning,
       yieldedDualBoundBooks: effectiveYielded,
       hostBindingVerified: liveBindings.verified && loadedHostBindingVerified,
       unverifiedPassthroughPausedBooks: loadedUnverifiedPassthroughPausedBooks,
@@ -2229,7 +2259,9 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
       includedEntries: fallbackBuilt.includedEntries,
       skippedEntries: fallbackBuilt.skippedEntries,
       constantIncludedCount: fallbackBuilt.constantIncludedCount,
-      constantBudgetSkippedCount: fallbackBuilt.constantBudgetSkippedCount,
+      constantTokens: fallbackBuilt.constantTokens,
+      dynamicTokens: fallbackBuilt.dynamicTokens,
+      constantLargeWarning: fallbackBuilt.constantLargeWarning,
       yieldedDualBoundBooks: effectiveYielded,
       hostBindingVerified: liveBindings.verified && loadedHostBindingVerified,
       unverifiedPassthroughPausedBooks: loadedUnverifiedPassthroughPausedBooks,
@@ -2517,7 +2549,9 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
             skippedRestrictedCount,
             budgetSkippedCount: constOnlyBuilt.droppedByBudgetCount,
             constantIncludedCount: 0,
-            constantBudgetSkippedCount: constOnlyBuilt.constantBudgetSkippedCount,
+            constantTokens: 0,
+            dynamicTokens: 0,
+            constantLargeWarning: false,
             yieldedDualBoundBooks: effectiveYielded,
             hostBindingVerified: liveBindings.verified && hostBindingVerified,
             unverifiedPassthroughPausedBooks,
@@ -2537,6 +2571,10 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
             summaryStatus: enableSummary ? 'empty_from_model' : 'disabled',
             summaryPreview: '',
             skippedEntries: constOnlyBuilt.skippedEntries,
+            constantIncludedCount: 0,
+            constantTokens: 0,
+            dynamicTokens: 0,
+            constantLargeWarning: false,
             yieldedDualBoundBooks: effectiveYielded,
             hostBindingVerified: liveBindings.verified && hostBindingVerified,
             unverifiedPassthroughPausedBooks,
@@ -2575,7 +2613,9 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
           skippedRestrictedCount,
           budgetSkippedCount: constOnlyBuilt.droppedByBudgetCount,
           constantIncludedCount: constOnlyBuilt.constantIncludedCount,
-          constantBudgetSkippedCount: constOnlyBuilt.constantBudgetSkippedCount,
+          constantTokens: constOnlyBuilt.constantTokens,
+          dynamicTokens: constOnlyBuilt.dynamicTokens,
+          constantLargeWarning: constOnlyBuilt.constantLargeWarning,
           yieldedDualBoundBooks: effectiveYielded,
           hostBindingVerified: liveBindings.verified && hostBindingVerified,
           unverifiedPassthroughPausedBooks,
@@ -2599,50 +2639,9 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
           includedEntries: constOnlyBuilt.includedEntries,
           skippedEntries: constOnlyBuilt.skippedEntries,
           constantIncludedCount: constOnlyBuilt.constantIncludedCount,
-          constantBudgetSkippedCount: constOnlyBuilt.constantBudgetSkippedCount,
-          yieldedDualBoundBooks: effectiveYielded,
-          hostBindingVerified: liveBindings.verified && hostBindingVerified,
-          unverifiedPassthroughPausedBooks,
-          errorInfo: null,
-        });
-      } else if (constOnlyBuilt.status === 'budget_skipped') {
-        activeInjection = null;
-        clearAllHostPromptKeysSync();
-        commitSanitizedDebugStateSync({
-          seq: mySeq,
-          status: 'budget_skipped',
-          reason: 'constant_passthrough_over_budget',
-          inputMode,
-          injectionMode,
-          activeDocCount,
-          quarantinedDocCount,
-          unconfirmedAccountPaused,
-          skippedRestrictedCount,
-          budgetSkippedCount: constOnlyBuilt.droppedByBudgetCount,
-          constantIncludedCount: 0,
-          constantBudgetSkippedCount: constOnlyBuilt.constantBudgetSkippedCount,
-          yieldedDualBoundBooks: effectiveYielded,
-          hostBindingVerified: liveBindings.verified && hostBindingVerified,
-          unverifiedPassthroughPausedBooks,
-          summaryStatus: enableSummary ? 'empty_from_model' : 'disabled',
-          summaryPreview: '',
-          errorInfo: null,
-          latencyMs: elapsedMs,
-        });
-        publishInlineCard({
-          status: 'budget_skipped',
-          reason: 'constant_passthrough_over_budget',
-          fromCache: false,
-          elapsedMs,
-          injectTokens: 0,
-          directInjectTokens: 0,
-          auxInputTokens: 0,
-          summaryStatus: enableSummary ? 'empty_from_model' : 'disabled',
-          summaryPreview: '',
-          includedEntries: EMPTY_CARD_ENTRIES,
-          skippedEntries: constOnlyBuilt.skippedEntries,
-          constantIncludedCount: 0,
-          constantBudgetSkippedCount: constOnlyBuilt.constantBudgetSkippedCount,
+          constantTokens: constOnlyBuilt.constantTokens,
+          dynamicTokens: constOnlyBuilt.dynamicTokens,
+          constantLargeWarning: constOnlyBuilt.constantLargeWarning,
           yieldedDualBoundBooks: effectiveYielded,
           hostBindingVerified: liveBindings.verified && hostBindingVerified,
           unverifiedPassthroughPausedBooks,
@@ -2996,7 +2995,9 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
             skippedEntries: EMPTY_CARD_SKIPPED,
             includedCount: 0,
             constantIncludedCount: 0,
-            constantBudgetSkippedCount: 0,
+            constantTokens: 0,
+            dynamicTokens: 0,
+            constantLargeWarning: false,
             duplicateMergedCount: 0,
             droppedByBudgetCount: 0,
             summaryIncluded: false,
@@ -3075,7 +3076,9 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
           duplicateMergedCount: built.duplicateMergedCount,
           budgetSkippedCount: built.droppedByBudgetCount,
           constantIncludedCount: 0,
-          constantBudgetSkippedCount: built.constantBudgetSkippedCount,
+          constantTokens: 0,
+          dynamicTokens: 0,
+          constantLargeWarning: false,
           yieldedDualBoundBooks: effectiveYieldedBooks,
           hostBindingVerified: effectiveHostBindingVerified,
           unverifiedPassthroughPausedBooks,
@@ -3099,7 +3102,9 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
           summaryPreview: built.summaryPreview,
           skippedEntries: built.skippedEntries,
           constantIncludedCount: 0,
-          constantBudgetSkippedCount: built.constantBudgetSkippedCount,
+          constantTokens: 0,
+          dynamicTokens: 0,
+          constantLargeWarning: false,
           yieldedDualBoundBooks: effectiveYieldedBooks,
           hostBindingVerified: effectiveHostBindingVerified,
           unverifiedPassthroughPausedBooks,
@@ -3154,7 +3159,9 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
         duplicateMergedCount: built.duplicateMergedCount,
         budgetSkippedCount: built.droppedByBudgetCount,
         constantIncludedCount: built.constantIncludedCount,
-        constantBudgetSkippedCount: built.constantBudgetSkippedCount,
+        constantTokens: built.constantTokens,
+        dynamicTokens: built.dynamicTokens,
+        constantLargeWarning: built.constantLargeWarning,
         yieldedDualBoundBooks: effectiveYieldedBooks,
         hostBindingVerified: effectiveHostBindingVerified,
         unverifiedPassthroughPausedBooks,
@@ -3179,7 +3186,9 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
         includedEntries: built.includedEntries,
         skippedEntries: built.skippedEntries,
         constantIncludedCount: built.constantIncludedCount,
-        constantBudgetSkippedCount: built.constantBudgetSkippedCount,
+        constantTokens: built.constantTokens,
+        dynamicTokens: built.dynamicTokens,
+        constantLargeWarning: built.constantLargeWarning,
         yieldedDualBoundBooks: effectiveYieldedBooks,
         hostBindingVerified: effectiveHostBindingVerified,
         unverifiedPassthroughPausedBooks,
@@ -3210,8 +3219,10 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
         skippedRestrictedCount,
         duplicateMergedCount: built.duplicateMergedCount,
         budgetSkippedCount: built.droppedByBudgetCount,
-        constantIncludedCount: built.constantIncludedCount,
-        constantBudgetSkippedCount: built.constantBudgetSkippedCount,
+        constantIncludedCount: 0,
+        constantTokens: 0,
+        dynamicTokens: 0,
+        constantLargeWarning: false,
         yieldedDualBoundBooks: effectiveYieldedBooks,
         hostBindingVerified: effectiveHostBindingVerified,
         unverifiedPassthroughPausedBooks,
@@ -3231,8 +3242,10 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
         summaryPreview: built.summaryPreview,
         includedEntries: built.includedEntries,
         skippedEntries: built.skippedEntries,
-        constantIncludedCount: built.constantIncludedCount,
-        constantBudgetSkippedCount: built.constantBudgetSkippedCount,
+        constantIncludedCount: 0,
+        constantTokens: 0,
+        dynamicTokens: 0,
+        constantLargeWarning: false,
         yieldedDualBoundBooks: effectiveYieldedBooks,
         hostBindingVerified: effectiveHostBindingVerified,
         unverifiedPassthroughPausedBooks,
@@ -3263,8 +3276,10 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
         skippedRestrictedCount,
         duplicateMergedCount: built.duplicateMergedCount,
         budgetSkippedCount: built.droppedByBudgetCount,
-        constantIncludedCount: built.constantIncludedCount,
-        constantBudgetSkippedCount: built.constantBudgetSkippedCount,
+        constantIncludedCount: 0,
+        constantTokens: 0,
+        dynamicTokens: 0,
+        constantLargeWarning: false,
         yieldedDualBoundBooks: effectiveYieldedBooks,
         hostBindingVerified: effectiveHostBindingVerified,
         unverifiedPassthroughPausedBooks,
@@ -3284,8 +3299,10 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
         summaryPreview: built.summaryPreview,
         includedEntries: built.includedEntries,
         skippedEntries: built.skippedEntries,
-        constantIncludedCount: built.constantIncludedCount,
-        constantBudgetSkippedCount: built.constantBudgetSkippedCount,
+        constantIncludedCount: 0,
+        constantTokens: 0,
+        dynamicTokens: 0,
+        constantLargeWarning: false,
         yieldedDualBoundBooks: effectiveYieldedBooks,
         hostBindingVerified: effectiveHostBindingVerified,
         unverifiedPassthroughPausedBooks,
