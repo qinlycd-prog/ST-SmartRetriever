@@ -1,7 +1,7 @@
 <div id="st_smart_retriever_settings" class="st-sr-root">
   <div class="inline-drawer">
     <div class="inline-drawer-toggle inline-drawer-header">
-      <b>ST-SmartRetriever 智能设定检索 (v1.6.5)</b>
+      <b>ST-SmartRetriever 智能设定检索 (v1.7.0)</b>
       <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
     </div>
 
@@ -267,21 +267,37 @@
       <section class="st-sr-section">
         <div class="st-sr-section-title">数据源管理（双模可同时启用）</div>
 
-        <!-- 3A. 世界书多选区 -->
+        <!-- 3A. 世界书分层绑定与受控蓝灯直通区 (v1.7.0) -->
         <div class="st-sr-subsection">
           <div class="st-sr-label-bar">
-            <span class="st-sr-debug-subtitle">数据源 1：现有世界书（推荐选择未绑定为原生激活源的独立库）</span>
+            <span class="st-sr-debug-subtitle">数据源 1：外挂世界书（仅外挂使用，建议先在酒馆解除重复绑定）</span>
             <button id="st_sr_refresh_lorebooks_btn" type="button" class="menu_button st-sr-chip">刷新世界书</button>
           </div>
 
+          <div id="st_sr_lorebook_scope_hint" class="st-sr-hint" aria-live="polite"></div>
+
           <label class="checkbox_label st-sr-check-row" for="st_sr_non_constant_only">
             <input id="st_sr_non_constant_only" type="checkbox" />
-            <span>仅读取非蓝灯（非常驻）词条（关闭则读取全部未禁用可用词条）</span>
+            <span>仅读取非蓝灯（非常驻）词条参与绿灯检索（各书蓝灯直通请在下方按书单独开启）</span>
           </label>
 
+          <div id="st_sr_binding_unverified_warning" class="st-sr-warning" hidden></div>
           <div id="st_sr_overlap_warning" class="st-sr-warning" hidden></div>
 
-          <div id="st_sr_lorebook_list" class="st-sr-checklist" role="group" aria-label="外挂检索世界书多选列表"></div>
+          <div id="st_sr_legacy_global_banner" class="st-sr-legacy-banner" hidden>
+            <span class="st-sr-hint">升级提示：以下「全局通用外挂书」已无损保留自 v1.6.5 原有通用选择；可逐本改绑到当前角色，或确认保持全局。</span>
+            <button id="st_sr_keep_legacy_global_btn" type="button" class="menu_button st-sr-chip">确认保持全局</button>
+          </div>
+
+          <div id="st_sr_char_lorebook_group" class="st-sr-book-group">
+            <div id="st_sr_char_lorebook_heading" class="st-sr-debug-subtitle">当前角色专属外挂书</div>
+            <div id="st_sr_char_lorebook_list" class="st-sr-book-list" role="group" aria-label="当前角色专属外挂世界书列表"></div>
+          </div>
+
+          <div class="st-sr-book-group">
+            <div id="st_sr_global_lorebook_heading" class="st-sr-debug-subtitle">全局通用外挂书</div>
+            <div id="st_sr_lorebook_list" class="st-sr-book-list" role="group" aria-label="外挂检索世界书多选列表"></div>
+          </div>
         </div>
 
         <!-- 3B. Markdown / TXT 上传、粘贴、作用域隔离与在线编辑区 (v1.6) -->

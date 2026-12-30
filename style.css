@@ -1133,3 +1133,144 @@
   word-break: break-word;
   overflow-wrap: anywhere;
 }
+
+/* ================= v1.7.0 外挂世界书分层绑定、双绑徽章与蓝灯直通（主题自适应 + 360px 防溢出） ================= */
+.st-sr-legacy-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+  padding: 7px 9px;
+  border-radius: 6px;
+  border: 1px solid rgba(56, 189, 248, 0.42);
+  background: rgba(56, 189, 248, 0.1);
+  box-sizing: border-box;
+  max-width: 100%;
+}
+
+.st-sr-book-group {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.st-sr-book-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.st-sr-book-card {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 7px 9px;
+  border-radius: 6px;
+  border: 1px solid var(--SmartThemeBorderColor, rgba(128, 138, 156, 0.28));
+  background: rgba(128, 138, 156, 0.08);
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+
+.st-sr-book-card[data-selected='true'] {
+  border-color: rgba(56, 189, 248, 0.46);
+  background: rgba(56, 189, 248, 0.08);
+}
+
+.st-sr-book-card[data-dual-bound='true'] {
+  border-color: rgba(245, 158, 11, 0.62);
+  background: rgba(245, 158, 11, 0.1);
+}
+
+.st-sr-book-card-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+  min-width: 0;
+}
+
+.st-sr-book-main-label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1 1 160px;
+  cursor: pointer;
+  font-size: 0.88em;
+  line-height: 1.35;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+}
+
+.st-sr-book-actions {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  flex-shrink: 0;
+  max-width: 100%;
+}
+
+.st-sr-dual-badge {
+  padding: 4px 7px;
+  border-radius: 5px;
+  border: 1px solid rgba(245, 158, 11, 0.6);
+  background: rgba(245, 158, 11, 0.16);
+  font-size: 0.78em;
+  font-weight: 600;
+  line-height: 1.4;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+}
+
+.st-sr-book-const-row {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding-top: 5px;
+  border-top: 1px dashed var(--SmartThemeBorderColor, rgba(128, 138, 156, 0.28));
+  min-width: 0;
+}
+
+.st-sr-book-const-toggle {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px 7px;
+  font-size: 0.81em;
+  cursor: pointer;
+  min-width: 0;
+  word-break: break-word;
+}
+
+.st-sr-book-const-meta {
+  font-size: 0.77em;
+  opacity: 0.8;
+  line-height: 1.35;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+}
+
+.st-sr-ic-source-tag[data-source='lorebook-constant'] {
+  border-color: rgba(59, 130, 246, 0.58);
+  background: rgba(59, 130, 246, 0.18);
+}
+
+.st-sr-ic-yield-note {
+  padding: 4px 7px;
+  border-radius: 5px;
+  border: 1px solid rgba(245, 158, 11, 0.48);
+  background: rgba(245, 158, 11, 0.12);
+  font-size: 0.79em;
+  line-height: 1.4;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+}

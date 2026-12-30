@@ -22,8 +22,10 @@ import {
   getConfigVersion,
   getRetrievalConfigFingerprint,
   hashStringFNV1a,
+  isBookConstantPassthroughEnabled,
   resolveChannelProfile,
   resolveEffectiveSystemPrompt,
+  resolveEffectiveWorldbooks,
   subscribeConfig,
 } from './config.js';
 import { bumpDataVersion, getDataVersion, subscribeDataInvalidation } from './storage.js';
@@ -37,6 +39,7 @@ import {
   getHostPromptEnumsSync,
   getSessionIdentity,
   inspectAndExtractTurn,
+  inspectHostWorldbookBindingsSync,
   isExtensionDisabledInHost,
   resolveFollowMainConnection,
   verifyLiveTurnStillCurrent,
@@ -136,6 +139,11 @@ const lifecycleUnsubscribers = [];
  *   summaryPreview: string;
  *   includedEntries: ReadonlyArray<import('./promptBuilder.js').IncludedCardEntry>;
  *   skippedEntries: ReadonlyArray<import('./promptBuilder.js').SkippedCardEntry>;
+ *   constantIncludedCount: number;
+ *   constantBudgetSkippedCount: number;
+ *   yieldedDualBoundBooks: ReadonlyArray<{ book: string; scopes: ReadonlyArray<string>; label: string }>;
+ *   hostBindingVerified: boolean;
+ *   unverifiedPassthroughPausedBooks: ReadonlyArray<string>;
  *   memories: ReadonlyArray<any>;
  *   errorInfo: StructuredErrorInfo | null;
  * }} InlineCardSnapshot
@@ -575,8 +583,9 @@ function upsertInlineCardSnapshot(snapshot) {
  * 触发一次脱敏失败 Toast 提醒（仅异常/超时/耗尽/解析失败触发，受 ui.showErrorToast 控制）
  * @param {StructuredErrorInfo} errorInfo
  * @param {number | null} mesId
+ * @param {number} [constantPreservedCount]
  */
-function emitFailureToastNotice(errorInfo, mesId) {
+function emitFailureToastNotice(errorInfo, mesId, constantPreservedCount = 0) {
   const liveCfg = getConfig(getHostContext);
   if (liveCfg.ui?.showErrorToast === false) {
     return;
@@ -585,10 +594,15 @@ function emitFailureToastNotice(errorInfo, mesId) {
     liveCfg.ui?.showInlineCard !== false && mesId !== null
       ? '（点击消息下折叠条查看详情）'
       : '（可在插件调试面板查看详情）';
-  const toastMessage = sanitizeDiagnosticText(
-    `ST-SmartRetriever：${errorInfo.userMessage}，本轮未注入设定${cardTip}`,
-    { maxChars: 200, preserveNewlines: false },
-  );
+  const preservedCount = Math.max(0, Number(constantPreservedCount) || 0);
+  const bodyMsg =
+    preservedCount > 0
+      ? `ST-SmartRetriever：${errorInfo.userMessage}，绿灯检索失败（已保留 ${preservedCount} 条蓝灯常驻）${cardTip}`
+      : `ST-SmartRetriever：${errorInfo.userMessage}，本轮未注入设定${cardTip}`;
+  const toastMessage = sanitizeDiagnosticText(bodyMsg, {
+    maxChars: 200,
+    preserveNewlines: false,
+  });
   for (const fn of failureNoticeListeners) {
     try {
       fn({ errorInfo, mesId, toastMessage });
@@ -774,6 +788,11 @@ function createInitialDebugState() {
     skippedRestrictedCount: 0,
     duplicateMergedCount: 0,
     budgetSkippedCount: 0,
+    constantIncludedCount: 0,
+    constantBudgetSkippedCount: 0,
+    yieldedDualBoundBooks: /** @type {ReadonlyArray<{ book: string; scopes: ReadonlyArray<string>; label: string }>} */ (Object.freeze([])),
+    hostBindingVerified: true,
+    unverifiedPassthroughPausedBooks: /** @type {ReadonlyArray<string>} */ (Object.freeze([])),
     matchedTitles: /** @type {ReadonlyArray<string>} */ (Object.freeze([])),
     summaryStatus: /** @type {'idle' | import('./promptBuilder.js').SummaryStatus} */ ('idle'),
     summaryPreview: '',
@@ -974,6 +993,11 @@ function writeHostDualPromptsSync(payload) {
  *   skippedRestrictedCount?: number;
  *   duplicateMergedCount?: number;
  *   budgetSkippedCount?: number;
+ *   constantIncludedCount?: number;
+ *   constantBudgetSkippedCount?: number;
+ *   yieldedDualBoundBooks?: ReadonlyArray<{ book: string; scopes: ReadonlyArray<string>; label: string }>;
+ *   hostBindingVerified?: boolean;
+ *   unverifiedPassthroughPausedBooks?: ReadonlyArray<string>;
  *   matchedTitles?: ReadonlyArray<string>;
  *   summaryStatus?: 'idle' | import('./promptBuilder.js').SummaryStatus;
  *   summaryPreview?: string;
@@ -988,6 +1012,13 @@ function commitSanitizedDebugStateSync(update) {
   const skippedRestricted = Math.max(0, Number(update.skippedRestrictedCount) || 0);
   const duplicateMerged = Math.max(0, Number(update.duplicateMergedCount) || 0);
   const budgetSkipped = Math.max(0, Number(update.budgetSkippedCount) || 0);
+  const constantIncludedCount = Math.max(0, Number(update.constantIncludedCount) || 0);
+  const constantBudgetSkippedCount = Math.max(0, Number(update.constantBudgetSkippedCount) || 0);
+  const yieldedDualBoundBooks = Object.freeze([...(update.yieldedDualBoundBooks || [])]);
+  const hostBindingVerified = update.hostBindingVerified !== false;
+  const unverifiedPassthroughPausedBooks = Object.freeze([
+    ...(update.unverifiedPassthroughPausedBooks || []),
+  ]);
   const finishReason = update.finishReason ?? null;
   const provider = typeof update.provider === 'string' ? update.provider : '';
   const model = typeof update.model === 'string' ? update.model : '';
@@ -1047,6 +1078,10 @@ function commitSanitizedDebugStateSync(update) {
     skippedRestrictedCount: skippedRestricted,
     duplicateMergedCount: duplicateMerged,
     budgetSkippedCount: budgetSkipped,
+    constantIncludedCount,
+    constantBudgetSkippedCount,
+    yieldedDualBoundCount: yieldedDualBoundBooks.length,
+    hostBindingVerified,
     summaryStatus,
     errorCategory: errorInfo?.category ?? '',
     errorShortLabel: errorInfo?.shortLabel ?? '',
@@ -1082,6 +1117,11 @@ function commitSanitizedDebugStateSync(update) {
     skippedRestrictedCount: skippedRestricted,
     duplicateMergedCount: duplicateMerged,
     budgetSkippedCount: budgetSkipped,
+    constantIncludedCount,
+    constantBudgetSkippedCount,
+    yieldedDualBoundBooks,
+    hostBindingVerified,
+    unverifiedPassthroughPausedBooks,
     matchedTitles: Object.freeze([...(update.matchedTitles || [])]),
     summaryStatus,
     summaryPreview: cleanSummaryPreview,
@@ -1144,6 +1184,11 @@ export function clearMemoryDebugPreview(options = {}) {
     skippedRestrictedCount: 0,
     duplicateMergedCount: 0,
     budgetSkippedCount: 0,
+    constantIncludedCount: 0,
+    constantBudgetSkippedCount: 0,
+    yieldedDualBoundBooks: Object.freeze([]),
+    hostBindingVerified: true,
+    unverifiedPassthroughPausedBooks: Object.freeze([]),
     matchedTitles: Object.freeze([]),
     summaryStatus: 'idle',
     summaryPreview: '',
@@ -1210,6 +1255,11 @@ export function invalidateAllInFlightAndClearKey(reason, opts = {}) {
       skippedRestrictedCount: 0,
       duplicateMergedCount: 0,
       budgetSkippedCount: 0,
+      constantIncludedCount: 0,
+      constantBudgetSkippedCount: 0,
+      yieldedDualBoundBooks: Object.freeze([]),
+      hostBindingVerified: true,
+      unverifiedPassthroughPausedBooks: Object.freeze([]),
       matchedTitles: Object.freeze([]),
       summaryStatus: 'idle',
       summaryPreview: '',
@@ -1427,9 +1477,16 @@ const strategyC = createVectorHybridStrategyC();
  * @param {Record<string, any>} configSnapshot
  * @param {ExecutionGuard} guard
  * @param {(status: number | null, diag?: import('./strategies/baseStrategy.js').RetrievalDiagnostics | null) => void} onHttpStatus
+ * @param {() => boolean} [extraBeforeNetworkSend]
  * @returns {import('./strategies/baseStrategy.js').Strategy}
  */
-function resolveStrategyForTurn(strategyId, configSnapshot, guard, onHttpStatus) {
+function resolveStrategyForTurn(
+  strategyId,
+  configSnapshot,
+  guard,
+  onHttpStatus,
+  extraBeforeNetworkSend,
+) {
   if (strategyId === 'fuzzy_search_b') {
     return strategyB;
   }
@@ -1437,9 +1494,13 @@ function resolveStrategyForTurn(strategyId, configSnapshot, guard, onHttpStatus)
     return strategyC;
   }
 
+  const checkBeforeSend = () =>
+    isExecutionGuardValid(guard) &&
+    (typeof extraBeforeNetworkSend === 'function' ? Boolean(extraBeforeNetworkSend()) : true);
+
   return createFullContextStrategyA({
     async requestSelectionJson(reqParams) {
-      if (!isExecutionGuardValid(guard)) {
+      if (!checkBeforeSend()) {
         return { ok: false, reason: 'stale_before_network' };
       }
 
@@ -1456,8 +1517,8 @@ function resolveStrategyForTurn(strategyId, configSnapshot, guard, onHttpStatus)
         deadlineMs: reqParams.deadlineMs,
         getLiveCtx: getHostContext,
         pinnedFollowMainRouteSig: guard.pinnedFollowMainRouteSig,
-        // P0-02 & v1.6.1 §2.5：每一次实际 fetch 前（含退避重试后、切换备用前、OAuth 前后）均重新复核完整守卫！
-        beforeNetworkSend: () => isExecutionGuardValid(guard),
+        // P0-02, v1.6.1 §2.5 & v1.7.0 §2.2：每一次实际 fetch 前均重新复核完整守卫与宿主绑定状态！
+        beforeNetworkSend: checkBeforeSend,
       });
 
       onHttpStatus(res.httpStatus ?? null, res.diagnostics ?? null);
@@ -1839,6 +1900,11 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
    *   summaryPreview: string;
    *   includedEntries?: ReadonlyArray<import('./promptBuilder.js').IncludedCardEntry>;
    *   skippedEntries?: ReadonlyArray<import('./promptBuilder.js').SkippedCardEntry>;
+   *   constantIncludedCount?: number;
+   *   constantBudgetSkippedCount?: number;
+   *   yieldedDualBoundBooks?: ReadonlyArray<{ book: string; scopes: ReadonlyArray<string>; label: string }>;
+   *   hostBindingVerified?: boolean;
+   *   unverifiedPassthroughPausedBooks?: ReadonlyArray<string>;
    *   errorInfo?: StructuredErrorInfo | null;
    * }} payload
    */
@@ -1883,21 +1949,26 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
       summaryPreview: cleanCardSummary,
       includedEntries: payload.includedEntries ?? EMPTY_CARD_ENTRIES,
       skippedEntries: payload.skippedEntries ?? EMPTY_CARD_SKIPPED,
+      constantIncludedCount: Math.max(0, Number(payload.constantIncludedCount) || 0),
+      constantBudgetSkippedCount: Math.max(0, Number(payload.constantBudgetSkippedCount) || 0),
+      yieldedDualBoundBooks: Object.freeze([...(payload.yieldedDualBoundBooks || [])]),
+      hostBindingVerified: payload.hostBindingVerified !== false,
+      unverifiedPassthroughPausedBooks: Object.freeze([
+        ...(payload.unverifiedPassthroughPausedBooks || []),
+      ]),
       memories: EMPTY_CARD_MEMORIES,
       errorInfo: payload.errorInfo ?? null,
     });
   };
 
-  // v1.6.1 §2.4 & §2.5：固定本轮全部候选世界书依赖与主备 follow_main 路由签名
-  const selectedBookList = Array.isArray(configSnapshot.dataSources?.lorebooks)
-    ? Array.from(
-        new Set(
-          configSnapshot.dataSources.lorebooks
-            .filter((b) => typeof b === 'string' && b.trim())
-            .map((b) => b.trim()),
-        ),
-      )
-    : [];
+  // v1.6.1 §2.4/§2.5 & v1.7.0 §2.1：固定本轮「全局 + 当前角色专属」有效外挂世界书依赖与主备 follow_main 路由签名
+  const accountHandleAtStart = getHostAccountHandle(ctx);
+  const resolvedBooksAtStart = resolveEffectiveWorldbooks(configSnapshot, {
+    accountScopeKey: accountHandleAtStart,
+    charScopeKey: scopeAtStart.charScopeKey,
+    isGroup: scopeAtStart.isGroup,
+  });
+  const selectedBookList = resolvedBooksAtStart.effectiveBooks;
   /** @type {ReadonlySet<string>} */
   const dependentBooks = new Set(selectedBookList);
 
@@ -1955,6 +2026,223 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
   /** @type {(() => void) | null} */
   let abortListenerCleanup = null;
 
+  // v1.7.0 §2.2 & §2.3：供超时/失败降级与 Checkpoint ③ 实时复检共享的本轮已加载状态
+  /** @type {ReadonlyArray<Readonly<import('./strategies/baseStrategy.js').StandardEntry>>} */
+  let loadedConstantEntries = Object.freeze([]);
+  /** @type {ReadonlyArray<{ book: string; scopes: ReadonlyArray<string>; label: string }>} */
+  let loadedYieldedDualBoundBooks = Object.freeze([]);
+  let loadedHostBindingVerified = true;
+  /** @type {ReadonlyArray<string>} */
+  let loadedUnverifiedPassthroughPausedBooks = Object.freeze([]);
+  let loadedActiveDocCount = 0;
+  let loadedQuarantinedDocCount = 0;
+  let loadedUnconfirmedAccountPaused = false;
+  let loadedSkippedRestrictedCount = 0;
+
+  /**
+   * 同步复核实时宿主 4 作用域绑定并过滤已双绑或不再被授权的条目（零 await，安全用于发送前与 Checkpoint ③ v1.7.0 §2.2）
+   * @param {ReadonlyArray<Readonly<import('./strategies/baseStrategy.js').StandardEntry>>} greenList
+   * @param {ReadonlyArray<Readonly<import('./strategies/baseStrategy.js').StandardEntry>>} constList
+   */
+  const filterByLiveHostBindingsSync = (greenList, constList) => {
+    const liveCtx = getHostContext() ?? ctx;
+    const liveCfg = getConfig(getHostContext);
+    const liveBindings = inspectHostWorldbookBindingsSync(liveCtx);
+    /** @type {Map<string, { book: string; scopes: ReadonlyArray<string>; label: string }>} */
+    const yieldedMap = new Map();
+    for (const item of loadedYieldedDualBoundBooks) {
+      yieldedMap.set(item.book, item);
+    }
+
+    const recordYield = (/** @type {string} */ bookName) => {
+      if (!bookName || yieldedMap.has(bookName)) return;
+      const scopes = liveBindings.getScopesForBook(bookName);
+      if (scopes.length > 0) {
+        yieldedMap.set(
+          bookName,
+          Object.freeze({
+            book: bookName,
+            scopes: Object.freeze([...scopes]),
+            label: liveBindings.formatScopesForBook(bookName),
+          }),
+        );
+      }
+    };
+
+    const filteredGreen = greenList.filter((entry) => {
+      if (entry.source === 'lorebook' && entry.bookName && injectionMode !== 'native_trigger') {
+        if (liveBindings.allSet.has(entry.bookName)) {
+          recordYield(entry.bookName);
+          return false;
+        }
+      }
+      return true;
+    });
+
+    const filteredConstants = constList.filter((cEntry) => {
+      const bName = cEntry.bookName || '';
+      if (!bName) return false;
+      if (liveBindings.allSet.has(bName)) {
+        recordYield(bName);
+        return false;
+      }
+      if (!liveBindings.verified) {
+        return false;
+      }
+      if (!isBookConstantPassthroughEnabled(liveCfg, bName)) {
+        return false;
+      }
+      return true;
+    });
+
+    return {
+      liveBindings,
+      filteredGreen,
+      filteredConstants,
+      effectiveYielded: Object.freeze(Array.from(yieldedMap.values())),
+    };
+  };
+
+  /**
+   * 绿灯辅助模型失败或超时时：若当前轮次仍有效且存在仍被授权的蓝灯常驻词条，安全保留并直注蓝灯词条，
+   * 同时照常汇报绿灯失败诊断与单次 Toast (v1.7.0 §2.3.3 / V30)
+   * @param {{
+   *   mappedStatus: 'timeout' | 'error' | 'skipped' | 'aux_over_budget';
+   *   reason: string;
+   *   errorInfo: StructuredErrorInfo;
+   *   elapsedMs: number;
+   *   httpStatus: number | null;
+   *   finishReason: string | null;
+   *   provider: string;
+   *   model: string;
+   *   attemptInfo: string;
+   *   auxInputTokens: number;
+   * }} failMeta
+   * @returns {boolean} 是否已接管并完成蓝灯降级写入与回报
+   */
+  const tryPreserveConstantPassthroughOnAuxFailure = (failMeta) => {
+    const blockedReasons = new Set([
+      'aborted',
+      'stale_before_network',
+      'follow_main_route_changed',
+      'revoked_before_send',
+      'credentials_revoked',
+      'failover_revoked',
+      'backup_provider_revoked',
+      'extension_disabled',
+    ]);
+    if (blockedReasons.has(failMeta.reason) || loadedConstantEntries.length === 0) {
+      return false;
+    }
+
+    const { liveBindings, filteredConstants, effectiveYielded } = filterByLiveHostBindingsSync(
+      [],
+      loadedConstantEntries,
+    );
+    if (filteredConstants.length === 0) {
+      return false;
+    }
+
+    const { types: promptTypes } = getHostPromptEnumsSync();
+    const hostSupportsNone = promptTypes?.NONE === -1;
+    const fallbackBuilt = buildRetrievedContextPrompt({
+      summary: '',
+      ranked: Object.freeze([]),
+      entries: Object.freeze([]),
+      constantEntries: filteredConstants,
+      mainInjectBudget: Number(configSnapshot.retrieval?.mainInjectBudget) || 3000,
+      injectionMode,
+      enableSummary: false,
+      hostSupportsNone,
+    });
+
+    if (fallbackBuilt.status !== 'ok' || !fallbackBuilt.prompt) {
+      return false;
+    }
+
+    const wroteOk = writeHostDualPromptsSync({
+      prompt: fallbackBuilt.prompt,
+      triggerPrompt: '',
+      depth: configSnapshot.retrieval?.injectDepth ?? 1,
+      roleName: configSnapshot.retrieval?.injectRole === 'user' ? 'user' : 'system',
+    });
+    if (!wroteOk) {
+      activeInjection = null;
+      return false;
+    }
+
+    const liveChatRef = getHostContext()?.chat ?? ctx.chat;
+    const liveChatLen = Array.isArray(liveChatRef) ? liveChatRef.length : 0;
+    activeInjection = {
+      seq: mySeq,
+      prompt: fallbackBuilt.prompt,
+      triggerPrompt: '',
+      hasDirectPrompt: true,
+      scanOnly: false,
+      chatId: guard.chatId,
+      turnKey: guard.turnKey,
+      chatLengthAtInject: liveChatLen,
+      normalizedType: guard.normalizedType,
+      dependentBooks,
+      consumed: false,
+    };
+
+    const directInjectTokens = estimateTokensConservative(fallbackBuilt.prompt);
+    commitSanitizedDebugStateSync({
+      seq: mySeq,
+      status: failMeta.mappedStatus,
+      reason: failMeta.reason,
+      httpStatus: failMeta.httpStatus,
+      finishReason: failMeta.finishReason,
+      provider: failMeta.provider,
+      model: failMeta.model,
+      attemptInfo: failMeta.attemptInfo,
+      inputMode,
+      injectionMode,
+      activeDocCount: loadedActiveDocCount,
+      quarantinedDocCount: loadedQuarantinedDocCount,
+      unconfirmedAccountPaused: loadedUnconfirmedAccountPaused,
+      skippedRestrictedCount: loadedSkippedRestrictedCount,
+      budgetSkippedCount: fallbackBuilt.droppedByBudgetCount,
+      constantIncludedCount: fallbackBuilt.constantIncludedCount,
+      constantBudgetSkippedCount: fallbackBuilt.constantBudgetSkippedCount,
+      yieldedDualBoundBooks: effectiveYielded,
+      hostBindingVerified: liveBindings.verified && loadedHostBindingVerified,
+      unverifiedPassthroughPausedBooks: loadedUnverifiedPassthroughPausedBooks,
+      estimatedTokens: fallbackBuilt.estimatedTokens,
+      matchedTitles: fallbackBuilt.includedTitles,
+      summaryStatus: enableSummary ? 'empty_from_model' : 'disabled',
+      summaryPreview: '',
+      errorInfo: failMeta.errorInfo,
+      latencyMs: failMeta.elapsedMs,
+    });
+    publishInlineCard({
+      status: failMeta.mappedStatus,
+      reason: failMeta.reason,
+      fromCache: false,
+      elapsedMs: failMeta.elapsedMs,
+      injectTokens: directInjectTokens,
+      directInjectTokens,
+      auxInputTokens: failMeta.auxInputTokens,
+      summaryStatus: enableSummary ? 'empty_from_model' : 'disabled',
+      summaryPreview: '',
+      includedEntries: fallbackBuilt.includedEntries,
+      skippedEntries: fallbackBuilt.skippedEntries,
+      constantIncludedCount: fallbackBuilt.constantIncludedCount,
+      constantBudgetSkippedCount: fallbackBuilt.constantBudgetSkippedCount,
+      yieldedDualBoundBooks: effectiveYielded,
+      hostBindingVerified: liveBindings.verified && loadedHostBindingVerified,
+      unverifiedPassthroughPausedBooks: loadedUnverifiedPassthroughPausedBooks,
+      errorInfo: failMeta.errorInfo,
+    });
+    emitFailureToastNotice(
+      failMeta.errorInfo,
+      inlineCardMesId,
+      fallbackBuilt.constantIncludedCount,
+    );
+    return true;
+  };
+
   const abortPromise = new Promise((resolve) => {
     if (controller.signal.aborted) {
       resolve(undefined);
@@ -1997,43 +2285,67 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
           timeoutMs,
           privateTexts,
         });
-        activeInjection = null;
-        clearAllHostPromptKeysSync();
-        commitSanitizedDebugStateSync({
-          seq: mySeq,
-          status: 'timeout',
+        const preserved = tryPreserveConstantPassthroughOnAuxFailure({
+          mappedStatus: 'timeout',
           reason: 'deadline_exceeded',
+          errorInfo,
+          elapsedMs,
           httpStatus: lastHttpStatus,
           finishReason: lastDiagnostics?.finishReason ?? null,
           provider: lastDiagnostics?.provider ?? configSnapshot.activeProvider ?? '',
           model: lastDiagnostics?.model ?? '',
           attemptInfo: lastDiagnostics?.attemptInfo ?? '',
-          inputMode,
-          injectionMode,
-          summaryStatus: enableSummary ? 'empty_from_model' : 'disabled',
-          summaryPreview: '',
-          errorInfo,
-          latencyMs: elapsedMs,
-        });
-        publishInlineCard({
-          status: 'timeout',
-          reason: 'deadline_exceeded',
-          fromCache: false,
-          elapsedMs,
-          injectTokens: 0,
           auxInputTokens: liveAuxInputTokens || Number(lastDiagnostics?.auxInputTokens) || 0,
-          summaryStatus: enableSummary ? 'empty_from_model' : 'disabled',
-          summaryPreview: '',
-          errorInfo,
         });
-        emitFailureToastNotice(errorInfo, inlineCardMesId);
+        if (!preserved) {
+          activeInjection = null;
+          clearAllHostPromptKeysSync();
+          commitSanitizedDebugStateSync({
+            seq: mySeq,
+            status: 'timeout',
+            reason: 'deadline_exceeded',
+            httpStatus: lastHttpStatus,
+            finishReason: lastDiagnostics?.finishReason ?? null,
+            provider: lastDiagnostics?.provider ?? configSnapshot.activeProvider ?? '',
+            model: lastDiagnostics?.model ?? '',
+            attemptInfo: lastDiagnostics?.attemptInfo ?? '',
+            inputMode,
+            injectionMode,
+            activeDocCount: loadedActiveDocCount,
+            quarantinedDocCount: loadedQuarantinedDocCount,
+            unconfirmedAccountPaused: loadedUnconfirmedAccountPaused,
+            skippedRestrictedCount: loadedSkippedRestrictedCount,
+            yieldedDualBoundBooks: loadedYieldedDualBoundBooks,
+            hostBindingVerified: loadedHostBindingVerified,
+            unverifiedPassthroughPausedBooks: loadedUnverifiedPassthroughPausedBooks,
+            summaryStatus: enableSummary ? 'empty_from_model' : 'disabled',
+            summaryPreview: '',
+            errorInfo,
+            latencyMs: elapsedMs,
+          });
+          publishInlineCard({
+            status: 'timeout',
+            reason: 'deadline_exceeded',
+            fromCache: false,
+            elapsedMs,
+            injectTokens: 0,
+            auxInputTokens: liveAuxInputTokens || Number(lastDiagnostics?.auxInputTokens) || 0,
+            summaryStatus: enableSummary ? 'empty_from_model' : 'disabled',
+            summaryPreview: '',
+            yieldedDualBoundBooks: loadedYieldedDualBoundBooks,
+            hostBindingVerified: loadedHostBindingVerified,
+            unverifiedPassthroughPausedBooks: loadedUnverifiedPassthroughPausedBooks,
+            errorInfo,
+          });
+          emitFailureToastNotice(errorInfo, inlineCardMesId);
+        }
       }
       resolve(undefined);
     }, remaining);
   });
 
   const pipelinePromise = (async () => {
-    // 阶段 A：读取并过滤候选数据源（内部已支持 AbortSignal 即时中止、账户确认、双键作用域隔离与存量凭证核验）
+    // 阶段 A：读取并过滤候选数据源（内部已支持 AbortSignal 即时中止、账户确认、双键作用域隔离、双绑避让与蓝灯直通分离）
     const sourceRes = await loadCandidateEntries(
       configSnapshot,
       { normalizedType: turnCheck.normalizedType, ctx },
@@ -2080,20 +2392,38 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
     }
 
     const entries = sourceRes.entries;
+    const constantEntries = sourceRes.constantEntries ?? Object.freeze([]);
     const skippedRestrictedCount = sourceRes.skippedRestrictedCount ?? 0;
     const activeDocCount = sourceRes.activeDocCount ?? 0;
     const quarantinedDocCount = sourceRes.quarantinedDocCount ?? 0;
     const unconfirmedAccountPaused = Boolean(sourceRes.unconfirmedAccountPaused);
+    const yieldedDualBoundBooks = sourceRes.yieldedDualBoundBooks ?? Object.freeze([]);
+    const hostBindingVerified = sourceRes.hostBindingVerified !== false;
+    const unverifiedPassthroughPausedBooks =
+      sourceRes.unverifiedPassthroughPausedBooks ?? Object.freeze([]);
 
-    if (entries.length === 0) {
+    loadedConstantEntries = constantEntries;
+    loadedYieldedDualBoundBooks = yieldedDualBoundBooks;
+    loadedHostBindingVerified = hostBindingVerified;
+    loadedUnverifiedPassthroughPausedBooks = unverifiedPassthroughPausedBooks;
+    loadedActiveDocCount = activeDocCount;
+    loadedQuarantinedDocCount = quarantinedDocCount;
+    loadedUnconfirmedAccountPaused = unconfirmedAccountPaused;
+    loadedSkippedRestrictedCount = skippedRestrictedCount;
+
+    // 零绿灯候选且零蓝灯直通：提前收口（不发任何辅助请求）
+    if (entries.length === 0 && constantEntries.length === 0) {
       settled = true;
       clearPendingRegenCache();
       const elapsedMs = performance.now() - startedAt;
-      const emptyReason = unconfirmedAccountPaused
-        ? 'account_unconfirmed_docs_paused'
-        : quarantinedDocCount > 0
-          ? 'docs_quarantined'
-          : 'no_candidate_entries';
+      const emptyReason =
+        yieldedDualBoundBooks.length > 0
+          ? 'dual_bound_yielded_to_host'
+          : unconfirmedAccountPaused
+            ? 'account_unconfirmed_docs_paused'
+            : quarantinedDocCount > 0
+              ? 'docs_quarantined'
+              : 'no_candidate_entries';
       commitSanitizedDebugStateSync({
         seq: mySeq,
         status: 'empty',
@@ -2104,12 +2434,15 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
         quarantinedDocCount,
         unconfirmedAccountPaused,
         skippedRestrictedCount,
+        yieldedDualBoundBooks,
+        hostBindingVerified,
+        unverifiedPassthroughPausedBooks,
         summaryStatus: enableSummary ? 'empty_from_model' : 'disabled',
         summaryPreview: '',
         errorInfo: null,
         latencyMs: elapsedMs,
       });
-      // v1.6.5 §1.3：零候选 / 账号暂停 / 文档隔离提前退出时同步原地更新该楼层折叠卡，杜绝残留上轮正文
+      // v1.6.5 §1.3：零候选 / 双绑避让 / 账号暂停 / 文档隔离提前退出时同步原地更新该楼层折叠卡，杜绝残留上轮正文
       publishInlineCard({
         status: 'empty',
         reason: emptyReason,
@@ -2122,12 +2455,244 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
         summaryPreview: '',
         includedEntries: EMPTY_CARD_ENTRIES,
         skippedEntries: EMPTY_CARD_SKIPPED,
+        yieldedDualBoundBooks,
+        hostBindingVerified,
+        unverifiedPassthroughPausedBooks,
         errorInfo: null,
       });
       return;
     }
 
-    // 阶段 B：计算同轮检索缓存键（含账号、follow_main 完整脱敏路由签名、enableSummary、有效提示词及作用域双键）并检查 Regenerate / Swipe 可复用性 (v1.6.3 §2.2 & v1.6.5 §1.2)
+    // v1.7.0 §2.3.3 (V29)：纯蓝灯直通零请求快路径（有效绿灯候选与独立文档均为 0，仅存在经授权的蓝灯常驻词条）
+    if (entries.length === 0 && constantEntries.length > 0) {
+      const { liveBindings, filteredConstants, effectiveYielded } = filterByLiveHostBindingsSync(
+        [],
+        constantEntries,
+      );
+      const { types: promptTypes } = getHostPromptEnumsSync();
+      const hostSupportsNone = promptTypes?.NONE === -1;
+      const constOnlyBuilt = buildRetrievedContextPrompt({
+        summary: '',
+        ranked: Object.freeze([]),
+        entries: Object.freeze([]),
+        constantEntries: filteredConstants,
+        mainInjectBudget: Number(configSnapshot.retrieval?.mainInjectBudget) || 3000,
+        injectionMode,
+        enableSummary: false,
+        hostSupportsNone,
+      });
+
+      // 【检查点 ③】：零 await 写入前最终复核
+      if (settled || !isExecutionGuardValid(guard)) {
+        return;
+      }
+      settled = true;
+      clearPendingRegenCache();
+      const elapsedMs = performance.now() - startedAt;
+
+      if (constOnlyBuilt.status === 'ok' && constOnlyBuilt.prompt) {
+        const wroteOk = writeHostDualPromptsSync({
+          prompt: constOnlyBuilt.prompt,
+          triggerPrompt: '',
+          depth: configSnapshot.retrieval?.injectDepth ?? 1,
+          roleName: configSnapshot.retrieval?.injectRole === 'user' ? 'user' : 'system',
+        });
+        if (!wroteOk) {
+          const errorInfo = buildStructuredErrorInfo({
+            reason: 'host_prompt_write_failed',
+            stage: 'host_inject',
+            elapsedMs,
+            privateTexts,
+          });
+          activeInjection = null;
+          commitSanitizedDebugStateSync({
+            seq: mySeq,
+            status: 'error',
+            reason: 'host_prompt_write_failed',
+            inputMode,
+            injectionMode,
+            activeDocCount,
+            quarantinedDocCount,
+            unconfirmedAccountPaused,
+            skippedRestrictedCount,
+            budgetSkippedCount: constOnlyBuilt.droppedByBudgetCount,
+            constantIncludedCount: 0,
+            constantBudgetSkippedCount: constOnlyBuilt.constantBudgetSkippedCount,
+            yieldedDualBoundBooks: effectiveYielded,
+            hostBindingVerified: liveBindings.verified && hostBindingVerified,
+            unverifiedPassthroughPausedBooks,
+            summaryStatus: enableSummary ? 'empty_from_model' : 'disabled',
+            summaryPreview: '',
+            errorInfo,
+            latencyMs: elapsedMs,
+          });
+          publishInlineCard({
+            status: 'error',
+            reason: 'host_prompt_write_failed',
+            fromCache: false,
+            elapsedMs,
+            injectTokens: 0,
+            directInjectTokens: 0,
+            auxInputTokens: 0,
+            summaryStatus: enableSummary ? 'empty_from_model' : 'disabled',
+            summaryPreview: '',
+            skippedEntries: constOnlyBuilt.skippedEntries,
+            yieldedDualBoundBooks: effectiveYielded,
+            hostBindingVerified: liveBindings.verified && hostBindingVerified,
+            unverifiedPassthroughPausedBooks,
+            errorInfo,
+          });
+          emitFailureToastNotice(errorInfo, inlineCardMesId);
+          return;
+        }
+
+        const liveChatRef = getHostContext()?.chat ?? ctx.chat;
+        const liveChatLen = Array.isArray(liveChatRef) ? liveChatRef.length : 0;
+        activeInjection = {
+          seq: mySeq,
+          prompt: constOnlyBuilt.prompt,
+          triggerPrompt: '',
+          hasDirectPrompt: true,
+          scanOnly: false,
+          chatId: guard.chatId,
+          turnKey: guard.turnKey,
+          chatLengthAtInject: liveChatLen,
+          normalizedType: guard.normalizedType,
+          dependentBooks,
+          consumed: false,
+        };
+
+        const directInjectTokens = estimateTokensConservative(constOnlyBuilt.prompt);
+        commitSanitizedDebugStateSync({
+          seq: mySeq,
+          status: 'ok',
+          reason: 'constant_passthrough_only',
+          inputMode,
+          injectionMode,
+          activeDocCount,
+          quarantinedDocCount,
+          unconfirmedAccountPaused,
+          skippedRestrictedCount,
+          budgetSkippedCount: constOnlyBuilt.droppedByBudgetCount,
+          constantIncludedCount: constOnlyBuilt.constantIncludedCount,
+          constantBudgetSkippedCount: constOnlyBuilt.constantBudgetSkippedCount,
+          yieldedDualBoundBooks: effectiveYielded,
+          hostBindingVerified: liveBindings.verified && hostBindingVerified,
+          unverifiedPassthroughPausedBooks,
+          estimatedTokens: constOnlyBuilt.estimatedTokens,
+          matchedTitles: constOnlyBuilt.includedTitles,
+          summaryStatus: enableSummary ? 'empty_from_model' : 'disabled',
+          summaryPreview: '',
+          errorInfo: null,
+          latencyMs: elapsedMs,
+        });
+        publishInlineCard({
+          status: 'ok',
+          reason: 'constant_passthrough_only',
+          fromCache: false,
+          elapsedMs,
+          injectTokens: directInjectTokens,
+          directInjectTokens,
+          auxInputTokens: 0,
+          summaryStatus: enableSummary ? 'empty_from_model' : 'disabled',
+          summaryPreview: '',
+          includedEntries: constOnlyBuilt.includedEntries,
+          skippedEntries: constOnlyBuilt.skippedEntries,
+          constantIncludedCount: constOnlyBuilt.constantIncludedCount,
+          constantBudgetSkippedCount: constOnlyBuilt.constantBudgetSkippedCount,
+          yieldedDualBoundBooks: effectiveYielded,
+          hostBindingVerified: liveBindings.verified && hostBindingVerified,
+          unverifiedPassthroughPausedBooks,
+          errorInfo: null,
+        });
+      } else if (constOnlyBuilt.status === 'budget_skipped') {
+        activeInjection = null;
+        clearAllHostPromptKeysSync();
+        commitSanitizedDebugStateSync({
+          seq: mySeq,
+          status: 'budget_skipped',
+          reason: 'constant_passthrough_over_budget',
+          inputMode,
+          injectionMode,
+          activeDocCount,
+          quarantinedDocCount,
+          unconfirmedAccountPaused,
+          skippedRestrictedCount,
+          budgetSkippedCount: constOnlyBuilt.droppedByBudgetCount,
+          constantIncludedCount: 0,
+          constantBudgetSkippedCount: constOnlyBuilt.constantBudgetSkippedCount,
+          yieldedDualBoundBooks: effectiveYielded,
+          hostBindingVerified: liveBindings.verified && hostBindingVerified,
+          unverifiedPassthroughPausedBooks,
+          summaryStatus: enableSummary ? 'empty_from_model' : 'disabled',
+          summaryPreview: '',
+          errorInfo: null,
+          latencyMs: elapsedMs,
+        });
+        publishInlineCard({
+          status: 'budget_skipped',
+          reason: 'constant_passthrough_over_budget',
+          fromCache: false,
+          elapsedMs,
+          injectTokens: 0,
+          directInjectTokens: 0,
+          auxInputTokens: 0,
+          summaryStatus: enableSummary ? 'empty_from_model' : 'disabled',
+          summaryPreview: '',
+          includedEntries: EMPTY_CARD_ENTRIES,
+          skippedEntries: constOnlyBuilt.skippedEntries,
+          constantIncludedCount: 0,
+          constantBudgetSkippedCount: constOnlyBuilt.constantBudgetSkippedCount,
+          yieldedDualBoundBooks: effectiveYielded,
+          hostBindingVerified: liveBindings.verified && hostBindingVerified,
+          unverifiedPassthroughPausedBooks,
+          errorInfo: null,
+        });
+      } else {
+        activeInjection = null;
+        clearAllHostPromptKeysSync();
+        const fallbackEmptyReason =
+          effectiveYielded.length > 0 ? 'dual_bound_yielded_to_host' : 'no_candidate_entries';
+        commitSanitizedDebugStateSync({
+          seq: mySeq,
+          status: 'empty',
+          reason: fallbackEmptyReason,
+          inputMode,
+          injectionMode,
+          activeDocCount,
+          quarantinedDocCount,
+          unconfirmedAccountPaused,
+          skippedRestrictedCount,
+          yieldedDualBoundBooks: effectiveYielded,
+          hostBindingVerified: liveBindings.verified && hostBindingVerified,
+          unverifiedPassthroughPausedBooks,
+          summaryStatus: enableSummary ? 'empty_from_model' : 'disabled',
+          summaryPreview: '',
+          errorInfo: null,
+          latencyMs: elapsedMs,
+        });
+        publishInlineCard({
+          status: 'empty',
+          reason: fallbackEmptyReason,
+          fromCache: false,
+          elapsedMs,
+          injectTokens: 0,
+          directInjectTokens: 0,
+          auxInputTokens: 0,
+          summaryStatus: enableSummary ? 'empty_from_model' : 'disabled',
+          summaryPreview: '',
+          includedEntries: EMPTY_CARD_ENTRIES,
+          skippedEntries: EMPTY_CARD_SKIPPED,
+          yieldedDualBoundBooks: effectiveYielded,
+          hostBindingVerified: liveBindings.verified && hostBindingVerified,
+          unverifiedPassthroughPausedBooks,
+          errorInfo: null,
+        });
+      }
+      return;
+    }
+
+    // 阶段 B：计算同轮检索缓存键（含账号、follow_main 完整脱敏路由签名、实际有效书集合、enableSummary、有效提示词及作用域双键）
     const liveCtxNow = getHostContext() ?? ctx;
     const accountHandle = getHostAccountHandle(liveCtxNow);
     let followMainRoute = {};
@@ -2140,8 +2705,19 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
       };
     }
 
-    const candidateFingerprint = computeCandidateManifestFingerprint(entries);
-    const retrievalConfigFingerprint = getRetrievalConfigFingerprint(configSnapshot, followMainRoute);
+    const activePassthroughBooks = selectedBookList.filter((b) =>
+      isBookConstantPassthroughEnabled(configSnapshot, b),
+    );
+    const candidateFingerprint = computeCandidateManifestFingerprint([
+      ...constantEntries,
+      ...entries,
+    ]);
+    const retrievalConfigFingerprint = getRetrievalConfigFingerprint(configSnapshot, {
+      ...followMainRoute,
+      effectiveWorldbooks: selectedBookList,
+      passthroughBooks: activePassthroughBooks,
+      yieldedDualBoundBooks: yieldedDualBoundBooks.map((y) => y.book),
+    });
     const cacheKey = buildRetrievalCacheKey({
       accountHandle,
       chatId: guard.chatId,
@@ -2181,10 +2757,28 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
       resolvedSummary = enableSummary ? cachedEntry.summary : '';
       resolvedRanked = cachedEntry.ranked;
     } else {
-      // 【检查点 ②（外层）】：进入策略与网络请求前复核状态
+      // 【检查点 ②（外层）】：进入策略与网络请求前复核状态与宿主 4 作用域绑定
       if (settled || !isExecutionGuardValid(guard)) {
         return;
       }
+
+      const greenCandidateBooks = new Set(
+        entries
+          .filter((e) => e.source === 'lorebook' && e.bookName)
+          .map((e) => e.bookName),
+      );
+      const checkLiveBindingsBeforeAuxSend = () => {
+        if (injectionMode === 'native_trigger' || greenCandidateBooks.size === 0) {
+          return true;
+        }
+        const liveB = inspectHostWorldbookBindingsSync(getHostContext() ?? ctx);
+        for (const bName of greenCandidateBooks) {
+          if (liveB.allSet.has(bName)) {
+            return false;
+          }
+        }
+        return true;
+      };
 
       const activeProfile = getActiveProfile(configSnapshot, accountHandle);
       const auxContextLimit = Number(
@@ -2206,6 +2800,7 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
           lastHttpStatus = httpCode;
           lastDiagnostics = diag ?? null;
         },
+        checkLiveBindingsBeforeAuxSend,
       );
 
       const strategyResult = await strategy.retrieve(
@@ -2261,6 +2856,22 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
           privateTexts,
         });
 
+        const preserved = tryPreserveConstantPassthroughOnAuxFailure({
+          mappedStatus,
+          reason: strategyResult.reason,
+          errorInfo,
+          elapsedMs,
+          httpStatus: diag?.httpStatus ?? lastHttpStatus,
+          finishReason: diag?.finishReason ?? null,
+          provider: diag?.provider ?? configSnapshot.activeProvider ?? '',
+          model: diag?.model ?? '',
+          attemptInfo: diag?.attemptInfo ?? '',
+          auxInputTokens: liveAuxInputTokens,
+        });
+        if (preserved) {
+          return;
+        }
+
         commitSanitizedDebugStateSync({
           seq: mySeq,
           status: mappedStatus,
@@ -2276,6 +2887,9 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
           quarantinedDocCount,
           unconfirmedAccountPaused,
           skippedRestrictedCount,
+          yieldedDualBoundBooks,
+          hostBindingVerified,
+          unverifiedPassthroughPausedBooks,
           summaryStatus: enableSummary ? 'empty_from_model' : 'disabled',
           summaryPreview: '',
           errorInfo,
@@ -2290,6 +2904,9 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
           auxInputTokens: liveAuxInputTokens,
           summaryStatus: enableSummary ? 'empty_from_model' : 'disabled',
           summaryPreview: '',
+          yieldedDualBoundBooks,
+          hostBindingVerified,
+          unverifiedPassthroughPausedBooks,
           errorInfo,
         });
         if (strategyResult.reason !== 'aborted') {
@@ -2348,7 +2965,14 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
       }
     }
 
-    // 阶段 C：本地回表、双轨注入组装与证据优先预算裁剪（同步纯函数）
+    // 阶段 C：写入前同步复核实时宿主 4 作用域绑定 + 本地回表 + 统一主注入预算裁剪（与 Checkpoint ③ 之间绝无 await！）
+    const {
+      liveBindings: preWriteBindings,
+      filteredGreen: liveGreenEntries,
+      filteredConstants: liveConstantEntries,
+      effectiveYielded: effectiveYieldedBooks,
+    } = filterByLiveHostBindingsSync(entries, constantEntries);
+
     const { types: promptTypes } = getHostPromptEnumsSync();
     const hostSupportsNone = promptTypes?.NONE === -1;
     /** @type {import('./promptBuilder.js').SummaryStatus} */
@@ -2358,7 +2982,7 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
         ? 'preview_only_empty_hit'
         : 'empty_from_model';
     const built =
-      resolvedStatus === 'empty'
+      resolvedStatus === 'empty' && liveConstantEntries.length === 0
         ? {
             status: /** @type {'empty'} */ ('empty'),
             prompt: '',
@@ -2371,6 +2995,8 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
             includedEntries: EMPTY_CARD_ENTRIES,
             skippedEntries: EMPTY_CARD_SKIPPED,
             includedCount: 0,
+            constantIncludedCount: 0,
+            constantBudgetSkippedCount: 0,
             duplicateMergedCount: 0,
             droppedByBudgetCount: 0,
             summaryIncluded: false,
@@ -2381,8 +3007,9 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
           }
         : buildRetrievedContextPrompt({
             summary: enableSummary ? resolvedSummary : '',
-            ranked: resolvedRanked,
-            entries,
+            ranked: resolvedStatus === 'ok' ? resolvedRanked : Object.freeze([]),
+            entries: liveGreenEntries,
+            constantEntries: liveConstantEntries,
             mainInjectBudget: Number(configSnapshot.retrieval?.mainInjectBudget) || 3000,
             injectionMode,
             enableSummary,
@@ -2405,6 +3032,7 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
     const cacheReuseTag =
       turnCheck.normalizedType === 'normal' ? 'same_turn' : turnCheck.normalizedType;
     const elapsedMs = performance.now() - startedAt;
+    const effectiveHostBindingVerified = preWriteBindings.verified && hostBindingVerified;
 
     if (built.status === 'ok' && (built.prompt || built.triggerPrompt)) {
       const wroteOk = writeHostDualPromptsSync({
@@ -2446,6 +3074,11 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
           skippedRestrictedCount,
           duplicateMergedCount: built.duplicateMergedCount,
           budgetSkippedCount: built.droppedByBudgetCount,
+          constantIncludedCount: 0,
+          constantBudgetSkippedCount: built.constantBudgetSkippedCount,
+          yieldedDualBoundBooks: effectiveYieldedBooks,
+          hostBindingVerified: effectiveHostBindingVerified,
+          unverifiedPassthroughPausedBooks,
           summaryStatus: writeFailedSummaryStatus,
           summaryPreview: built.summaryPreview,
           errorInfo,
@@ -2465,6 +3098,11 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
           summaryStatus: writeFailedSummaryStatus,
           summaryPreview: built.summaryPreview,
           skippedEntries: built.skippedEntries,
+          constantIncludedCount: 0,
+          constantBudgetSkippedCount: built.constantBudgetSkippedCount,
+          yieldedDualBoundBooks: effectiveYieldedBooks,
+          hostBindingVerified: effectiveHostBindingVerified,
+          unverifiedPassthroughPausedBooks,
           errorInfo,
         });
         emitFailureToastNotice(errorInfo, inlineCardMesId);
@@ -2515,6 +3153,11 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
         skippedRestrictedCount,
         duplicateMergedCount: built.duplicateMergedCount,
         budgetSkippedCount: built.droppedByBudgetCount,
+        constantIncludedCount: built.constantIncludedCount,
+        constantBudgetSkippedCount: built.constantBudgetSkippedCount,
+        yieldedDualBoundBooks: effectiveYieldedBooks,
+        hostBindingVerified: effectiveHostBindingVerified,
+        unverifiedPassthroughPausedBooks,
         matchedTitles: built.includedTitles,
         summaryStatus: built.summaryStatus,
         summaryPreview: built.summaryPreview,
@@ -2535,6 +3178,11 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
         summaryPreview: built.summaryPreview,
         includedEntries: built.includedEntries,
         skippedEntries: built.skippedEntries,
+        constantIncludedCount: built.constantIncludedCount,
+        constantBudgetSkippedCount: built.constantBudgetSkippedCount,
+        yieldedDualBoundBooks: effectiveYieldedBooks,
+        hostBindingVerified: effectiveHostBindingVerified,
+        unverifiedPassthroughPausedBooks,
         errorInfo: null,
       });
     } else if (built.status === 'budget_skipped') {
@@ -2562,6 +3210,11 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
         skippedRestrictedCount,
         duplicateMergedCount: built.duplicateMergedCount,
         budgetSkippedCount: built.droppedByBudgetCount,
+        constantIncludedCount: built.constantIncludedCount,
+        constantBudgetSkippedCount: built.constantBudgetSkippedCount,
+        yieldedDualBoundBooks: effectiveYieldedBooks,
+        hostBindingVerified: effectiveHostBindingVerified,
+        unverifiedPassthroughPausedBooks,
         summaryStatus: built.summaryStatus,
         summaryPreview: built.summaryPreview,
         errorInfo: null,
@@ -2578,10 +3231,19 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
         summaryPreview: built.summaryPreview,
         includedEntries: built.includedEntries,
         skippedEntries: built.skippedEntries,
+        constantIncludedCount: built.constantIncludedCount,
+        constantBudgetSkippedCount: built.constantBudgetSkippedCount,
+        yieldedDualBoundBooks: effectiveYieldedBooks,
+        hostBindingVerified: effectiveHostBindingVerified,
+        unverifiedPassthroughPausedBooks,
         errorInfo: null,
       });
     } else {
-      const emptyReason = fromCache ? `cache_hit_empty (${cacheReuseTag})` : 'no_relevant_entries';
+      const emptyReason = fromCache
+        ? `cache_hit_empty (${cacheReuseTag})`
+        : effectiveYieldedBooks.length > 0 && liveGreenEntries.length === 0
+          ? 'dual_bound_yielded_to_host'
+          : 'no_relevant_entries';
       activeInjection = null;
       clearAllHostPromptKeysSync();
       commitSanitizedDebugStateSync({
@@ -2601,6 +3263,11 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
         skippedRestrictedCount,
         duplicateMergedCount: built.duplicateMergedCount,
         budgetSkippedCount: built.droppedByBudgetCount,
+        constantIncludedCount: built.constantIncludedCount,
+        constantBudgetSkippedCount: built.constantBudgetSkippedCount,
+        yieldedDualBoundBooks: effectiveYieldedBooks,
+        hostBindingVerified: effectiveHostBindingVerified,
+        unverifiedPassthroughPausedBooks,
         summaryStatus: built.summaryStatus,
         summaryPreview: built.summaryPreview,
         errorInfo: null,
@@ -2617,6 +3284,11 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
         summaryPreview: built.summaryPreview,
         includedEntries: built.includedEntries,
         skippedEntries: built.skippedEntries,
+        constantIncludedCount: built.constantIncludedCount,
+        constantBudgetSkippedCount: built.constantBudgetSkippedCount,
+        yieldedDualBoundBooks: effectiveYieldedBooks,
+        hostBindingVerified: effectiveHostBindingVerified,
+        unverifiedPassthroughPausedBooks,
         errorInfo: null,
       });
     }

@@ -236,15 +236,39 @@ function stripAvatarExtension(rawAvatar) {
 }
 
 /**
- * 收集宿主当前在全局、角色、聊天、人设 4 个作用域下的原生激活世界书集合 (v1.6.1 §2.2)
+ * 将宿主绑定作用域标识格式化为用户可读标签（全局书 / 角色书 / 聊天书 / 人设书）
+ * @param {ReadonlyArray<'全局' | '角色' | '聊天' | '人设'>} scopes
+ * @returns {string}
+ */
+export function formatHostBindingScopeLabels(scopes) {
+  if (!Array.isArray(scopes) || scopes.length === 0) return '';
+  /** @type {Record<string, string>} */
+  const map = {
+    全局: '全局书',
+    角色: '角色书',
+    聊天: '聊天书',
+    人设: '人设书',
+  };
+  return scopes.map((s) => map[s] || s).join(' / ');
+}
+
+/**
+ * 收集宿主当前在全局、角色、聊天、人设 4 个作用域下的原生激活世界书集合与核验状态 (v1.7.0 §2.2)
+ * - 当宿主上下文或绑定结构不可读、抛出异常或显式标为未确认时，返回 verified: false
+ * - 绝不修改任何宿主绑定配置
+ *
  * @param {any} ctx
  * @param {any} wiMod
  * @returns {{
+ *   verified: boolean;
+ *   unverifiedReason: string;
  *   globalSet: Set<string>;
  *   charSet: Set<string>;
  *   chatSet: Set<string>;
  *   personaSet: Set<string>;
  *   allSet: Set<string>;
+ *   getScopesForBook: (bookName: string) => Array<'全局' | '角色' | '聊天' | '人设'>;
+ *   formatScopesForBook: (bookName: string) => string;
  * }}
  */
 function collectHostBoundLorebookScopes(ctx, wiMod) {
@@ -257,89 +281,165 @@ function collectHostBoundLorebookScopes(ctx, wiMod) {
   /** @type {Set<string>} */
   const personaSet = new Set();
 
+  const buildResult = (/** @type {boolean} */ verified, /** @type {string} */ unverifiedReason) => {
+    /** @type {Set<string>} */
+    const allSet = new Set([...globalSet, ...charSet, ...chatSet, ...personaSet]);
+    /**
+     * @param {string} bookName
+     * @returns {Array<'全局' | '角色' | '聊天' | '人设'>}
+     */
+    const getScopesForBook = (bookName) => {
+      const clean = typeof bookName === 'string' ? bookName.trim() : '';
+      if (!clean) return [];
+      /** @type {Array<'全局' | '角色' | '聊天' | '人设'>} */
+      const scopes = [];
+      if (globalSet.has(clean)) scopes.push('全局');
+      if (charSet.has(clean)) scopes.push('角色');
+      if (chatSet.has(clean)) scopes.push('聊天');
+      if (personaSet.has(clean)) scopes.push('人设');
+      return scopes;
+    };
+    return {
+      verified,
+      unverifiedReason,
+      globalSet,
+      charSet,
+      chatSet,
+      personaSet,
+      allSet,
+      getScopesForBook,
+      formatScopesForBook: (/** @type {string} */ bookName) =>
+        formatHostBindingScopeLabels(getScopesForBook(bookName)),
+    };
+  };
+
   if (!ctx || typeof ctx !== 'object') {
-    return { globalSet, charSet, chatSet, personaSet, allSet: new Set() };
+    return buildResult(false, 'host_context_unavailable');
   }
+
+  let verified = true;
+  let unverifiedReason = '';
+
+  const markUnverified = (/** @type {string} */ reason) => {
+    verified = false;
+    if (!unverifiedReason) {
+      unverifiedReason = reason;
+    }
+  };
 
   const collectStrings = (/** @type {any} */ arr, /** @type {Set<string>} */ set) => {
     if (Array.isArray(arr)) {
       for (const item of arr) {
         if (typeof item === 'string' && item.trim()) set.add(item.trim());
       }
+      return true;
     }
+    return false;
   };
 
-  // 1. 全局激活世界书
-  collectStrings(ctx?.selected_world_info, globalSet);
-  collectStrings(ctx?.worldInfo?.globalSelect, globalSet);
-  collectStrings(ctx?.world_info?.globalSelect, globalSet);
-  collectStrings(wiMod?.selected_world_info, globalSet);
-  collectStrings(wiMod?.world_info?.globalSelect, globalSet);
+  try {
+    if (ctx.worldInfoBindingStatus === 'unverified' || ctx.worldInfoBindingsVerified === false) {
+      markUnverified('host_binding_unverified');
+    }
 
-  // 2. 当前角色绑定世界书（主世界书 + 附加世界书，兼容头像全名与去扩展名主干）
-  const activeChar =
-    ctx?.characterId !== undefined && ctx?.characterId !== null
-      ? ctx?.characters?.[ctx.characterId]
-      : null;
-  const primaryCharWorld = activeChar?.data?.extensions?.world || activeChar?.world;
-  if (typeof primaryCharWorld === 'string' && primaryCharWorld.trim()) {
-    charSet.add(primaryCharWorld.trim());
-  }
+    // 1. 全局激活世界书
+    let globalReadable = false;
+    globalReadable = collectStrings(ctx.selected_world_info, globalSet) || globalReadable;
+    globalReadable = collectStrings(ctx.worldInfo?.globalSelect, globalSet) || globalReadable;
+    globalReadable = collectStrings(ctx.world_info?.globalSelect, globalSet) || globalReadable;
+    globalReadable = collectStrings(wiMod?.selected_world_info, globalSet) || globalReadable;
+    globalReadable = collectStrings(wiMod?.world_info?.globalSelect, globalSet) || globalReadable;
 
-  const charAvatar = typeof activeChar?.avatar === 'string' ? activeChar.avatar.trim() : '';
-  const charStem = charAvatar ? stripAvatarExtension(charAvatar) : '';
-  const charLoreList =
-    ctx?.worldInfo?.charLore ||
-    ctx?.world_info?.charLore ||
-    wiMod?.world_info?.charLore ||
-    ctx?.extensionSettings?.character_lore;
-  if (charAvatar && Array.isArray(charLoreList)) {
-    for (const record of charLoreList) {
-      const recName = typeof record?.name === 'string' ? record.name.trim() : '';
-      if (
-        recName &&
-        (recName === charAvatar || (charStem && recName === charStem)) &&
-        Array.isArray(record.extraBooks)
-      ) {
-        collectStrings(record.extraBooks, charSet);
+    if (!globalReadable) {
+      markUnverified('global_binding_unreadable');
+    }
+
+    // 2. 当前角色绑定世界书（主世界书 + 附加世界书，兼容头像全名与去扩展名主干）
+    const hasCharacterId = ctx.characterId !== undefined && ctx.characterId !== null && ctx.characterId !== '';
+    const activeChar = hasCharacterId ? ctx.characters?.[ctx.characterId] : null;
+    if (hasCharacterId && (!Array.isArray(ctx.characters) || !activeChar || typeof activeChar !== 'object')) {
+      markUnverified('character_binding_unreadable');
+    }
+
+    const primaryCharWorld = activeChar?.data?.extensions?.world || activeChar?.world;
+    if (typeof primaryCharWorld === 'string' && primaryCharWorld.trim()) {
+      charSet.add(primaryCharWorld.trim());
+    }
+    collectStrings(activeChar?.data?.extensions?.extra_books, charSet);
+    collectStrings(activeChar?.data?.extensions?.extraBooks, charSet);
+
+    const charAvatar = typeof activeChar?.avatar === 'string' ? activeChar.avatar.trim() : '';
+    const charStem = charAvatar ? stripAvatarExtension(charAvatar) : '';
+    const charLoreList =
+      ctx.worldInfo?.charLore ||
+      ctx.world_info?.charLore ||
+      wiMod?.world_info?.charLore ||
+      ctx.extensionSettings?.character_lore;
+    if (charAvatar && Array.isArray(charLoreList)) {
+      for (const record of charLoreList) {
+        const recName = typeof record?.name === 'string' ? record.name.trim() : '';
+        if (recName && (recName === charAvatar || (charStem && recName === charStem))) {
+          collectStrings(record.extraBooks, charSet);
+          collectStrings(record.books, charSet);
+        }
       }
     }
-  }
 
-  // 3. 当前聊天绑定世界书
-  const chatWorld = ctx?.chatMetadata?.world_info;
-  if (typeof chatWorld === 'string' && chatWorld.trim()) {
-    chatSet.add(chatWorld.trim());
-  }
-
-  // 4. 当前人设绑定世界书
-  const pu = ctx?.powerUserSettings;
-  if (typeof pu?.persona_description_lorebook === 'string' && pu.persona_description_lorebook.trim()) {
-    personaSet.add(pu.persona_description_lorebook.trim());
-  }
-  const activePersonaKey =
-    typeof pu?.persona_selected === 'string' && pu.persona_selected.trim()
-      ? pu.persona_selected.trim()
-      : typeof ctx?.userAvatar === 'string' && ctx.userAvatar.trim()
-        ? ctx.userAvatar.trim()
-        : '';
-  if (activePersonaKey && pu?.persona_lorebooks && typeof pu.persona_lorebooks === 'object') {
-    const personaKeys = [activePersonaKey];
-    const personaStem = stripAvatarExtension(activePersonaKey);
-    if (personaStem && personaStem !== activePersonaKey) {
-      personaKeys.push(personaStem);
+    // 3. 当前聊天绑定世界书
+    const chatWorld = ctx.chatMetadata?.world_info ?? ctx.chat_metadata?.world_info;
+    if (typeof chatWorld === 'string' && chatWorld.trim()) {
+      chatSet.add(chatWorld.trim());
     }
-    for (const key of personaKeys) {
-      const pBook = pu.persona_lorebooks[key];
-      if (typeof pBook === 'string' && pBook.trim()) {
-        personaSet.add(pBook.trim());
+
+    // 4. 当前人设绑定世界书
+    const pu = ctx.powerUserSettings;
+    if (typeof pu?.persona_description_lorebook === 'string' && pu.persona_description_lorebook.trim()) {
+      personaSet.add(pu.persona_description_lorebook.trim());
+    }
+    const activePersonaKey =
+      typeof pu?.persona_selected === 'string' && pu.persona_selected.trim()
+        ? pu.persona_selected.trim()
+        : typeof ctx.userAvatar === 'string' && ctx.userAvatar.trim()
+          ? ctx.userAvatar.trim()
+          : '';
+    if (activePersonaKey && pu?.persona_lorebooks && typeof pu.persona_lorebooks === 'object') {
+      const personaKeys = [activePersonaKey];
+      const personaStem = stripAvatarExtension(activePersonaKey);
+      if (personaStem && personaStem !== activePersonaKey) {
+        personaKeys.push(personaStem);
+      }
+      for (const key of personaKeys) {
+        const pBook = pu.persona_lorebooks[key];
+        if (typeof pBook === 'string' && pBook.trim()) {
+          personaSet.add(pBook.trim());
+        }
       }
     }
+  } catch {
+    markUnverified('host_binding_read_error');
   }
 
-  /** @type {Set<string>} */
-  const allSet = new Set([...globalSet, ...charSet, ...chatSet, ...personaSet]);
-  return { globalSet, charSet, chatSet, personaSet, allSet };
+  return buildResult(verified, unverifiedReason);
+}
+
+/**
+ * 异步核验宿主 4 个作用域的世界书绑定状态（全局、角色主书+附加书、聊天、人设）(v1.7.0 §2.2)
+ * @param {any} [ctx]
+ */
+export async function inspectHostWorldbookBindings(ctx = getHostContext()) {
+  if (!ctx) {
+    return collectHostBoundLorebookScopes(null, null);
+  }
+  const wiMod = cachedWorldInfoModule ?? (await ensureWorldInfoModuleFallback());
+  return collectHostBoundLorebookScopes(ctx, wiMod);
+}
+
+/**
+ * 同步核验宿主 4 个作用域的世界书绑定状态（供发送前与 Checkpoint ③ 零 await 复检使用 v1.7.0 §2.2）
+ * @param {any} [ctx]
+ */
+export function inspectHostWorldbookBindingsSync(ctx = getHostContext()) {
+  return collectHostBoundLorebookScopes(ctx, cachedWorldInfoModule);
 }
 
 /**
@@ -348,16 +448,13 @@ function collectHostBoundLorebookScopes(ctx, wiMod) {
  * @returns {Promise<ReadonlySet<string>>}
  */
 export async function getHostActiveBoundLorebooks(ctx = getHostContext()) {
-  if (!ctx) {
-    return new Set();
-  }
-  const wiMod = cachedWorldInfoModule ?? (await ensureWorldInfoModuleFallback());
-  return collectHostBoundLorebookScopes(ctx, wiMod).allSet;
+  const inspected = await inspectHostWorldbookBindings(ctx);
+  return inspected.allSet;
 }
 
 /**
- * 检测已勾选的世界书是否同时处于宿主原生激活绑定状态（全局、角色、聊天、人设） (§4.1.1)
- * 仅用于 UI 预警提示，绝不修改用户原有绑定配置。
+ * 检测已勾选的世界书是否同时处于宿主原生激活绑定状态（全局、角色、聊天、人设） (§4.1.1 / v1.7.0 §2.2)
+ * 仅用于 UI 预警与避让判定，绝不修改用户原有绑定配置。
  *
  * @param {ReadonlyArray<string>} selectedBooks
  * @param {any} [ctx]
@@ -368,8 +465,7 @@ export async function detectNativeLorebookOverlaps(selectedBooks, ctx = getHostC
     return [];
   }
 
-  const wiMod = cachedWorldInfoModule ?? (await ensureWorldInfoModuleFallback());
-  const { globalSet, charSet, chatSet, personaSet } = collectHostBoundLorebookScopes(ctx, wiMod);
+  const inspected = await inspectHostWorldbookBindings(ctx);
 
   /** @type {Array<{ book: string; scopes: Array<'全局' | '角色' | '聊天' | '人设'> }>} */
   const overlaps = [];
@@ -377,12 +473,7 @@ export async function detectNativeLorebookOverlaps(selectedBooks, ctx = getHostC
   for (const rawBook of selectedBooks) {
     if (typeof rawBook !== 'string' || !rawBook.trim()) continue;
     const book = rawBook.trim();
-    /** @type {Array<'全局' | '角色' | '聊天' | '人设'>} */
-    const scopes = [];
-    if (globalSet.has(book)) scopes.push('全局');
-    if (charSet.has(book)) scopes.push('角色');
-    if (chatSet.has(book)) scopes.push('聊天');
-    if (personaSet.has(book)) scopes.push('人设');
+    const scopes = inspected.getScopesForBook(book);
     if (scopes.length > 0) {
       overlaps.push({ book, scopes });
     }

@@ -32,30 +32,36 @@ import {
   getConfig,
   getDefaultSystemPromptForSummaryMode,
   inferModelCapacityHint,
+  isBookConstantPassthroughEnabled,
   isBuiltinSystemPrompt,
   maskClientEmail,
   mutateConfig,
   normalizeMarkdownDocMeta,
   parseAndValidateVertexServiceAccount,
   resolveEffectiveSystemPrompt,
+  resolveEffectiveWorldbooks,
   restoreMigratedLegacyProfile,
   selectActiveProvider,
+  setBookConstantPassthrough,
   setFailoverEnabled,
   setVertexSessionCredentials,
   setVertexSessionOnlyMode,
+  updateWorldbookBinding,
 } from './modules/config.js';
 import {
-  detectNativeLorebookOverlaps,
   getActiveDocumentScopeContext,
   getHostAccountHandle,
   getHostAccountScope,
   getHostContext,
+  inspectHostWorldbookBindings,
   listAvailableLorebooks,
   preloadHostPromptEnums,
+  readHostLorebook,
 } from './modules/hostAdapter.js';
 import {
   MAX_MARKDOWN_IMPORT_BYTES,
   importAndPersistMarkdownDoc,
+  inspectLorebookConstantEntries,
   loadMarkdownDocForEditing,
   removePersistedMarkdownDoc,
   setMarkdownDocEnabled,
@@ -209,10 +215,19 @@ function formatInlineCardElapsed(elapsedMs) {
  */
 function resolveInlineCardPill(snapshot) {
   if (snapshot.errorInfo) {
+    if (snapshot.constantIncludedCount > 0) {
+      return {
+        label: '绿灯失败 · 蓝灯已保',
+        variant: 'error',
+      };
+    }
     return {
       label: snapshot.errorInfo.shortLabel || '检索异常',
       variant: 'error',
     };
+  }
+  if (snapshot.reason === 'constant_passthrough_only') {
+    return { label: '蓝灯直通', variant: 'ok' };
   }
   if (snapshot.nativeTriggerStatus === 'submitted_unconfirmed') {
     return {
@@ -236,6 +251,9 @@ function resolveInlineCardPill(snapshot) {
     return { label: '主预算跳过', variant: 'warn' };
   }
   if (snapshot.status === 'empty') {
+    if (snapshot.reason === 'dual_bound_yielded_to_host') {
+      return { label: '双绑已避让', variant: 'warn' };
+    }
     if (snapshot.reason === 'no_candidate_entries') {
       return { label: '无可用候选', variant: 'muted' };
     }
@@ -256,6 +274,9 @@ function resolveInlineCardPill(snapshot) {
  * @returns {string}
  */
 function resolveInlineCardMetaLeft(snapshot) {
+  if (snapshot.reason === 'constant_passthrough_only') {
+    return '蓝灯直通（0 辅助请求）';
+  }
   const triggerLabel =
     snapshot.normalizedType === 'swipe'
       ? 'Swipe 重生成'
@@ -263,7 +284,9 @@ function resolveInlineCardMetaLeft(snapshot) {
         ? '重生成'
         : '常规检索';
   const modeLabel = snapshot.fromCache ? '缓存复用' : snapshot.inputMode === 'full' ? 'full' : 'index';
-  return `${triggerLabel} · ${modeLabel}`;
+  const constSuffix =
+    snapshot.constantIncludedCount > 0 ? ` · 含蓝灯 ${snapshot.constantIncludedCount} 条` : '';
+  return `${triggerLabel} · ${modeLabel}${constSuffix}`;
 }
 
 /**
@@ -290,7 +313,7 @@ function removeInlineCardElementByMesId(mesId) {
 }
 
 /**
- * 构建纯 DOM 聊天消息底部内联折叠卡（零 innerHTML，绝不污染 chat 数据或宿主节点 v1.6.4 §2.1 & §2.2）
+ * 构建纯 DOM 聊天消息底部内联折叠卡（零 innerHTML，绝不污染 chat 数据或宿主节点 v1.6.4 §2.1 & §2.2 / v1.7.0 §2.2–§2.3）
  * @param {import('./modules/flowController.js').InlineCardSnapshot} snapshot
  * @param {{ expanded?: boolean; activeTab?: 'summary' | 'archive' | 'memory' }} [prevState]
  * @returns {HTMLElement}
@@ -303,6 +326,7 @@ function buildInlineCardElement(snapshot, prevState = {}) {
     !isError &&
     snapshot.status === 'empty' &&
     (snapshot.reason === 'no_candidate_entries' ||
+      snapshot.reason === 'dual_bound_yielded_to_host' ||
       snapshot.reason === 'account_unconfirmed_docs_paused' ||
       snapshot.reason === 'docs_quarantined');
   const expanded = Boolean(prevState.expanded);
@@ -341,14 +365,19 @@ function buildInlineCardElement(snapshot, prevState = {}) {
   const titleEl = document.createElement('span');
   titleEl.className = 'st-sr-ic-title';
   if (isError && snapshot.errorInfo) {
-    titleEl.textContent = `SR 检索失败 · ${snapshot.errorInfo.shortLabel}`;
+    titleEl.textContent =
+      snapshot.constantIncludedCount > 0
+        ? `SR 绿灯失败 · 已保留蓝灯 ~${snapshot.injectTokens}t`
+        : `SR 检索失败 · ${snapshot.errorInfo.shortLabel}`;
   } else if (isZeroCandidateEmpty) {
     const emptySub =
-      snapshot.reason === 'account_unconfirmed_docs_paused'
-        ? '账号未确认已暂停'
-        : snapshot.reason === 'docs_quarantined'
-          ? '文档已隔离'
-          : '无可用候选';
+      snapshot.reason === 'dual_bound_yielded_to_host'
+        ? '双绑已让位宿主'
+        : snapshot.reason === 'account_unconfirmed_docs_paused'
+          ? '账号未确认已暂停'
+          : snapshot.reason === 'docs_quarantined'
+            ? '文档已隔离'
+            : '无可用候选';
     titleEl.textContent = `SR 本轮未注入（${emptySub}）`;
   } else if (isNativeUnconfirmed) {
     const directTok = Math.max(0, Number(snapshot.directInjectTokens) || 0);
@@ -401,6 +430,27 @@ function buildInlineCardElement(snapshot, prevState = {}) {
   metaRow.appendChild(metaLeft);
   metaRow.appendChild(metaRight);
   bodyEl.appendChild(metaRow);
+
+  // 2A-2. 双绑避让或绑定状态待确认元信息提示 (v1.7.0 §2.2)
+  const yieldedList = Array.isArray(snapshot.yieldedDualBoundBooks)
+    ? snapshot.yieldedDualBoundBooks
+    : [];
+  if (yieldedList.length > 0) {
+    const yieldNote = document.createElement('div');
+    yieldNote.className = 'st-sr-ic-yield-note';
+    const desc = yieldedList.map((y) => `${y.book}（${y.label || y.scopes.join('/')}）`).join('、');
+    yieldNote.textContent = `双绑避让（交由宿主原生处理）：${desc}`;
+    bodyEl.appendChild(yieldNote);
+  }
+  const pausedConstList = Array.isArray(snapshot.unverifiedPassthroughPausedBooks)
+    ? snapshot.unverifiedPassthroughPausedBooks
+    : [];
+  if (snapshot.hostBindingVerified === false && pausedConstList.length > 0) {
+    const unverifiedNote = document.createElement('div');
+    unverifiedNote.className = 'st-sr-ic-yield-note';
+    unverifiedNote.textContent = `绑定状态待确认：已暂停 ${pausedConstList.join('、')} 的自动蓝灯直通。`;
+    bodyEl.appendChild(unverifiedNote);
+  }
 
   // 2B. 两字短 Tab 栏（数据驱动：无记忆时不渲染空「前尘」Tab）
   const tabBar = document.createElement('div');
@@ -490,6 +540,13 @@ function buildInlineCardElement(snapshot, prevState = {}) {
       errBox.appendChild(hintRow);
     }
 
+    if (snapshot.constantIncludedCount > 0) {
+      const constPreservedRow = document.createElement('div');
+      constPreservedRow.className = 'st-sr-ic-error-row';
+      constPreservedRow.textContent = `蓝灯兜底：已安全保留并直注 ${snapshot.constantIncludedCount} 条常驻词条（可在「卷宗」查看）。`;
+      errBox.appendChild(constPreservedRow);
+    }
+
     summaryPanel.appendChild(errBox);
 
     if (err.rawSnippet) {
@@ -510,7 +567,9 @@ function buildInlineCardElement(snapshot, prevState = {}) {
     banner.className = 'st-sr-ic-summary-banner';
     banner.setAttribute('data-summary-status', snapshot.summaryStatus);
     banner.textContent =
-      INLINE_CARD_SUMMARY_BANNER_LABELS[snapshot.summaryStatus] || '浓缩摘要状态';
+      snapshot.reason === 'constant_passthrough_only'
+        ? '蓝灯直通（0 辅助请求 · 无需生成摘要）'
+        : INLINE_CARD_SUMMARY_BANNER_LABELS[snapshot.summaryStatus] || '浓缩摘要状态';
     summaryPanel.appendChild(banner);
 
     if (snapshot.summaryPreview) {
@@ -522,16 +581,18 @@ function buildInlineCardElement(snapshot, prevState = {}) {
       const emptyEl = document.createElement('div');
       emptyEl.className = 'st-sr-ic-muted';
       emptyEl.textContent =
-        snapshot.summaryStatus === 'disabled'
-          ? '可在插件设置中开启「启用浓缩摘要」以生成本轮背景提要。'
-          : '本轮无摘要正文。';
+        snapshot.reason === 'constant_passthrough_only'
+          ? '本轮仅命中外挂世界书蓝灯直通词条，已直接本地拼装注入，零辅助请求开销。'
+          : snapshot.summaryStatus === 'disabled'
+            ? '可在插件设置中开启「启用浓缩摘要」以生成本轮背景提要。'
+            : '本轮无摘要正文。';
       summaryPanel.appendChild(emptyEl);
     }
   }
   tabPanels.set('summary', summaryPanel);
   bodyEl.appendChild(summaryPanel);
 
-  // 2D. 「卷宗」Tab 面板（世界书 + 外挂文档统一轻量小卡 + 底部虚线未注入过滤小节）
+  // 2D. 「卷宗」Tab 面板（蓝灯直通 + 绿灯世界书 + 外挂文档统一轻量小卡 + 底部虚线未注入过滤小节）
   const archivePanel = document.createElement('div');
   archivePanel.className = 'st-sr-ic-panel';
   archivePanel.setAttribute('role', 'tabpanel');
@@ -543,9 +604,11 @@ function buildInlineCardElement(snapshot, prevState = {}) {
     emptyArchive.className = 'st-sr-ic-muted';
     emptyArchive.textContent = isError
       ? '本轮检索未完成，未注入任何卷宗条目。'
-      : isZeroCandidateEmpty
-        ? '本轮未注入（无可用候选条目）。'
-        : '本轮未注入设定条目。';
+      : snapshot.reason === 'dual_bound_yielded_to_host'
+        ? '本轮所选世界书均已由宿主原生绑定，已让位交由宿主处理。'
+        : isZeroCandidateEmpty
+          ? '本轮未注入（无可用候选条目）。'
+          : '本轮未注入设定条目。';
     archivePanel.appendChild(emptyArchive);
   } else {
     for (const entry of snapshot.includedEntries) {
@@ -564,8 +627,13 @@ function buildInlineCardElement(snapshot, prevState = {}) {
 
       const srcTag = document.createElement('span');
       srcTag.className = 'st-sr-ic-source-tag';
-      srcTag.setAttribute('data-source', entry.source);
-      srcTag.textContent = entry.source === 'markdown' ? '文档' : '世书';
+      if (entry.passthroughConstant) {
+        srcTag.setAttribute('data-source', 'lorebook-constant');
+        srcTag.textContent = '世书·蓝灯';
+      } else {
+        srcTag.setAttribute('data-source', entry.source);
+        srcTag.textContent = entry.source === 'markdown' ? '文档' : '世书';
+      }
 
       const tokTag = document.createElement('span');
       tokTag.className = 'st-sr-ic-entry-tok';
@@ -601,9 +669,18 @@ function buildInlineCardElement(snapshot, prevState = {}) {
     skippedList.className = 'st-sr-ic-skipped-list';
     for (const item of snapshot.skippedEntries) {
       const li = document.createElement('li');
-      const srcName = item.source === 'markdown' ? '文档' : '世书';
+      const srcName =
+        item.reason === 'constant_over_budget'
+          ? '世书·蓝灯'
+          : item.source === 'markdown'
+            ? '文档'
+            : '世书';
       const reasonText =
-        item.reason === 'duplicate_merged' ? '跨来源去重合并' : '单条超预算跳过';
+        item.reason === 'duplicate_merged'
+          ? '跨来源去重合并'
+          : item.reason === 'constant_over_budget'
+            ? '蓝灯超预算跳过'
+            : '单条超预算跳过';
       li.textContent = `${item.title}（${srcName}）— ${reasonText}`;
       skippedList.appendChild(li);
     }
@@ -1104,17 +1181,49 @@ function renderFailoverPanelUI() {
 }
 
 /**
- * 刷新并渲染原生世界书绑定重叠预警条
+ * 刷新并渲染原生世界书绑定核验状态与双绑避让预警条 (v1.7.0 §2.2)
+ * @param {Awaited<ReturnType<typeof inspectHostWorldbookBindings>> | null} [preInspected]
  */
-async function refreshOverlapWarningUI() {
+async function refreshOverlapWarningUI(preInspected = null) {
   const genAtStart = uiSessionGeneration;
   const warningEl = queryPanelEl('st_sr_overlap_warning');
+  const unverifiedEl = queryPanelEl('st_sr_binding_unverified_warning');
+  if (!warningEl && !unverifiedEl) return;
+
+  const ctx = getHostContext();
+  const cfg = getConfig(getHostContext);
+  const scopeCtx = getActiveDocumentScopeContext(ctx);
+  const accountScope = getHostAccountScope(ctx);
+  const resolved = resolveEffectiveWorldbooks(cfg, {
+    accountScopeKey: accountScope.handle,
+    charScopeKey: scopeCtx.charScopeKey,
+    isGroup: scopeCtx.isGroup,
+  });
+
+  const hostBindings = preInspected ?? (await inspectHostWorldbookBindings(ctx));
+  if (genAtStart !== uiSessionGeneration) return;
+
+  if (unverifiedEl) {
+    if (!hostBindings.verified && resolved.effectiveBooks.length > 0) {
+      unverifiedEl.textContent =
+        '绑定状态待确认：当前无法核实酒馆原生世界书绑定状态，已自动暂停所有「蓝灯直通」以避免重复注入；请确认所选外挂书未在酒馆重复绑定。';
+      unverifiedEl.hidden = false;
+    } else {
+      unverifiedEl.hidden = true;
+      unverifiedEl.textContent = '';
+    }
+  }
+
   if (!warningEl) return;
 
-  const cfg = getConfig(getHostContext);
-  const selected = cfg.dataSources?.lorebooks || [];
-  const overlaps = await detectNativeLorebookOverlaps(selected, getHostContext());
-  if (genAtStart !== uiSessionGeneration) return;
+  /** @type {Array<{ book: string; label: string }>} */
+  const overlaps = [];
+  for (const book of resolved.effectiveBooks) {
+    const label = hostBindings.formatScopesForBook(book);
+    if (label) {
+      overlaps.push({ book, label });
+    }
+  }
 
   if (overlaps.length === 0) {
     warningEl.hidden = true;
@@ -1122,72 +1231,302 @@ async function refreshOverlapWarningUI() {
     return;
   }
 
-  const detail = overlaps.map((o) => `「${o.book}」(${o.scopes.join('、')})`).join('；');
-  warningEl.textContent = `原生重叠预警：所选世界书 ${detail} 同时处于宿主原生激活绑定状态，可能导致同一设定被原生激活与本扩展重复注入。建议将外挂检索设定放入未原生绑定的独立世界书（本扩展不会擅自修改你的原有配置）。`;
+  const injectionMode =
+    cfg.retrieval?.injectionMode === 'native_trigger' ? 'native_trigger' : 'cache_first';
+  const detail = overlaps.map((o) => `「${o.book}」(${o.label})`).join('；');
+  warningEl.textContent =
+    injectionMode === 'native_trigger'
+      ? `宿主已绑定提示：所选世界书 ${detail} 已在酒馆原生激活，当前处于原生触发模式（不会修改酒馆绑定）。`
+      : `双绑避让提示：所选世界书 ${detail} 已由宿主原生绑定，默认已暂停插件接管（含绿灯候选与蓝灯直通）交由宿主处理。建议先在酒馆解除绑定，再仅作为插件外挂书使用（本扩展绝不会擅自修改你的酒馆配置）。`;
   warningEl.hidden = false;
 }
 
 /**
- * 刷新并纯文本渲染世界书多选列表
+ * 刷新并纯文本渲染分层外挂世界书列表（当前角色专属 + 全局通用 + 双绑状态 + 按书蓝灯直通 v1.7.0 §2.1–§2.3）
  * @param {{ forceHostRefresh?: boolean }} [opts]
  */
 async function renderLorebookChecklistUI(opts = {}) {
   const genAtStart = uiSessionGeneration;
-  const listEl = queryPanelEl('st_sr_lorebook_list');
-  if (!listEl) return;
+  const globalListEl = queryPanelEl('st_sr_lorebook_list');
+  const charListEl = queryPanelEl('st_sr_char_lorebook_list');
+  const charGroupEl = queryPanelEl('st_sr_char_lorebook_group');
+  const charHeadingEl = queryPanelEl('st_sr_char_lorebook_heading');
+  const scopeHintEl = queryPanelEl('st_sr_lorebook_scope_hint');
+  const legacyBannerEl = queryPanelEl('st_sr_legacy_global_banner');
+  if (!globalListEl) return;
 
+  const ctx = getHostContext();
   const cfg = getConfig(getHostContext);
-  const checkedSet = new Set(cfg.dataSources?.lorebooks || []);
-  const available = await listAvailableLorebooks({ refresh: Boolean(opts.forceHostRefresh) });
+  const scopeCtx = getActiveDocumentScopeContext(ctx);
+  const accountScope = getHostAccountScope(ctx);
+  const resolved = resolveEffectiveWorldbooks(cfg, {
+    accountScopeKey: accountScope.handle,
+    charScopeKey: scopeCtx.charScopeKey,
+    isGroup: scopeCtx.isGroup,
+  });
+
+  const canBindCharacter = Boolean(resolved.bindingKey && !scopeCtx.isGroup);
+  const injectionMode =
+    cfg.retrieval?.injectionMode === 'native_trigger' ? 'native_trigger' : 'cache_first';
+
+  if (scopeHintEl) {
+    if (scopeCtx.isGroup) {
+      scopeHintEl.textContent = '当前为群聊环境：不启用角色专属外挂书，仅全局通用外挂书生效。';
+    } else if (canBindCharacter) {
+      scopeHintEl.textContent = `当前角色标识：${scopeCtx.charScopeKey} · 运行时自动合并「角色专属 + 全局通用」去重生效`;
+    } else {
+      scopeHintEl.textContent = '当前未检测到激活角色：不启用角色专属外挂书，仅全局通用外挂书生效。';
+    }
+  }
+
+  if (charHeadingEl) {
+    charHeadingEl.textContent = canBindCharacter
+      ? `当前角色专属外挂书（${scopeCtx.charScopeKey}）`
+      : '当前角色专属外挂书（未打开角色）';
+  }
+
+  if (legacyBannerEl) {
+    legacyBannerEl.hidden = !(
+      Boolean(cfg.dataSources?.legacyGlobalMigrated) && resolved.globalBooks.length > 0
+    );
+  }
+
+  const [available, hostBindings] = await Promise.all([
+    listAvailableLorebooks({ refresh: Boolean(opts.forceHostRefresh) }),
+    inspectHostWorldbookBindings(ctx),
+  ]);
   if (genAtStart !== uiSessionGeneration) return;
 
-  const allNames = Array.from(new Set([...available, ...checkedSet]));
   const availableSet = new Set(available);
+  const globalSet = new Set(resolved.globalBooks);
+  const charSet = new Set(resolved.characterBooks);
+  const allNames = Array.from(new Set([...available, ...resolved.characterBooks, ...resolved.globalBooks]));
 
-  listEl.replaceChildren();
+  // 只读统计当前已勾选世界书的蓝灯（常驻）条数、Token 估算与特殊属性提示
+  /** @type {Map<string, { totalEnabledConstants: number; estimatedTokens: number; specialWarningCount: number }>} */
+  const constantStatsByBook = new Map();
+  const booksToInspect = resolved.effectiveBooks.filter((b) => availableSet.has(b));
+  await Promise.all(
+    booksToInspect.map(async (bookName) => {
+      try {
+        const data = await readHostLorebook(bookName);
+        if (data) {
+          constantStatsByBook.set(bookName, inspectLorebookConstantEntries(data));
+        }
+      } catch {
+        // 忽略单本统计异常
+      }
+    }),
+  );
+  if (genAtStart !== uiSessionGeneration) return;
 
+  /**
+   * 构造单本世界书卡片 DOM（纯 DOM，零 innerHTML）
+   * @param {string} bookName
+   * @param {'character' | 'global'} sectionType
+   * @returns {HTMLElement}
+   */
+  const createBookCard = (bookName, sectionType) => {
+    const isSelected = sectionType === 'character' ? charSet.has(bookName) : globalSet.has(bookName);
+    const isInBoth = charSet.has(bookName) && globalSet.has(bookName);
+    const hostScopeLabel = hostBindings.formatScopesForBook(bookName);
+    const isHostBound = Boolean(hostScopeLabel);
+    const isDualYield = isSelected && isHostBound && injectionMode !== 'native_trigger';
+
+    const card = document.createElement('div');
+    card.className = 'st-sr-book-card';
+    card.dataset.bookName = bookName;
+    card.dataset.section = sectionType;
+    card.dataset.selected = isSelected ? 'true' : 'false';
+    card.dataset.dualBound = isDualYield ? 'true' : 'false';
+
+    const topRow = document.createElement('div');
+    topRow.className = 'st-sr-book-card-top';
+
+    const mainLabel = document.createElement('label');
+    mainLabel.className = 'st-sr-book-main-label';
+
+    const checkbox = document.createElement('input');
+    checkbox.type = 'checkbox';
+    checkbox.checked = isSelected;
+    checkbox.disabled = sectionType === 'character' && !canBindCharacter;
+    checkbox.addEventListener('change', () => {
+      if (sectionType === 'character') {
+        updateWorldbookBinding(getHostContext, {
+          mode: 'toggle_character',
+          book: bookName,
+          bindingKey: resolved.bindingKey,
+          selected: checkbox.checked,
+        });
+      } else {
+        updateWorldbookBinding(getHostContext, {
+          mode: 'toggle_global',
+          book: bookName,
+          selected: checkbox.checked,
+        });
+      }
+      void renderLorebookChecklistUI({ forceHostRefresh: false });
+    });
+
+    const nameSpan = document.createElement('span');
+    nameSpan.textContent = availableSet.has(bookName)
+      ? bookName
+      : `${bookName}（未找到，建议取消勾选）`;
+
+    mainLabel.appendChild(checkbox);
+    mainLabel.appendChild(nameSpan);
+    topRow.appendChild(mainLabel);
+
+    const actionsBox = document.createElement('div');
+    actionsBox.className = 'st-sr-book-actions';
+
+    if (isInBoth && isSelected) {
+      const unionBadge = document.createElement('span');
+      unionBadge.className = 'st-sr-badge';
+      unionBadge.textContent = '全局+角色去重';
+      actionsBox.appendChild(unionBadge);
+    }
+
+    if (sectionType === 'global' && isSelected && canBindCharacter) {
+      const moveBtn = document.createElement('button');
+      moveBtn.type = 'button';
+      moveBtn.className = 'menu_button st-sr-chip';
+      moveBtn.dataset.action = 'move_global_to_character';
+      moveBtn.textContent = '改绑当前角色';
+      moveBtn.addEventListener('click', () => {
+        updateWorldbookBinding(getHostContext, {
+          mode: 'move_global_to_character',
+          book: bookName,
+          bindingKey: resolved.bindingKey,
+        });
+        void renderLorebookChecklistUI({ forceHostRefresh: false });
+      });
+      actionsBox.appendChild(moveBtn);
+    } else if (sectionType === 'character' && isSelected && canBindCharacter) {
+      const moveBtn = document.createElement('button');
+      moveBtn.type = 'button';
+      moveBtn.className = 'menu_button st-sr-chip';
+      moveBtn.dataset.action = 'move_character_to_global';
+      moveBtn.textContent = '移至全局';
+      moveBtn.addEventListener('click', () => {
+        updateWorldbookBinding(getHostContext, {
+          mode: 'move_character_to_global',
+          book: bookName,
+          bindingKey: resolved.bindingKey,
+        });
+        void renderLorebookChecklistUI({ forceHostRefresh: false });
+      });
+      actionsBox.appendChild(moveBtn);
+    }
+
+    if (actionsBox.childElementCount > 0) {
+      topRow.appendChild(actionsBox);
+    }
+    card.appendChild(topRow);
+
+    if (isSelected && isHostBound) {
+      const dualBadge = document.createElement('div');
+      dualBadge.className = 'st-sr-dual-badge';
+      dualBadge.textContent =
+        injectionMode === 'native_trigger'
+          ? `已由宿主绑定（${hostScopeLabel}）· 原生触发模式可用`
+          : `已由宿主绑定（${hostScopeLabel}）· 暂停插件接管，建议先在酒馆解绑`;
+      card.appendChild(dualBadge);
+    }
+
+    // 仅在选中且本卡片为该书主展示位时渲染按书「蓝灯直通」控制行（避免双选时同一页重复两个控件）
+    const showConstRowHere = isSelected && (sectionType === 'character' || !charSet.has(bookName));
+    if (showConstRowHere) {
+      const constRow = document.createElement('div');
+      constRow.className = 'st-sr-book-const-row';
+
+      const constToggleLabel = document.createElement('label');
+      constToggleLabel.className = 'st-sr-book-const-toggle';
+
+      const constCheckbox = document.createElement('input');
+      constCheckbox.type = 'checkbox';
+      constCheckbox.dataset.constPassthroughBook = bookName;
+      constCheckbox.checked = isBookConstantPassthroughEnabled(cfg, bookName);
+      constCheckbox.disabled = isHostBound || !hostBindings.verified;
+      constCheckbox.addEventListener('change', () => {
+        setBookConstantPassthrough(getHostContext, bookName, constCheckbox.checked);
+        void renderLorebookChecklistUI({ forceHostRefresh: false });
+      });
+
+      const constTitleSpan = document.createElement('span');
+      if (isHostBound) {
+        constTitleSpan.textContent = '蓝灯直通（双绑已暂停，仅插件独占书可用）';
+      } else if (!hostBindings.verified) {
+        constTitleSpan.textContent = '蓝灯直通（绑定状态待确认 · 已暂停自动直通）';
+      } else {
+        constTitleSpan.textContent = '蓝灯直通（将本书常驻词条直注主提示，计入主注入预算）';
+      }
+
+      constToggleLabel.appendChild(constCheckbox);
+      constToggleLabel.appendChild(constTitleSpan);
+      constRow.appendChild(constToggleLabel);
+
+      const stats = constantStatsByBook.get(bookName);
+      if (stats) {
+        const metaEl = document.createElement('div');
+        metaEl.className = 'st-sr-book-const-meta';
+        metaEl.textContent =
+          stats.totalEnabledConstants > 0
+            ? `已启用蓝灯词条：${stats.totalEnabledConstants} 条 · 估算 ~${stats.estimatedTokens}t`
+            : '当前书内无已启用的蓝灯（常驻）词条。';
+        constRow.appendChild(metaEl);
+
+        if (stats.specialWarningCount > 0) {
+          const specialHint = document.createElement('div');
+          specialHint.className = 'st-sr-book-const-meta';
+          specialHint.textContent = `提示：本书含 ${stats.specialWarningCount} 条带特殊位置/概率/递归属性的常驻词条，插件仅做常规常驻文本直通。`;
+          constRow.appendChild(specialHint);
+        }
+      }
+
+      card.appendChild(constRow);
+    }
+
+    return card;
+  };
+
+  if (charListEl) {
+    charListEl.replaceChildren();
+    if (charGroupEl) {
+      charGroupEl.hidden = false;
+    }
+    if (!canBindCharacter) {
+      const hint = document.createElement('div');
+      hint.className = 'st-sr-hint';
+      hint.textContent = scopeCtx.isGroup
+        ? '群聊模式不启用角色专属外挂书。'
+        : '进入任意单聊角色后，可在此为该角色绑定专属外挂世界书（不会修改角色卡文件）。';
+      charListEl.appendChild(hint);
+    } else if (allNames.length === 0) {
+      const emptyMsg = document.createElement('div');
+      emptyMsg.className = 'st-sr-hint';
+      emptyMsg.textContent = '当前未发现可用世界书（可点击右上角“刷新世界书”重试）。';
+      charListEl.appendChild(emptyMsg);
+    } else {
+      for (const bookName of allNames) {
+        charListEl.appendChild(createBookCard(bookName, 'character'));
+      }
+    }
+  }
+
+  globalListEl.replaceChildren();
   if (allNames.length === 0) {
     const emptyMsg = document.createElement('div');
     emptyMsg.className = 'st-sr-hint';
     emptyMsg.textContent = '当前未发现可用世界书（可点击右上角“刷新世界书”重试）。';
-    listEl.appendChild(emptyMsg);
-    await refreshOverlapWarningUI();
-    return;
+    globalListEl.appendChild(emptyMsg);
+  } else {
+    for (const bookName of allNames) {
+      globalListEl.appendChild(createBookCard(bookName, 'global'));
+    }
   }
 
-  for (const bookName of allNames) {
-    const label = document.createElement('label');
-    label.className = 'st-sr-book-item';
-
-    const checkbox = document.createElement('input');
-    checkbox.type = 'checkbox';
-    checkbox.checked = checkedSet.has(bookName);
-    checkbox.addEventListener('change', () => {
-      mutateConfig(
-        getHostContext,
-        (draft) => {
-          const cur = new Set(draft.dataSources.lorebooks || []);
-          if (checkbox.checked) {
-            cur.add(bookName);
-          } else {
-            cur.delete(bookName);
-          }
-          draft.dataSources.lorebooks = Array.from(cur);
-        },
-        { reason: 'change_selected_lorebooks' },
-      );
-      void refreshOverlapWarningUI();
-    });
-
-    const span = document.createElement('span');
-    span.textContent = availableSet.has(bookName) ? bookName : `${bookName} (未找到，建议取消勾选)`;
-
-    label.appendChild(checkbox);
-    label.appendChild(span);
-    listEl.appendChild(label);
-  }
-
-  await refreshOverlapWarningUI();
+  await refreshOverlapWarningUI(hostBindings);
 }
 
 /**
@@ -1901,9 +2240,23 @@ function renderSanitizedDebugPanel(state) {
           item.budgetSkippedCount && item.budgetSkippedCount > 0
             ? ` [超预算:${item.budgetSkippedCount}]`
             : '';
+        const constPart =
+          item.constantIncludedCount && item.constantIncludedCount > 0
+            ? item.reason === 'constant_passthrough_only'
+              ? ` [蓝灯直通:${item.constantIncludedCount}·0辅助请求]`
+              : ` [蓝灯直通:${item.constantIncludedCount}]`
+            : '';
+        const constSkipPart =
+          item.constantBudgetSkippedCount && item.constantBudgetSkippedCount > 0
+            ? ` [蓝灯超预算:${item.constantBudgetSkippedCount}]`
+            : '';
+        const yieldPart =
+          item.yieldedDualBoundCount && item.yieldedDualBoundCount > 0
+            ? ` [双绑避让:${item.yieldedDualBoundCount}]`
+            : '';
         const summaryTag = formatSummaryLogTag(item.summaryStatus);
         const errorTag = item.errorShortLabel ? ` [错误:${item.errorShortLabel}]` : '';
-        li.textContent = `[${item.timestamp}] #${item.seq} | ${item.status} | ${item.reason}${modePart}${provPart}${codePart}${finishPart}${attemptPart}${filterPart}${dedupPart}${budgetSkipPart}${summaryTag}${errorTag} | ${item.elapsedMs ?? item.latencyMs}ms`;
+        li.textContent = `[${item.timestamp}] #${item.seq} | ${item.status} | ${item.reason}${modePart}${provPart}${codePart}${finishPart}${attemptPart}${filterPart}${dedupPart}${budgetSkipPart}${constPart}${constSkipPart}${yieldPart}${summaryTag}${errorTag} | ${item.elapsedMs ?? item.latencyMs}ms`;
         logsList.appendChild(li);
       }
     }
@@ -2490,6 +2843,16 @@ function bindPanelControls() {
     });
   }
 
+  const keepLegacyGlobalBtn = /** @type {HTMLButtonElement | null} */ (
+    queryPanelEl('st_sr_keep_legacy_global_btn')
+  );
+  if (keepLegacyGlobalBtn) {
+    keepLegacyGlobalBtn.addEventListener('click', () => {
+      updateWorldbookBinding(getHostContext, { mode: 'keep_all_legacy_global' });
+      void renderLorebookChecklistUI({ forceHostRefresh: false });
+    });
+  }
+
   const importScopeSelect = /** @type {HTMLSelectElement | null} */ (
     queryPanelEl('st_sr_md_import_scope')
   );
@@ -2883,6 +3246,13 @@ function bindPanelControls() {
     { reason: 'change_injection_mode' },
   );
 
+  const injectionModeEl = queryPanelEl('st_sr_injection_mode');
+  if (injectionModeEl) {
+    injectionModeEl.addEventListener('change', () => {
+      void renderLorebookChecklistUI({ forceHostRefresh: false });
+    });
+  }
+
   bindCheckbox(
     'st_sr_enable_summary',
     (d, _ch, v) => {
@@ -3075,12 +3445,12 @@ async function initExtension() {
         renderMarkdownDocsListUI();
         const testStatus = queryPanelEl('st_sr_test_conn_status');
         if (testStatus) testStatus.textContent = '';
-        void refreshOverlapWarningUI();
+        void renderLorebookChecklistUI({ forceHostRefresh: false });
       });
     }
     if (evTypes.SETTINGS_UPDATED) {
       evSrc.on(evTypes.SETTINGS_UPDATED, () => {
-        void refreshOverlapWarningUI();
+        void renderLorebookChecklistUI({ forceHostRefresh: false });
       });
     }
     if (evTypes.WORLDINFO_UPDATED) {

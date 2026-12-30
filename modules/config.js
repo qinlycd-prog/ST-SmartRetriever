@@ -768,6 +768,10 @@ export function createDefaultConfig() {
     },
     dataSources: {
       lorebooks: [],
+      globalSelectedWorldbooks: [],
+      characterWorldbookBindings: {},
+      constantPassthroughBooks: {},
+      legacyGlobalMigrated: false,
       nonConstantOnly: true,
       markdownDocsMeta: [],
     },
@@ -1254,6 +1258,87 @@ export function migrateAndNormalizeConfig(raw) {
         .filter((item) => item !== null)
     : [];
 
+  // 5B. v1.7.0 外挂世界书分层绑定与按书蓝灯直通无损迁移 (§2.1 & §2.3)
+  /**
+   * @param {any} list
+   * @returns {string[]}
+   */
+  const normalizeBookList = (list) => {
+    if (!Array.isArray(list)) return [];
+    /** @type {string[]} */
+    const out = [];
+    const seen = new Set();
+    for (const item of list) {
+      if (typeof item !== 'string') continue;
+      const clean = item.trim();
+      if (!clean || seen.has(clean)) continue;
+      seen.add(clean);
+      out.push(clean);
+    }
+    return out;
+  };
+
+  const hasExplicitGlobalField = Array.isArray(dsRaw.globalSelectedWorldbooks);
+  const hasExplicitLegacyField = Array.isArray(dsRaw.lorebooks);
+  const normalizedLegacyBooks = normalizeBookList(dsRaw.lorebooks);
+  const normalizedGlobalRaw = normalizeBookList(dsRaw.globalSelectedWorldbooks);
+
+  /** @type {string[]} */
+  let globalSelectedWorldbooks;
+  let legacyGlobalMigrated = false;
+
+  if (!hasExplicitGlobalField) {
+    // 从 v1.6.5 及更早版本升级：原全局 dataSources.lorebooks 无损保留为通用选择（全局），绝不自动塞给首个打开的角色
+    globalSelectedWorldbooks = normalizedLegacyBooks;
+    legacyGlobalMigrated =
+      typeof dsRaw.legacyGlobalMigrated === 'boolean'
+        ? dsRaw.legacyGlobalMigrated && globalSelectedWorldbooks.length > 0
+        : globalSelectedWorldbooks.length > 0;
+  } else {
+    // 若旧调用方直接就地改写了 dsRaw.lorebooks（未同步 globalSelectedWorldbooks），兼容以最新变更值对齐
+    if (
+      hasExplicitLegacyField &&
+      JSON.stringify(normalizedLegacyBooks) !== JSON.stringify(normalizedGlobalRaw)
+    ) {
+      globalSelectedWorldbooks = normalizedLegacyBooks;
+    } else {
+      globalSelectedWorldbooks = normalizedGlobalRaw;
+    }
+    legacyGlobalMigrated = Boolean(dsRaw.legacyGlobalMigrated) && globalSelectedWorldbooks.length > 0;
+  }
+
+  /** @type {Record<string, string[]>} */
+  const characterWorldbookBindings = {};
+  if (
+    dsRaw.characterWorldbookBindings &&
+    typeof dsRaw.characterWorldbookBindings === 'object' &&
+    !Array.isArray(dsRaw.characterWorldbookBindings)
+  ) {
+    for (const [rawKey, rawBooks] of Object.entries(dsRaw.characterWorldbookBindings)) {
+      const cleanKey = typeof rawKey === 'string' ? rawKey.trim() : '';
+      if (!cleanKey) continue;
+      const books = normalizeBookList(rawBooks);
+      if (books.length > 0) {
+        characterWorldbookBindings[cleanKey] = books;
+      }
+    }
+  }
+
+  /** @type {Record<string, boolean>} */
+  const constantPassthroughBooks = {};
+  if (
+    dsRaw.constantPassthroughBooks &&
+    typeof dsRaw.constantPassthroughBooks === 'object' &&
+    !Array.isArray(dsRaw.constantPassthroughBooks)
+  ) {
+    for (const [rawBook, rawEnabled] of Object.entries(dsRaw.constantPassthroughBooks)) {
+      const cleanBook = typeof rawBook === 'string' ? rawBook.trim() : '';
+      if (cleanBook && rawEnabled === true) {
+        constantPassthroughBooks[cleanBook] = true;
+      }
+    }
+  }
+
   // 6. v1.6.1 轻量目录路由、双轨注入模式与可选摘要开关
   const rawInputMode = retRaw.retrievalInputMode ?? raw.retrievalInputMode;
   const retrievalInputMode = rawInputMode === 'full' ? 'full' : 'index';
@@ -1326,9 +1411,11 @@ export function migrateAndNormalizeConfig(raw) {
         : 'chat',
     },
     dataSources: {
-      lorebooks: Array.isArray(dsRaw.lorebooks)
-        ? dsRaw.lorebooks.filter((x) => typeof x === 'string' && x.trim())
-        : [],
+      lorebooks: [...globalSelectedWorldbooks],
+      globalSelectedWorldbooks,
+      characterWorldbookBindings,
+      constantPassthroughBooks,
+      legacyGlobalMigrated,
       nonConstantOnly: typeof dsRaw.nonConstantOnly === 'boolean' ? dsRaw.nonConstantOnly : true,
       markdownDocsMeta: normalizedDocsMeta,
     },
@@ -1429,8 +1516,16 @@ function computeMutationImpact(beforeCfg, afterCfg) {
     .filter((/** @type {string} */ pid) => !nextBackups.has(pid));
 
   const dataSourcesChanged =
-    JSON.stringify(beforeCfg.dataSources?.lorebooks || []) !== JSON.stringify(afterCfg.dataSources?.lorebooks || []) ||
-    JSON.stringify(beforeCfg.dataSources?.markdownDocsMeta || []) !== JSON.stringify(afterCfg.dataSources?.markdownDocsMeta || []) ||
+    JSON.stringify(beforeCfg.dataSources?.lorebooks || []) !==
+      JSON.stringify(afterCfg.dataSources?.lorebooks || []) ||
+    JSON.stringify(beforeCfg.dataSources?.globalSelectedWorldbooks || []) !==
+      JSON.stringify(afterCfg.dataSources?.globalSelectedWorldbooks || []) ||
+    JSON.stringify(beforeCfg.dataSources?.characterWorldbookBindings || {}) !==
+      JSON.stringify(afterCfg.dataSources?.characterWorldbookBindings || {}) ||
+    JSON.stringify(beforeCfg.dataSources?.constantPassthroughBooks || {}) !==
+      JSON.stringify(afterCfg.dataSources?.constantPassthroughBooks || {}) ||
+    JSON.stringify(beforeCfg.dataSources?.markdownDocsMeta || []) !==
+      JSON.stringify(afterCfg.dataSources?.markdownDocsMeta || []) ||
     Boolean(beforeCfg.dataSources?.nonConstantOnly) !== Boolean(afterCfg.dataSources?.nonConstantOnly);
 
   return {
@@ -1461,6 +1556,29 @@ export function mutateConfig(getContextFn, mutator, options = {}) {
   const activeChannelBefore = draft.channelStates[draftActiveId];
 
   mutator(draft, activeChannelBefore);
+
+  // 双向同步 dataSources.globalSelectedWorldbooks 与兼容镜像 dataSources.lorebooks (v1.7.0 §2.1)
+  if (draft.dataSources && typeof draft.dataSources === 'object') {
+    const prevGlobalJson = JSON.stringify(current.dataSources?.globalSelectedWorldbooks || []);
+    const prevLegacyJson = JSON.stringify(current.dataSources?.lorebooks || []);
+    const nextGlobalJson = JSON.stringify(draft.dataSources.globalSelectedWorldbooks || []);
+    const nextLegacyJson = JSON.stringify(draft.dataSources.lorebooks || []);
+    const globalChanged = nextGlobalJson !== prevGlobalJson;
+    const legacyChanged = nextLegacyJson !== prevLegacyJson;
+    if (globalChanged && !legacyChanged) {
+      draft.dataSources.lorebooks = Array.isArray(draft.dataSources.globalSelectedWorldbooks)
+        ? [...draft.dataSources.globalSelectedWorldbooks]
+        : [];
+    } else if (legacyChanged && !globalChanged) {
+      draft.dataSources.globalSelectedWorldbooks = Array.isArray(draft.dataSources.lorebooks)
+        ? [...draft.dataSources.lorebooks]
+        : [];
+    } else if (globalChanged && legacyChanged) {
+      draft.dataSources.lorebooks = Array.isArray(draft.dataSources.globalSelectedWorldbooks)
+        ? [...draft.dataSources.globalSelectedWorldbooks]
+        : [];
+    }
+  }
 
   let keyClearedDueToOriginChange = false;
 
@@ -1751,16 +1869,279 @@ export function setFailoverEnabled(getContextFn, enabled) {
 }
 
 /**
- * 计算影响“辅助模型检索结果”的配置指纹（不含任何密钥 P2-11 / v1.6.1 §2.3 & §2.5）。
+ * 构建插件侧角色专属外挂世界书绑定键（遵循 accountScopeKey + charScopeKey 隔离约定，绝不依赖易变角色显示名 v1.7.0 §2.1）
+ * @param {string} accountScopeKey
+ * @param {string} charScopeKey
+ * @returns {string}
+ */
+export function buildCharacterWorldbookBindingKey(accountScopeKey, charScopeKey) {
+  const cleanChar = typeof charScopeKey === 'string' ? charScopeKey.trim() : '';
+  if (!cleanChar) return '';
+  const cleanAcc =
+    typeof accountScopeKey === 'string' && accountScopeKey.trim()
+      ? accountScopeKey.trim()
+      : 'default-user';
+  return `${cleanAcc}::${cleanChar}`;
+}
+
+/**
+ * 计算当前会话/角色下实际生效的插件外挂世界书去重并集（全局通用 + 当前角色专属 v1.7.0 §2.1）
+ * - 角色身份无法确认或群聊时，不启用任何角色专属世界书，仅按全局通用列表生效
+ * - 每本世界书在 effectiveBooks 中最多出现一次
+ *
+ * @param {Record<string, any>} cfg
+ * @param {{ accountScopeKey?: string; charScopeKey?: string; isGroup?: boolean }} [scopeCtx]
+ * @returns {{
+ *   bindingKey: string;
+ *   globalBooks: string[];
+ *   characterBooks: string[];
+ *   effectiveBooks: string[];
+ *   sourcesByBook: Record<string, Array<'global' | 'character'>>;
+ * }}
+ */
+export function resolveEffectiveWorldbooks(cfg, scopeCtx = {}) {
+  const rawGlobal = Array.isArray(cfg?.dataSources?.globalSelectedWorldbooks)
+    ? cfg.dataSources.globalSelectedWorldbooks
+    : Array.isArray(cfg?.dataSources?.lorebooks)
+      ? cfg.dataSources.lorebooks
+      : [];
+
+  /** @type {string[]} */
+  const globalBooks = [];
+  const globalSeen = new Set();
+  for (const item of rawGlobal) {
+    if (typeof item !== 'string') continue;
+    const clean = item.trim();
+    if (!clean || globalSeen.has(clean)) continue;
+    globalSeen.add(clean);
+    globalBooks.push(clean);
+  }
+
+  const bindingKey =
+    !scopeCtx?.isGroup && scopeCtx?.charScopeKey
+      ? buildCharacterWorldbookBindingKey(
+          scopeCtx.accountScopeKey || 'default-user',
+          scopeCtx.charScopeKey,
+        )
+      : '';
+
+  const rawChar =
+    bindingKey && Array.isArray(cfg?.dataSources?.characterWorldbookBindings?.[bindingKey])
+      ? cfg.dataSources.characterWorldbookBindings[bindingKey]
+      : [];
+
+  /** @type {string[]} */
+  const characterBooks = [];
+  const charSeen = new Set();
+  for (const item of rawChar) {
+    if (typeof item !== 'string') continue;
+    const clean = item.trim();
+    if (!clean || charSeen.has(clean)) continue;
+    charSeen.add(clean);
+    characterBooks.push(clean);
+  }
+
+  /** @type {string[]} */
+  const effectiveBooks = [];
+  /** @type {Record<string, Array<'global' | 'character'>>} */
+  const sourcesByBook = {};
+
+  for (const book of characterBooks) {
+    if (!sourcesByBook[book]) {
+      sourcesByBook[book] = [];
+      effectiveBooks.push(book);
+    }
+    sourcesByBook[book].push('character');
+  }
+  for (const book of globalBooks) {
+    if (!sourcesByBook[book]) {
+      sourcesByBook[book] = [];
+      effectiveBooks.push(book);
+    }
+    sourcesByBook[book].push('global');
+  }
+
+  return {
+    bindingKey,
+    globalBooks,
+    characterBooks,
+    effectiveBooks,
+    sourcesByBook,
+  };
+}
+
+/**
+ * 判断某本插件外挂世界书是否显式开启了「蓝灯直通」（默认关闭，按书显式开启 v1.7.0 §2.3）
+ * @param {Record<string, any>} cfg
+ * @param {string} bookName
+ * @returns {boolean}
+ */
+export function isBookConstantPassthroughEnabled(cfg, bookName) {
+  const clean = typeof bookName === 'string' ? bookName.trim() : '';
+  if (!clean) return false;
+  return cfg?.dataSources?.constantPassthroughBooks?.[clean] === true;
+}
+
+/**
+ * 切换单本外挂世界书的「蓝灯直通」开关并立即落盘 (v1.7.0 §2.3)
+ * @param {() => any} getContextFn
+ * @param {string} bookName
+ * @param {boolean} enabled
+ * @returns {Record<string, any>}
+ */
+export function setBookConstantPassthrough(getContextFn, bookName, enabled) {
+  const clean = typeof bookName === 'string' ? bookName.trim() : '';
+  if (!clean) return getConfig(getContextFn);
+  const { config } = mutateConfig(
+    getContextFn,
+    (draft) => {
+      if (!draft.dataSources.constantPassthroughBooks || typeof draft.dataSources.constantPassthroughBooks !== 'object') {
+        draft.dataSources.constantPassthroughBooks = {};
+      }
+      if (enabled) {
+        draft.dataSources.constantPassthroughBooks[clean] = true;
+      } else {
+        delete draft.dataSources.constantPassthroughBooks[clean];
+      }
+    },
+    { reason: 'toggle_book_constant_passthrough', bumpVersion: true },
+  );
+  return config;
+}
+
+/**
+ * 更新插件侧世界书分层绑定（全局 / 当前角色专属 / 快捷改绑 / 确认保留全局 v1.7.0 §2.1）
+ * 严禁修改宿主角色卡或世界书原文件。
+ *
+ * @param {() => any} getContextFn
+ * @param {(
+ *   | { mode: 'toggle_global'; book: string; selected: boolean }
+ *   | { mode: 'toggle_character'; book: string; bindingKey: string; selected: boolean }
+ *   | { mode: 'move_global_to_character'; book: string; bindingKey: string }
+ *   | { mode: 'move_character_to_global'; book: string; bindingKey: string }
+ *   | { mode: 'keep_all_legacy_global' }
+ * )} action
+ * @returns {Record<string, any>}
+ */
+export function updateWorldbookBinding(getContextFn, action) {
+  if (!action || typeof action !== 'object') {
+    return getConfig(getContextFn);
+  }
+  const { config } = mutateConfig(
+    getContextFn,
+    (draft) => {
+      if (!draft.dataSources || typeof draft.dataSources !== 'object') {
+        draft.dataSources = createDefaultConfig().dataSources;
+      }
+      if (!Array.isArray(draft.dataSources.globalSelectedWorldbooks)) {
+        draft.dataSources.globalSelectedWorldbooks = [];
+      }
+      if (
+        !draft.dataSources.characterWorldbookBindings ||
+        typeof draft.dataSources.characterWorldbookBindings !== 'object'
+      ) {
+        draft.dataSources.characterWorldbookBindings = {};
+      }
+
+      if (action.mode === 'keep_all_legacy_global') {
+        draft.dataSources.legacyGlobalMigrated = false;
+        return;
+      }
+
+      const book = typeof action.book === 'string' ? action.book.trim() : '';
+      if (!book) return;
+
+      if (action.mode === 'toggle_global') {
+        const next = draft.dataSources.globalSelectedWorldbooks.filter((/** @type {string} */ b) => b !== book);
+        if (action.selected) next.push(book);
+        draft.dataSources.globalSelectedWorldbooks = next;
+        draft.dataSources.lorebooks = [...next];
+        if (next.length === 0) {
+          draft.dataSources.legacyGlobalMigrated = false;
+        }
+        return;
+      }
+
+      const bindingKey = typeof action.bindingKey === 'string' ? action.bindingKey.trim() : '';
+      if (!bindingKey) return;
+
+      const currentCharList = Array.isArray(draft.dataSources.characterWorldbookBindings[bindingKey])
+        ? draft.dataSources.characterWorldbookBindings[bindingKey]
+        : [];
+
+      if (action.mode === 'toggle_character') {
+        const nextChar = currentCharList.filter((/** @type {string} */ b) => b !== book);
+        if (action.selected) nextChar.push(book);
+        if (nextChar.length > 0) {
+          draft.dataSources.characterWorldbookBindings[bindingKey] = nextChar;
+        } else {
+          delete draft.dataSources.characterWorldbookBindings[bindingKey];
+        }
+        return;
+      }
+
+      if (action.mode === 'move_global_to_character') {
+        const nextGlobal = draft.dataSources.globalSelectedWorldbooks.filter(
+          (/** @type {string} */ b) => b !== book,
+        );
+        draft.dataSources.globalSelectedWorldbooks = nextGlobal;
+        draft.dataSources.lorebooks = [...nextGlobal];
+        const nextChar = currentCharList.includes(book) ? [...currentCharList] : [...currentCharList, book];
+        draft.dataSources.characterWorldbookBindings[bindingKey] = nextChar;
+        if (nextGlobal.length === 0) {
+          draft.dataSources.legacyGlobalMigrated = false;
+        }
+        return;
+      }
+
+      if (action.mode === 'move_character_to_global') {
+        const nextChar = currentCharList.filter((/** @type {string} */ b) => b !== book);
+        if (nextChar.length > 0) {
+          draft.dataSources.characterWorldbookBindings[bindingKey] = nextChar;
+        } else {
+          delete draft.dataSources.characterWorldbookBindings[bindingKey];
+        }
+        if (!draft.dataSources.globalSelectedWorldbooks.includes(book)) {
+          draft.dataSources.globalSelectedWorldbooks = [...draft.dataSources.globalSelectedWorldbooks, book];
+          draft.dataSources.lorebooks = [...draft.dataSources.globalSelectedWorldbooks];
+        }
+      }
+    },
+    { reason: `worldbook_binding_${action.mode}`, bumpVersion: true },
+  );
+  return config;
+}
+
+/**
+ * 计算影响“辅助模型检索结果”的配置指纹（不含任何密钥 P2-11 / v1.6.1 §2.3 & §2.5 / v1.7.0 §2.1–§2.3）。
  * 注意：故意不包含 mainInjectBudget / injectDepth / injectRole / injectionMode，
  * 以支持仅调整主注入预算/深度/角色或切换注入模式时复用同轮检索缓存并在本地重拼。
  *
  * @param {Record<string, any>} cfg
- * @param {{ followMainSource?: string; followMainModel?: string; followMainRouteSig?: string }} [runtimeRoute]
+ * @param {{
+ *   followMainSource?: string;
+ *   followMainModel?: string;
+ *   followMainRouteSig?: string;
+ *   effectiveWorldbooks?: ReadonlyArray<string>;
+ *   passthroughBooks?: ReadonlyArray<string>;
+ *   yieldedDualBoundBooks?: ReadonlyArray<string>;
+ * }} [runtimeRoute]
  * @returns {string}
  */
 export function getRetrievalConfigFingerprint(cfg, runtimeRoute = {}) {
   const activeProf = getActiveProfile(cfg);
+  const effectiveBooks = Array.isArray(runtimeRoute.effectiveWorldbooks)
+    ? [...runtimeRoute.effectiveWorldbooks]
+    : cfg.dataSources?.globalSelectedWorldbooks || cfg.dataSources?.lorebooks || [];
+  const passthroughBooks = Array.isArray(runtimeRoute.passthroughBooks)
+    ? [...runtimeRoute.passthroughBooks].sort()
+    : effectiveBooks
+        .filter((/** @type {string} */ b) => isBookConstantPassthroughEnabled(cfg, b))
+        .sort();
+  const yieldedDualBoundBooks = Array.isArray(runtimeRoute.yieldedDualBoundBooks)
+    ? [...runtimeRoute.yieldedDualBoundBooks].sort()
+    : [];
+
   const payload = JSON.stringify({
     strategy: cfg.strategy,
     provider: activeProf.provider,
@@ -1783,7 +2164,9 @@ export function getRetrievalConfigFingerprint(cfg, runtimeRoute = {}) {
     enableSummary: Boolean(cfg.retrieval?.enableSummary),
     systemPrompt: resolveEffectiveSystemPrompt(cfg),
     nonConstantOnly: Boolean(cfg.dataSources?.nonConstantOnly),
-    lorebooks: cfg.dataSources?.lorebooks || [],
+    lorebooks: effectiveBooks,
+    passthroughBooks,
+    yieldedDualBoundBooks,
     mockEnabled: Boolean(cfg.stage1Mock?.enabled),
     mockScenario: cfg.stage1Mock?.enabled ? cfg.stage1Mock?.scenario : 'off',
   });

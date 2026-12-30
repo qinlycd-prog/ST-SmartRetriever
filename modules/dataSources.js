@@ -16,14 +16,16 @@
 import {
   getConfig,
   hashStringFNV1a,
+  isBookConstantPassthroughEnabled,
   mutateConfig,
   normalizeMarkdownDocMeta,
+  resolveEffectiveWorldbooks,
 } from './config.js';
 import {
   getActiveDocumentScopeContext,
   getActiveFilterIdentities,
   getHostAccountScope,
-  getHostActiveBoundLorebooks,
+  inspectHostWorldbookBindings,
   readHostLorebook,
 } from './hostAdapter.js';
 import {
@@ -1696,20 +1698,81 @@ export async function loadMemoryEntries(_scopeContext, _options = {}) {
 }
 
 /**
- * 读取并过滤本轮可用词条（现有世界书 + 启用且命中作用域的 Markdown 文档 + 预留记忆模块），输出不可变 StandardEntry[] 快照
+ * 只读统计单本世界书中已启用的蓝灯（常驻）词条数量、粗估 Token 与特殊宿主机制提示数 (v1.7.0 §2.3.1)
+ * 严禁修改任何世界书数据。
+ *
+ * @param {{ entries?: Record<string, any> } | null | undefined} bookData
+ * @returns {{ totalEnabledConstants: number; estimatedTokens: number; specialWarningCount: number }}
+ */
+export function inspectLorebookConstantEntries(bookData) {
+  if (!bookData || typeof bookData !== 'object' || !bookData.entries || typeof bookData.entries !== 'object') {
+    return { totalEnabledConstants: 0, estimatedTokens: 0, specialWarningCount: 0 };
+  }
+  let totalEnabledConstants = 0;
+  let estimatedTokens = 0;
+  let specialWarningCount = 0;
+
+  for (const entry of Object.values(bookData.entries)) {
+    if (!entry || typeof entry !== 'object') continue;
+    if (entry.disable === true || entry.disabled === true) continue;
+    if (entry.constant !== true) continue;
+    const content = typeof entry.content === 'string' ? entry.content.trim() : '';
+    if (!content) continue;
+
+    totalEnabledConstants += 1;
+    estimatedTokens += estimateTokensConservative(content);
+
+    const hasSpecialPosition =
+      (typeof entry.position === 'number' &&
+        Number.isFinite(entry.position) &&
+        entry.position !== 0 &&
+        entry.position !== 1 &&
+        entry.position !== 4) ||
+      (typeof entry.position === 'string' && entry.position.trim() !== '') ||
+      (typeof entry.outletName === 'string' && entry.outletName.trim() !== '');
+    const hasProbability =
+      entry.useProbability !== false &&
+      typeof entry.probability === 'number' &&
+      Number.isFinite(entry.probability) &&
+      entry.probability < 100;
+    const hasRecursionOrTiming =
+      entry.excludeRecursion === true ||
+      entry.preventRecursion === true ||
+      entry.delayUntilRecursion === true ||
+      (typeof entry.delayUntilRecursion === 'number' && entry.delayUntilRecursion > 0) ||
+      (typeof entry.sticky === 'number' && entry.sticky > 0) ||
+      (typeof entry.cooldown === 'number' && entry.cooldown > 0) ||
+      (typeof entry.delay === 'number' && entry.delay > 0);
+
+    if (hasSpecialPosition || hasProbability || hasRecursionOrTiming) {
+      specialWarningCount += 1;
+    }
+  }
+
+  return { totalEnabledConstants, estimatedTokens, specialWarningCount };
+}
+
+/**
+ * 读取并过滤本轮可用词条（插件侧分层外挂世界书 + 启用且命中作用域的 Markdown 文档 + 预留记忆模块），输出不可变 StandardEntry[] 快照 (v1.7.0 §2.1–§2.3)
  *
  * @param {Record<string, any>} config
- * @param {{ normalizedType: 'normal' | 'swipe' | 'regenerate'; ctx: any }} turnMeta
+ * @param {{ normalizedType: 'normal' | 'swipe' | 'regenerate' | 'continue'; ctx: any }} turnMeta
  * @param {{ signal: AbortSignal }} options
  * @returns {Promise<(
  *   | {
  *       ok: true;
  *       entries: ReadonlyArray<Readonly<import('./strategies/baseStrategy.js').StandardEntry>>;
+ *       constantEntries: ReadonlyArray<Readonly<import('./strategies/baseStrategy.js').StandardEntry>>;
  *       skippedRestrictedCount: number;
  *       activeDocCount: number;
  *       quarantinedDocCount: number;
  *       unconfirmedAccountPaused: boolean;
  *       dependentBooks: ReadonlyArray<string>;
+ *       effectiveBooks: ReadonlyArray<string>;
+ *       yieldedDualBoundBooks: ReadonlyArray<{ book: string; scopes: ReadonlyArray<'全局' | '角色' | '聊天' | '人设'>; label: string }>;
+ *       hostBindingVerified: boolean;
+ *       hostBindingUnverifiedReason: string;
+ *       unverifiedPassthroughPausedBooks: ReadonlyArray<string>;
  *     }
  *   | { ok: false; reason: string }
  * )>}
@@ -1760,26 +1823,33 @@ export async function loadCandidateEntries(config, turnMeta, options) {
     return {
       ok: true,
       entries: Object.freeze(entries),
+      constantEntries: Object.freeze([]),
       skippedRestrictedCount: 0,
       activeDocCount: 1,
       quarantinedDocCount: 0,
       unconfirmedAccountPaused: false,
       dependentBooks: Object.freeze([]),
+      effectiveBooks: Object.freeze([]),
+      yieldedDualBoundBooks: Object.freeze([]),
+      hostBindingVerified: true,
+      hostBindingUnverifiedReason: '',
+      unverifiedPassthroughPausedBooks: Object.freeze([]),
     };
   }
 
-  const selectedBooks = Array.isArray(config.dataSources?.lorebooks)
-    ? Array.from(
-        new Set(
-          config.dataSources.lorebooks
-            .filter((b) => typeof b === 'string' && b.trim())
-            .map((b) => b.trim()),
-        ),
-      )
-    : [];
   const nonConstantOnly = Boolean(config.dataSources?.nonConstantOnly);
+  const injectionMode =
+    config.retrieval?.injectionMode === 'native_trigger' ? 'native_trigger' : 'cache_first';
   const activeScopeCtx = getActiveDocumentScopeContext(turnMeta.ctx);
   const accountScope = getHostAccountScope(turnMeta.ctx);
+
+  // v1.7.0 §2.1：计算「全局通用 + 当前角色专属」去重并集（每本书只读取一次；角色未知/群聊不启用角色专属书）
+  const resolvedBooks = resolveEffectiveWorldbooks(config, {
+    accountScopeKey: accountScope.handle,
+    charScopeKey: activeScopeCtx.charScopeKey,
+    isGroup: activeScopeCtx.isGroup,
+  });
+  const selectedBooks = resolvedBooks.effectiveBooks;
 
   // v1.6.1 §2.1：读取外挂文档前强制检查账户确认状态、enabled === true、!needsRebind 及双键作用域匹配
   const rawSchemaVersion = Number(config.schemaVersion) || undefined;
@@ -1805,11 +1875,17 @@ export async function loadCandidateEntries(config, turnMeta, options) {
     return {
       ok: true,
       entries: Object.freeze([]),
+      constantEntries: Object.freeze([]),
       skippedRestrictedCount: 0,
       activeDocCount: 0,
       quarantinedDocCount: 0,
       unconfirmedAccountPaused,
       dependentBooks: Object.freeze([]),
+      effectiveBooks: Object.freeze([]),
+      yieldedDualBoundBooks: Object.freeze([]),
+      hostBindingVerified: true,
+      hostBindingUnverifiedReason: '',
+      unverifiedPassthroughPausedBooks: Object.freeze([]),
     };
   }
 
@@ -1819,14 +1895,25 @@ export async function loadCandidateEntries(config, turnMeta, options) {
 
   /** @type {Array<Omit<import('./strategies/baseStrategy.js').StandardEntry, 'id'>>} */
   const collected = [];
+  /** @type {Array<Omit<import('./strategies/baseStrategy.js').StandardEntry, 'id'>>} */
+  const constantCollected = [];
+  /** @type {Array<{ book: string; scopes: ReadonlyArray<'全局' | '角色' | '聊天' | '人设'>; label: string }>} */
+  const yieldedDualBoundBooks = [];
+  /** @type {string[]} */
+  const unverifiedPassthroughPausedBooks = [];
 
-  // 1. 读取并强制过滤所有已勾选的世界书（带 AbortSignal 竞争 + 宿主原生绑定与关键词冲突检测 v1.6.1 §2.2）
-  /** @type {ReadonlySet<string>} */
-  let hostBoundBooks = new Set();
+  // 1. 核验宿主 4 个作用域绑定状态并读取过滤所有有效外挂世界书 (v1.7.0 §2.2 & §2.3)
+  let hostBindings = {
+    verified: true,
+    unverifiedReason: '',
+    allSet: /** @type {Set<string>} */ (new Set()),
+    getScopesForBook: (/** @type {string} */ _b) => /** @type {Array<'全局' | '角色' | '聊天' | '人设'>} */ ([]),
+    formatScopesForBook: (/** @type {string} */ _b) => '',
+  };
   if (selectedBooks.length > 0) {
     try {
-      hostBoundBooks = await raceWithAbortSignal(
-        getHostActiveBoundLorebooks(turnMeta.ctx),
+      hostBindings = await raceWithAbortSignal(
+        inspectHostWorldbookBindings(turnMeta.ctx),
         options.signal,
       );
     } catch {
@@ -1844,6 +1931,29 @@ export async function loadCandidateEntries(config, turnMeta, options) {
     if (options.signal.aborted) {
       return { ok: false, reason: 'aborted' };
     }
+
+    const hostScopes = hostBindings.getScopesForBook(bookName);
+    const isBookHostBound = hostScopes.length > 0;
+
+    // v1.7.0 §2.2.2：默认直注模式下，若确认已由宿主 4 作用域之一绑定，默认让位给宿主原生（同时退出绿灯候选与蓝灯直通）
+    if (injectionMode !== 'native_trigger' && isBookHostBound) {
+      yieldedDualBoundBooks.push(
+        Object.freeze({
+          book: bookName,
+          scopes: Object.freeze([...hostScopes]),
+          label: hostBindings.formatScopesForBook(bookName),
+        }),
+      );
+      continue;
+    }
+
+    const bookPassthroughRequested = isBookConstantPassthroughEnabled(config, bookName);
+    const bookPassthroughAllowed =
+      bookPassthroughRequested && !isBookHostBound && hostBindings.verified;
+    if (bookPassthroughRequested && !isBookHostBound && !hostBindings.verified) {
+      unverifiedPassthroughPausedBooks.push(bookName);
+    }
+
     let bookData = null;
     try {
       bookData = await raceWithAbortSignal(readHostLorebook(bookName), options.signal);
@@ -1872,7 +1982,8 @@ export async function loadCandidateEntries(config, turnMeta, options) {
       return String(a.dictKey).localeCompare(String(b.dictKey));
     });
 
-    const isBookHostBound = hostBoundBooks.has(bookName);
+    const bookSources = resolvedBooks.sourcesByBook[bookName] || ['global'];
+    const entryScope = bookSources.includes('character') ? 'character' : 'global';
 
     for (const { dictKey, entry } of rawEntries) {
       if (!entry || typeof entry !== 'object') continue;
@@ -1900,8 +2011,49 @@ export async function loadCandidateEntries(config, turnMeta, options) {
         lorebookKeywordOwners.get(lower)?.add(sourceKey);
       }
 
-      if (nonConstantOnly && entry.constant === true) {
-        continue;
+      // v1.7.0 §2.3：受控蓝灯（常驻）直通词条独立通道，绝不送入绿灯候选目录或全文列表
+      if (entry.constant === true) {
+        if (bookPassthroughAllowed) {
+          const constRestriction = evaluateLorebookEntryRestrictions(entry, {
+            normalizedType: turnMeta.normalizedType,
+            identities,
+          });
+          if (!constRestriction.allowed) {
+            if (constRestriction.restrictedSkip) {
+              skippedRestrictedCount += 1;
+            }
+            continue;
+          }
+          const constContent = typeof entry.content === 'string' ? entry.content.trim() : '';
+          if (!constContent) {
+            continue;
+          }
+          const commentTitle = typeof entry.comment === 'string' ? entry.comment.trim() : '';
+          const fallbackKeyTitle = primaryKeys.slice(0, 3).join(', ');
+          const constTitle =
+            commentTitle || fallbackKeyTitle || `C${String(constantCollected.length + 1).padStart(3, '0')}`;
+          const constVersion = hashStringFNV1a(`${constTitle}\0${constContent}`);
+          constantCollected.push({
+            sourceKey,
+            version: constVersion,
+            title: constTitle,
+            content: constContent,
+            tags: Object.freeze(Array.from(new Set([...primaryKeys, ...secondaryKeys]))),
+            source: 'lorebook',
+            scope: entryScope,
+            bookName,
+            primaryKey: '',
+            nativeTriggerEligible: false,
+            nativeTriggerBlockReason: 'constant_passthrough',
+            preview: buildEntryPreview(constContent, previewChars),
+            meta: { passthroughConstant: true },
+          });
+          continue;
+        }
+        // 若本书请求了蓝灯直通但因宿主绑定未确认被暂停，或默认 nonConstantOnly 为真，一律不送入绿灯检索
+        if (nonConstantOnly || bookPassthroughRequested) {
+          continue;
+        }
       }
 
       const restrictionRes = evaluateLorebookEntryRestrictions(entry, {
@@ -1962,7 +2114,7 @@ export async function loadCandidateEntries(config, turnMeta, options) {
         content,
         tags: Object.freeze(tags),
         source: 'lorebook',
-        scope: 'global',
+        scope: entryScope,
         bookName,
         primaryKey: plainPrimaryKey,
         nativeTriggerEligible,
@@ -2134,7 +2286,7 @@ export async function loadCandidateEntries(config, turnMeta, options) {
     }
   }
 
-  // 4. 分配仅限本轮请求内有效的临时短 ID (E001, E002...) 并冻结整个快照
+  // 4. 分配仅限本轮请求内有效的临时短 ID (E001/C001...) 并冻结整个快照
   const frozenEntries = collected.map((item, idx) =>
     Object.freeze({
       id: formatShortEntryId(idx),
@@ -2154,13 +2306,38 @@ export async function loadCandidateEntries(config, turnMeta, options) {
     }),
   );
 
+  const frozenConstantEntries = constantCollected.map((item, idx) =>
+    Object.freeze({
+      id: `C${String(idx + 1).padStart(3, '0')}`,
+      sourceKey: item.sourceKey,
+      version: item.version,
+      title: item.title,
+      content: item.content,
+      tags: item.tags,
+      source: item.source,
+      scope: item.scope,
+      bookName: item.bookName || '',
+      primaryKey: '',
+      nativeTriggerEligible: false,
+      nativeTriggerBlockReason: 'constant_passthrough',
+      preview: item.preview || '',
+      meta: Object.freeze({ passthroughConstant: true }),
+    }),
+  );
+
   return {
     ok: true,
     entries: Object.freeze(frozenEntries),
+    constantEntries: Object.freeze(frozenConstantEntries),
     skippedRestrictedCount,
     activeDocCount: activeMdMetas.length - quarantinedDocCount,
     quarantinedDocCount,
     unconfirmedAccountPaused,
     dependentBooks: Object.freeze(selectedBooks),
+    effectiveBooks: Object.freeze(selectedBooks),
+    yieldedDualBoundBooks: Object.freeze(yieldedDualBoundBooks),
+    hostBindingVerified: hostBindings.verified,
+    hostBindingUnverifiedReason: hostBindings.unverifiedReason,
+    unverifiedPassthroughPausedBooks: Object.freeze(unverifiedPassthroughPausedBooks),
   };
 }

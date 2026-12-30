@@ -151,6 +151,7 @@ function hasDifferentSource(seenSources, currentSource) {
  *   source: 'lorebook' | 'markdown';
  *   estimatedTokens: number;
  *   nativeTriggered: boolean;
+ *   passthroughConstant?: boolean;
  * }} IncludedCardEntry
  */
 
@@ -158,17 +159,18 @@ function hasDifferentSource(seenSources, currentSource) {
  * @typedef {{
  *   title: string;
  *   source: 'lorebook' | 'markdown';
- *   reason: 'duplicate_merged' | 'over_budget';
+ *   reason: 'duplicate_merged' | 'over_budget' | 'constant_over_budget';
  * }} SkippedCardEntry
  */
 
 /**
- * 本地回表并按主注入预算与双轨注入模式拼装最终提示词 (§4.4, §4.6, v1.6.1 §2.2/§2.3, v1.6.2 §2.2, v1.6.3 §2.1 & v1.6.4 §2.1)
+ * 本地回表并按主注入预算与双轨注入模式拼装最终提示词 (§4.4, §4.6, v1.6.1 §2.2/§2.3, v1.6.2 §2.2, v1.6.3 §2.1, v1.6.4 §2.1 & v1.7.0 §2.3)
  *
  * @param {{
  *   summary: string;
  *   ranked: ReadonlyArray<import('./strategies/baseStrategy.js').RankedEntryRef>;
  *   entries: ReadonlyArray<Readonly<import('./strategies/baseStrategy.js').StandardEntry>>;
+ *   constantEntries?: ReadonlyArray<Readonly<import('./strategies/baseStrategy.js').StandardEntry>>;
  *   mainInjectBudget: number;
  *   injectionMode?: 'cache_first' | 'native_trigger';
  *   enableSummary?: boolean;
@@ -189,6 +191,8 @@ function hasDifferentSource(seenSources, currentSource) {
  *   includedEntries: ReadonlyArray<IncludedCardEntry>;
  *   skippedEntries: ReadonlyArray<SkippedCardEntry>;
  *   includedCount: number;
+ *   constantIncludedCount: number;
+ *   constantBudgetSkippedCount: number;
  *   duplicateMergedCount: number;
  *   droppedByBudgetCount: number;
  *   summaryIncluded: boolean;
@@ -217,6 +221,28 @@ export function buildRetrievedContextPrompt(params) {
   /** @type {string[]} */
   const notes = [];
 
+  // 0. 准备经授权的蓝灯常驻直通词条（按 sourceKey 严格去重，绝不重复注入 v1.7.0 §2.3）
+  /** @type {Array<{ title: string; content: string; source: 'lorebook'; passthroughConstant: true }>} */
+  const preparedConstantEntries = [];
+  const seenConstantSourceKeys = new Set();
+  for (const cEntry of params.constantEntries || []) {
+    if (!cEntry || typeof cEntry.content !== 'string' || !cEntry.content.trim()) continue;
+    const sk = typeof cEntry.sourceKey === 'string' ? cEntry.sourceKey : '';
+    if (sk && seenConstantSourceKeys.has(sk)) continue;
+    if (sk) seenConstantSourceKeys.add(sk);
+    const titleGuard = guardClosingTagBreakout(cEntry.title);
+    const contentGuard = guardClosingTagBreakout(cEntry.content);
+    if (titleGuard.escaped || contentGuard.escaped) {
+      notes.push('escaped_closing_tag_in_entry');
+    }
+    preparedConstantEntries.push({
+      title: titleGuard.text,
+      content: contentGuard.text,
+      source: 'lorebook',
+      passthroughConstant: true,
+    });
+  }
+
   // 1. 构建当前候选快照索引并按 (sourceKey, version) 严格回表
   /** @type {Map<string, Readonly<import('./strategies/baseStrategy.js').StandardEntry>>} */
   const snapshotMap = new Map();
@@ -224,7 +250,7 @@ export function buildRetrievedContextPrompt(params) {
     snapshotMap.set(e.sourceKey, e);
   }
 
-  /** @type {Array<{ title: string; content: string; source: 'lorebook' | 'markdown' }>} */
+  /** @type {Array<{ title: string; content: string; source: 'lorebook' | 'markdown'; passthroughConstant: false }>} */
   const directEntries = [];
   /** @type {string[]} */
   const nativeTriggeredTitles = [];
@@ -269,6 +295,7 @@ export function buildRetrievedContextPrompt(params) {
                 source: 'lorebook',
                 estimatedTokens: estimateTokensConservative(found.content),
                 nativeTriggered: true,
+                passthroughConstant: false,
               }),
             );
             continue;
@@ -290,6 +317,7 @@ export function buildRetrievedContextPrompt(params) {
                 source: 'lorebook',
                 estimatedTokens: estimateTokensConservative(found.content),
                 nativeTriggered: true,
+                passthroughConstant: false,
               }),
             );
             continue;
@@ -313,12 +341,17 @@ export function buildRetrievedContextPrompt(params) {
       title: titleGuard.text,
       content: contentGuard.text,
       source: found.source === 'markdown' ? 'markdown' : 'lorebook',
+      passthroughConstant: false,
     });
   }
 
-  // P1-06 & v1.6.3 §2.1：若无任何有效回表命中的词条，禁止仅凭摘要注入主提示；
+  // P1-06 & v1.6.3 §2.1：若无任何有效回表命中的词条（且无蓝灯直通词条），禁止仅凭摘要注入主提示；
   // 但开启摘要且模型返回了非空摘要时，保留用于调试面板仅预览展示 (preview_only_empty_hit)
-  if (nativeTriggeredCount === 0 && directEntries.length === 0) {
+  if (
+    nativeTriggeredCount === 0 &&
+    directEntries.length === 0 &&
+    preparedConstantEntries.length === 0
+  ) {
     /** @type {SummaryStatus} */
     const emptySummaryStatus = !enableSummary
       ? 'disabled'
@@ -337,6 +370,8 @@ export function buildRetrievedContextPrompt(params) {
       includedEntries: Object.freeze([]),
       skippedEntries: Object.freeze([]),
       includedCount: 0,
+      constantIncludedCount: 0,
+      constantBudgetSkippedCount: 0,
       duplicateMergedCount: 0,
       droppedByBudgetCount: 0,
       summaryIncluded: false,
@@ -353,13 +388,28 @@ export function buildRetrievedContextPrompt(params) {
   // 1.5 跨来源确定性精确去重 (v1.6.5 §1.1)：
   // 在装入主注入预算前，按相关性顺序保留靠前条目；所有长度统一按「规整标题 + 规整正文」联合判断跨来源重复，
   // 避免异名同文（如「北门」与「南门」共用同句规则）丢失独立主体
-  /** @type {Array<{ title: string; content: string; source: 'lorebook' | 'markdown' }>} */
+  /** @type {Array<{ title: string; content: string; source: 'lorebook' | 'markdown'; passthroughConstant: false }>} */
   const dedupedDirectEntries = [];
   /** @type {SkippedCardEntry[]} */
   const skippedEntries = [];
   /** @type {Map<string, Set<string>>} */
   const seenTitleContentSources = new Map();
   let duplicateMergedCount = 0;
+
+  // 蓝灯直通词条先登记来源，防止跨来源重复直注
+  for (const cEntry of preparedConstantEntries) {
+    const normContent = normalizeForExactDedup(cEntry.content);
+    if (countUnicodeChars(normContent) > 0) {
+      const normTitle = normalizeForExactDedup(cEntry.title);
+      const pairKey = `${normTitle}\u0000${normContent}`;
+      const existingSources = seenTitleContentSources.get(pairKey);
+      if (existingSources) {
+        existingSources.add('lorebook');
+      } else {
+        seenTitleContentSources.set(pairKey, new Set(['lorebook']));
+      }
+    }
+  }
 
   for (const entry of directEntries) {
     const normContent = normalizeForExactDedup(entry.content);
@@ -391,11 +441,35 @@ export function buildRetrievedContextPrompt(params) {
     dedupedDirectEntries.push(entry);
   }
 
-  // 2. 证据优先预算分配 (v1.6.1 §2.3)：按相关性逐条尝试加入完整原文，单条超限仅跳过该条并继续检查后续独立短证据
-  const hadDirectEntries = dedupedDirectEntries.length > 0;
-  /** @type {Array<{ title: string; content: string; source: 'lorebook' | 'markdown' }>} */
+  // 2. 统一主注入预算分配 (v1.6.1 §2.3 & v1.7.0 §2.3)：
+  //    蓝灯直通词条与绿灯/文档词条共享同一 mainInjectBudget 上限，优先尝试装入蓝灯词条，再按相关性装入绿灯词条；
+  //    单条超限时整条跳过（绝不截断、绝不扩预算），分别记录 constant_over_budget 与 over_budget。
+  const hadDirectEntries = preparedConstantEntries.length > 0 || dedupedDirectEntries.length > 0;
+  /** @type {Array<{ title: string; content: string; source: 'lorebook' | 'markdown'; passthroughConstant: boolean }>} */
   const keptDirectEntries = [];
+  let constantIncludedCount = 0;
+  let constantBudgetSkippedCount = 0;
   let droppedByBudgetCount = 0;
+
+  for (const cEntry of preparedConstantEntries) {
+    const candidateList = [...keptDirectEntries, cEntry];
+    const candidateBlock = renderRetrievedContextBlock('', candidateList);
+    if (estimateTokensConservative(candidateBlock) <= budget) {
+      keptDirectEntries.push(cEntry);
+      constantIncludedCount += 1;
+    } else {
+      constantBudgetSkippedCount += 1;
+      droppedByBudgetCount += 1;
+      skippedEntries.push(
+        Object.freeze({
+          title: cEntry.title,
+          source: 'lorebook',
+          reason: /** @type {const} */ ('constant_over_budget'),
+        }),
+      );
+      notes.push('constant_entry_skipped_over_budget');
+    }
+  }
 
   for (const entry of dedupedDirectEntries) {
     const candidateList = [...keptDirectEntries, entry];
@@ -438,6 +512,8 @@ export function buildRetrievedContextPrompt(params) {
         includedEntries: Object.freeze([]),
         skippedEntries: Object.freeze(skippedEntries),
         includedCount: 0,
+        constantIncludedCount: 0,
+        constantBudgetSkippedCount,
         duplicateMergedCount,
         droppedByBudgetCount,
         summaryIncluded: false,
@@ -497,6 +573,8 @@ export function buildRetrievedContextPrompt(params) {
       includedEntries: Object.freeze([]),
       skippedEntries: Object.freeze(skippedEntries),
       includedCount: 0,
+      constantIncludedCount: 0,
+      constantBudgetSkippedCount,
       duplicateMergedCount,
       droppedByBudgetCount,
       summaryIncluded: false,
@@ -509,20 +587,36 @@ export function buildRetrievedContextPrompt(params) {
 
   const estimatedTokens =
     estimateTokensConservative(finalPrompt) + estimateTokensConservative(triggerPrompt);
+
+  const keptConstantEntries = keptDirectEntries.filter((e) => e.passthroughConstant);
+  const keptGreenEntries = keptDirectEntries.filter((e) => !e.passthroughConstant);
+
   const includedTitles = [
+    ...keptConstantEntries.map((e) => e.title),
     ...nativeTriggeredTitles,
-    ...keptDirectEntries.map((e) => e.title),
+    ...keptGreenEntries.map((e) => e.title),
   ];
   /** @type {IncludedCardEntry[]} */
   const includedEntries = [
+    ...keptConstantEntries.map((e) =>
+      Object.freeze({
+        title: e.title,
+        content: e.content,
+        source: /** @type {const} */ ('lorebook'),
+        estimatedTokens: estimateTokensConservative(e.content),
+        nativeTriggered: false,
+        passthroughConstant: true,
+      }),
+    ),
     ...nativeTriggeredCardEntries,
-    ...keptDirectEntries.map((e) =>
+    ...keptGreenEntries.map((e) =>
       Object.freeze({
         title: e.title,
         content: e.content,
         source: e.source,
         estimatedTokens: estimateTokensConservative(e.content),
         nativeTriggered: false,
+        passthroughConstant: false,
       }),
     ),
   ];
@@ -555,6 +649,8 @@ export function buildRetrievedContextPrompt(params) {
     includedEntries: Object.freeze(includedEntries),
     skippedEntries: Object.freeze(skippedEntries),
     includedCount: nativeTriggeredCount + keptDirectEntries.length,
+    constantIncludedCount,
+    constantBudgetSkippedCount,
     duplicateMergedCount,
     droppedByBudgetCount,
     summaryIncluded,
