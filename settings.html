@@ -1,7 +1,7 @@
 <div id="st_smart_retriever_settings" class="st-sr-root">
   <div class="inline-drawer">
     <div class="inline-drawer-toggle inline-drawer-header">
-      <b>ST-SmartRetriever 智能设定检索 (v1.6.3)</b>
+      <b>ST-SmartRetriever 智能设定检索 (v1.6.4)</b>
       <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
     </div>
 
@@ -16,6 +16,14 @@
         <label class="checkbox_label st-sr-check-row" for="st_sr_reuse_on_swipe">
           <input id="st_sr_reuse_on_swipe" type="checkbox" />
           <span>同轮 Swipe / Regenerate 复用检索结果（仅本地重算预算与拼装）</span>
+        </label>
+        <label class="checkbox_label st-sr-check-row" for="st_sr_show_inline_card">
+          <input id="st_sr_show_inline_card" type="checkbox" />
+          <span>在聊天消息下显示检索折叠卡（仅内存保留最近 10 层，不修改聊天数据）</span>
+        </label>
+        <label class="checkbox_label st-sr-check-row" for="st_sr_show_error_toast">
+          <input id="st_sr_show_error_toast" type="checkbox" />
+          <span>检索失败时弹出 Toast 提示（正常成功与缓存复用绝不打扰）</span>
         </label>
       </section>
 

@@ -11,6 +11,7 @@
 
 export const MAX_SUMMARY_CHARS = 400;
 export const RAW_PREVIEW_MAX_CHARS = 120;
+export const ERROR_RAW_SNIPPET_MAX_CHARS = 500;
 
 /**
  * 按 Unicode 码点安全截取前 N 个字符
@@ -28,12 +29,28 @@ export function truncateUnicodeChars(text, maxChars) {
 }
 
 /**
- * 脱敏文本辅助（仅用于显式受控脱敏场景；常规诊断日志严禁拼接未受信任的模型原始返回文本 P1-05）
- * @param {any} rawInput
- * @param {number} [maxChars]
+ * 转义正则特殊字符
+ * @param {string} str
  * @returns {string}
  */
-export function buildSanitizedRawPreview(rawInput, maxChars = RAW_PREVIEW_MAX_CHARS) {
+function escapeRegExpLiteral(str) {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * 统一脱敏清洗器 (v1.6.4 §2.2.3)：
+ * - 严禁泄露 API Key、Vertex 私钥（PEM 与 JSON 字段）、Bearer/JWT Token、Cookie 或用户私密聊天正文
+ * - 支持按 Unicode 码点截断至 maxChars（默认 500）
+ *
+ * @param {any} rawInput
+ * @param {{
+ *   maxChars?: number;
+ *   preserveNewlines?: boolean;
+ *   privateTexts?: ReadonlyArray<string>;
+ * }} [options]
+ * @returns {string}
+ */
+export function sanitizeDiagnosticText(rawInput, options = {}) {
   if (rawInput === null || rawInput === undefined) return '';
   let text = '';
   try {
@@ -43,20 +60,74 @@ export function buildSanitizedRawPreview(rawInput, maxChars = RAW_PREVIEW_MAX_CH
   }
   if (!text) return '';
 
-  const scrubbed = text
+  let scrubbed = text
     .replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/gi, '[REDACTED_PRIVATE_KEY]')
-    .replace(/"private_key"\s*:\s*"[^"]*"/gi, '"private_key":"[REDACTED]"')
-    .replace(/\s+/g, ' ')
-    .replace(/\b(sk-[A-Za-z0-9_-]{8,})\b/g, '[REDACTED_KEY]')
+    .replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*/gi, '[REDACTED_PRIVATE_KEY]')
+    .replace(/"(?:private_key|api_key|apiKey|access_token|refresh_token|authorization|cookie)"\s*:\s*"[^"]*"/gi, (m) => {
+      const colonIdx = m.indexOf(':');
+      return `${m.slice(0, colonIdx + 1)} "[REDACTED]"`;
+    })
+    .replace(/\b((?:Set-)?Cookie\s*:\s*)[^\r\n]+/gi, '$1[REDACTED]')
+    .replace(/\b(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi, '$1[REDACTED]')
+    .replace(/\beyJ[A-Za-z0-9_-]{6,}\.eyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\b/g, '[REDACTED_JWT]')
+    .replace(/\b(sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{8,})\b/g, '[REDACTED_KEY]')
     .replace(/\b(AIza[0-9A-Za-z_-]{12,})\b/g, '[REDACTED_KEY]')
     .replace(/\b(ya29\.[0-9A-Za-z._-]{10,})\b/g, '[REDACTED_TOKEN]')
-    .replace(/\b(Bearer\s+[A-Za-z0-9._-]{8,})\b/gi, 'Bearer [REDACTED]')
-    .replace(/([?&]key=)[^&\s"']+/gi, '$1[REDACTED]')
-    .trim();
+    .replace(/\b(gh[pousr]_[A-Za-z0-9_]{12,})\b/g, '[REDACTED_TOKEN]')
+    .replace(/([?&](?:key|api_key|token|access_token)=)[^&\s"'<>]+/gi, '$1[REDACTED]');
+
+  // 清洗当前会话私密聊天正文（防模型回显导致调试状态/折叠卡泄露用户输入）
+  const privateTexts = Array.isArray(options.privateTexts) ? options.privateTexts : [];
+  if (privateTexts.length > 0) {
+    /** @type {Set<string>} */
+    const needles = new Set();
+    for (const rawMsg of privateTexts) {
+      if (typeof rawMsg !== 'string') continue;
+      const trimmed = rawMsg.trim();
+      if (trimmed.length >= 4) {
+        needles.add(trimmed);
+      }
+      // 对包含多个词段的用户输入，按空白与常见标点拆出长标记（>=8 字符）一并清洗
+      const tokens = trimmed.split(/[\s,，。！？!?；;:"'<>()[\]{}]+/);
+      for (const tok of tokens) {
+        if (tok.length >= 8) {
+          needles.add(tok);
+        }
+      }
+    }
+    const sortedNeedles = Array.from(needles).sort((a, b) => b.length - a.length);
+    for (const needle of sortedNeedles) {
+      if (scrubbed.includes(needle)) {
+        scrubbed = scrubbed.replace(new RegExp(escapeRegExpLiteral(needle), 'g'), '[REDACTED_CHAT]');
+      }
+    }
+  }
+
+  if (options.preserveNewlines) {
+    scrubbed = scrubbed.replace(/\r\n?/g, '\n').trim();
+  } else {
+    scrubbed = scrubbed.replace(/\s+/g, ' ').trim();
+  }
 
   if (!scrubbed) return '';
+  const maxChars = Math.max(1, Number(options.maxChars) || ERROR_RAW_SNIPPET_MAX_CHARS);
   const chars = Array.from(scrubbed);
-  return chars.length > maxChars ? `${chars.slice(0, maxChars).join('')}...` : scrubbed;
+  if (chars.length <= maxChars) {
+    return scrubbed;
+  }
+  return maxChars > 3
+    ? `${chars.slice(0, maxChars - 3).join('')}...`
+    : chars.slice(0, maxChars).join('');
+}
+
+/**
+ * 脱敏文本辅助（仅用于显式受控脱敏场景；常规诊断日志严禁拼接未受信任的模型原始返回文本 P1-05）
+ * @param {any} rawInput
+ * @param {number} [maxChars]
+ * @returns {string}
+ */
+export function buildSanitizedRawPreview(rawInput, maxChars = RAW_PREVIEW_MAX_CHARS) {
+  return sanitizeDiagnosticText(rawInput, { maxChars, preserveNewlines: false });
 }
 
 /**

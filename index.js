@@ -74,11 +74,14 @@ import {
 } from './modules/failover.js';
 import {
   bindFlowLifecycleHandlers,
+  clearAllInlineCardSnapshots,
   clearMemoryDebugPreview,
   executeGenerateInterceptor,
   getDebugStateSnapshot,
   recordTestConnectionDiagnostic,
   subscribeDebugState,
+  subscribeFailureNotices,
+  subscribeInlineCards,
 } from './modules/flowController.js';
 
 /**
@@ -101,6 +104,7 @@ export async function stSmartRetrieverInterceptor(chat, contextSize, abort, type
 /** @type {HTMLElement | null} */
 let mountedPanelRoot = null;
 let mountInProgress = false;
+let runtimeUiSubscriptionsBound = false;
 
 /** 会话 UI 世代号：切聊/切角色递增，阻止过期异步回调回填已清空界面 (P1-05) */
 let uiSessionGeneration = 1;
@@ -165,6 +169,515 @@ function notifyToast(level, message) {
   setTimeout(() => {
     toastEl.remove();
   }, 4500);
+}
+
+const INLINE_CARD_STAGE_LABELS = Object.freeze({
+  data_source: '数据源读取',
+  aux_request: '辅助检索请求',
+  response_parse: '模型响应解析',
+  host_inject: '宿主提示写入',
+  route_guard: '路由一致性检查',
+  pipeline: '检索管线调度',
+});
+
+const INLINE_CARD_SUMMARY_BANNER_LABELS = Object.freeze({
+  injected: '已注入主提示',
+  preview_only_budget: '仅预览 · 原文优先预算紧张未注入',
+  preview_only_empty_hit: '仅预览 · 本轮空命中未注入',
+  disabled: '浓缩摘要未开启',
+  empty_from_model: '辅助 AI 本轮未返回摘要',
+});
+
+/**
+ * 格式化内联折叠卡耗时显示
+ * @param {number} elapsedMs
+ * @returns {string}
+ */
+function formatInlineCardElapsed(elapsedMs) {
+  const ms = Math.max(0, Math.round(Number(elapsedMs) || 0));
+  if (ms >= 1000) {
+    return `${(ms / 1000).toFixed(1)}s`;
+  }
+  return `${ms}ms`;
+}
+
+/**
+ * 构造内联折叠卡右侧紧凑状态胶囊（纯文本与样式变体）
+ * @param {import('./modules/flowController.js').InlineCardSnapshot} snapshot
+ * @returns {{ label: string; variant: 'ok' | 'cache' | 'preview' | 'warn' | 'muted' | 'error' }}
+ */
+function resolveInlineCardPill(snapshot) {
+  if (snapshot.errorInfo) {
+    return {
+      label: snapshot.errorInfo.shortLabel || '检索异常',
+      variant: 'error',
+    };
+  }
+  if (snapshot.fromCache) {
+    return { label: '缓存复用', variant: 'cache' };
+  }
+  if (snapshot.summaryStatus === 'injected') {
+    return { label: '提要已注入', variant: 'ok' };
+  }
+  if (
+    snapshot.summaryStatus === 'preview_only_budget' ||
+    snapshot.summaryStatus === 'preview_only_empty_hit'
+  ) {
+    return { label: '提要仅预览', variant: 'preview' };
+  }
+  if (snapshot.status === 'budget_skipped') {
+    return { label: '主预算跳过', variant: 'warn' };
+  }
+  if (snapshot.status === 'empty') {
+    return { label: '无命中', variant: 'muted' };
+  }
+  return { label: '已注入', variant: 'ok' };
+}
+
+/**
+ * 构造内联折叠卡顶部元信息栏左侧触发描述
+ * @param {import('./modules/flowController.js').InlineCardSnapshot} snapshot
+ * @returns {string}
+ */
+function resolveInlineCardMetaLeft(snapshot) {
+  const triggerLabel =
+    snapshot.normalizedType === 'swipe'
+      ? 'Swipe 重生成'
+      : snapshot.normalizedType === 'regenerate'
+        ? '重生成'
+        : '常规检索';
+  const modeLabel = snapshot.fromCache ? '缓存复用' : snapshot.inputMode === 'full' ? 'full' : 'index';
+  return `${triggerLabel} · ${modeLabel}`;
+}
+
+/**
+ * 移除全部已挂载的聊天消息内联折叠卡 DOM（切聊 / 关闭开关时调用）
+ */
+function removeAllInlineCardElements() {
+  if (typeof document === 'undefined') return;
+  const nodes = document.querySelectorAll('[data-sr-panel="true"]');
+  for (const node of nodes) {
+    node.remove();
+  }
+}
+
+/**
+ * 移除指定 mesid 对应的内联折叠卡 DOM（滑窗淘汰 / 删楼时调用）
+ * @param {number} mesId
+ */
+function removeInlineCardElementByMesId(mesId) {
+  if (typeof document === 'undefined') return;
+  const nodes = document.querySelectorAll(`[data-sr-panel="true"][data-sr-mesid="${mesId}"]`);
+  for (const node of nodes) {
+    node.remove();
+  }
+}
+
+/**
+ * 构建纯 DOM 聊天消息底部内联折叠卡（零 innerHTML，绝不污染 chat 数据或宿主节点 v1.6.4 §2.1 & §2.2）
+ * @param {import('./modules/flowController.js').InlineCardSnapshot} snapshot
+ * @param {{ expanded?: boolean; activeTab?: 'summary' | 'archive' | 'memory' }} [prevState]
+ * @returns {HTMLElement}
+ */
+function buildInlineCardElement(snapshot, prevState = {}) {
+  const isError = Boolean(snapshot.errorInfo);
+  const expanded = Boolean(prevState.expanded);
+  const hasMemories = Array.isArray(snapshot.memories) && snapshot.memories.length > 0;
+  /** @type {'summary' | 'archive' | 'memory'} */
+  let activeTab =
+    prevState.activeTab === 'archive' || (prevState.activeTab === 'memory' && hasMemories)
+      ? prevState.activeTab
+      : 'summary';
+  if (isError) {
+    activeTab = 'summary';
+  }
+
+  const card = document.createElement('div');
+  card.className = 'st-sr-inline-card';
+  card.setAttribute('data-sr-panel', 'true');
+  card.setAttribute('data-sr-mesid', String(snapshot.mesId));
+  card.setAttribute('data-sr-state', isError ? 'error' : snapshot.status);
+  card.setAttribute('data-sr-expanded', expanded ? 'true' : 'false');
+  card.setAttribute('data-sr-tab', activeTab);
+
+  // 1. 折叠态单行标题条
+  const headerBtn = document.createElement('button');
+  headerBtn.type = 'button';
+  headerBtn.className = 'st-sr-ic-header';
+  headerBtn.setAttribute('aria-expanded', expanded ? 'true' : 'false');
+
+  const leftBox = document.createElement('span');
+  leftBox.className = 'st-sr-ic-left';
+
+  const iconEl = document.createElement('span');
+  iconEl.className = 'st-sr-ic-icon';
+  iconEl.setAttribute('aria-hidden', 'true');
+  iconEl.textContent = isError ? '⚠' : '📜';
+
+  const titleEl = document.createElement('span');
+  titleEl.className = 'st-sr-ic-title';
+  if (isError && snapshot.errorInfo) {
+    titleEl.textContent = `SR 检索失败 · ${snapshot.errorInfo.shortLabel}`;
+  } else {
+    const totalTok = Math.max(0, snapshot.userTokens) + Math.max(0, snapshot.injectTokens);
+    titleEl.textContent = `SR 注入 ~${snapshot.injectTokens}t · 本条合计 ~${totalTok}t`;
+  }
+
+  leftBox.appendChild(iconEl);
+  leftBox.appendChild(titleEl);
+
+  const rightBox = document.createElement('span');
+  rightBox.className = 'st-sr-ic-right';
+
+  const pillInfo = resolveInlineCardPill(snapshot);
+  const pillEl = document.createElement('span');
+  pillEl.className = 'st-sr-ic-pill';
+  pillEl.setAttribute('data-variant', pillInfo.variant);
+  pillEl.textContent = pillInfo.label;
+
+  const chevronEl = document.createElement('span');
+  chevronEl.className = 'st-sr-ic-chevron';
+  chevronEl.setAttribute('aria-hidden', 'true');
+  chevronEl.textContent = '▾';
+
+  rightBox.appendChild(pillEl);
+  rightBox.appendChild(chevronEl);
+
+  headerBtn.appendChild(leftBox);
+  headerBtn.appendChild(rightBox);
+  card.appendChild(headerBtn);
+
+  // 2. 展开态限高独立滚动容器
+  const bodyEl = document.createElement('div');
+  bodyEl.className = 'st-sr-ic-body';
+  bodyEl.hidden = !expanded;
+
+  // 2A. 顶部紧凑元信息条
+  const metaRow = document.createElement('div');
+  metaRow.className = 'st-sr-ic-meta';
+  const metaLeft = document.createElement('span');
+  metaLeft.textContent = resolveInlineCardMetaLeft(snapshot);
+  const metaRight = document.createElement('span');
+  metaRight.textContent = `辅助输入 ~${snapshot.auxInputTokens}t · ${formatInlineCardElapsed(snapshot.elapsedMs)}`;
+  metaRow.appendChild(metaLeft);
+  metaRow.appendChild(metaRight);
+  bodyEl.appendChild(metaRow);
+
+  // 2B. 两字短 Tab 栏（数据驱动：无记忆时不渲染空「前尘」Tab）
+  const tabBar = document.createElement('div');
+  tabBar.className = 'st-sr-ic-tabs';
+  tabBar.setAttribute('role', 'tablist');
+
+  /** @type {Array<{ id: 'summary' | 'archive' | 'memory'; label: string }>} */
+  const tabDefs = [
+    { id: 'summary', label: '提要' },
+    { id: 'archive', label: `卷宗 (${snapshot.includedEntries.length})` },
+  ];
+  if (hasMemories) {
+    tabDefs.push({ id: 'memory', label: `前尘 (${snapshot.memories.length})` });
+  }
+
+  /** @type {Map<string, HTMLButtonElement>} */
+  const tabButtons = new Map();
+  /** @type {Map<string, HTMLElement>} */
+  const tabPanels = new Map();
+
+  const activateTab = (/** @type {'summary' | 'archive' | 'memory'} */ nextTab) => {
+    card.setAttribute('data-sr-tab', nextTab);
+    for (const [id, btn] of tabButtons.entries()) {
+      btn.setAttribute('aria-selected', id === nextTab ? 'true' : 'false');
+    }
+    for (const [id, panel] of tabPanels.entries()) {
+      panel.hidden = id !== nextTab;
+    }
+  };
+
+  for (const def of tabDefs) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'st-sr-ic-tab';
+    btn.setAttribute('role', 'tab');
+    btn.setAttribute('data-sr-tab-btn', def.id);
+    btn.setAttribute('aria-selected', def.id === activeTab ? 'true' : 'false');
+    btn.textContent = def.label;
+    btn.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      activateTab(def.id);
+    });
+    tabButtons.set(def.id, btn);
+    tabBar.appendChild(btn);
+  }
+  bodyEl.appendChild(tabBar);
+
+  // 2C. 「提要」Tab 面板（正常摘要 5 态，或柔和红错诊横幅 + 仅解析失败/截断附 <=500 字脱敏片段）
+  const summaryPanel = document.createElement('div');
+  summaryPanel.className = 'st-sr-ic-panel';
+  summaryPanel.setAttribute('role', 'tabpanel');
+  summaryPanel.setAttribute('data-sr-tab-panel', 'summary');
+  summaryPanel.hidden = activeTab !== 'summary';
+
+  if (isError && snapshot.errorInfo) {
+    const err = snapshot.errorInfo;
+    const errBox = document.createElement('div');
+    errBox.className = 'st-sr-ic-error-box';
+
+    const errTitle = document.createElement('div');
+    errTitle.className = 'st-sr-ic-error-title';
+    const metaBadges = [];
+    if (err.httpStatus) metaBadges.push(`HTTP ${err.httpStatus}`);
+    if (err.finishReason) metaBadges.push(`finish: ${err.finishReason}`);
+    errTitle.textContent =
+      metaBadges.length > 0
+        ? `⚠ ${err.userMessage}（${metaBadges.join(' · ')}）`
+        : `⚠ ${err.userMessage}`;
+    errBox.appendChild(errTitle);
+
+    const stageRow = document.createElement('div');
+    stageRow.className = 'st-sr-ic-error-row';
+    stageRow.textContent = `失败阶段：${INLINE_CARD_STAGE_LABELS[err.stage] || err.stage}`;
+    errBox.appendChild(stageRow);
+
+    if (err.attemptInfo) {
+      const attemptRow = document.createElement('div');
+      attemptRow.className = 'st-sr-ic-error-row';
+      attemptRow.textContent = `调度链路：${err.attemptInfo}`;
+      errBox.appendChild(attemptRow);
+    }
+
+    if (err.hint) {
+      const hintRow = document.createElement('div');
+      hintRow.className = 'st-sr-ic-error-row';
+      hintRow.textContent = `排查建议：${err.hint}`;
+      errBox.appendChild(hintRow);
+    }
+
+    summaryPanel.appendChild(errBox);
+
+    if (err.rawSnippet) {
+      const snippetLabel = document.createElement('div');
+      snippetLabel.className = 'st-sr-ic-snippet-label';
+      snippetLabel.textContent = '脱敏原始返回片段（最多 500 字）';
+      const snippetPre = document.createElement('pre');
+      snippetPre.className = 'st-sr-ic-snippet';
+      snippetPre.textContent = err.rawSnippet;
+      summaryPanel.appendChild(snippetLabel);
+      summaryPanel.appendChild(snippetPre);
+    }
+  } else {
+    const banner = document.createElement('div');
+    banner.className = 'st-sr-ic-summary-banner';
+    banner.setAttribute('data-summary-status', snapshot.summaryStatus);
+    banner.textContent =
+      INLINE_CARD_SUMMARY_BANNER_LABELS[snapshot.summaryStatus] || '浓缩摘要状态';
+    summaryPanel.appendChild(banner);
+
+    if (snapshot.summaryPreview) {
+      const previewEl = document.createElement('div');
+      previewEl.className = 'st-sr-ic-summary-text';
+      previewEl.textContent = snapshot.summaryPreview;
+      summaryPanel.appendChild(previewEl);
+    } else {
+      const emptyEl = document.createElement('div');
+      emptyEl.className = 'st-sr-ic-muted';
+      emptyEl.textContent =
+        snapshot.summaryStatus === 'disabled'
+          ? '可在插件设置中开启「启用浓缩摘要」以生成本轮背景提要。'
+          : '本轮无摘要正文。';
+      summaryPanel.appendChild(emptyEl);
+    }
+  }
+  tabPanels.set('summary', summaryPanel);
+  bodyEl.appendChild(summaryPanel);
+
+  // 2D. 「卷宗」Tab 面板（世界书 + 外挂文档统一轻量小卡 + 底部虚线未注入过滤小节）
+  const archivePanel = document.createElement('div');
+  archivePanel.className = 'st-sr-ic-panel';
+  archivePanel.setAttribute('role', 'tabpanel');
+  archivePanel.setAttribute('data-sr-tab-panel', 'archive');
+  archivePanel.hidden = activeTab !== 'archive';
+
+  if (snapshot.includedEntries.length === 0) {
+    const emptyArchive = document.createElement('div');
+    emptyArchive.className = 'st-sr-ic-muted';
+    emptyArchive.textContent = isError
+      ? '本轮检索未完成，未注入任何卷宗条目。'
+      : '本轮未注入设定条目。';
+    archivePanel.appendChild(emptyArchive);
+  } else {
+    for (const entry of snapshot.includedEntries) {
+      const entryCard = document.createElement('div');
+      entryCard.className = 'st-sr-ic-entry';
+
+      const head = document.createElement('div');
+      head.className = 'st-sr-ic-entry-head';
+
+      const entryTitle = document.createElement('span');
+      entryTitle.className = 'st-sr-ic-entry-title';
+      entryTitle.textContent = entry.title;
+
+      const tagsBox = document.createElement('span');
+      tagsBox.className = 'st-sr-ic-entry-tags';
+
+      const srcTag = document.createElement('span');
+      srcTag.className = 'st-sr-ic-source-tag';
+      srcTag.setAttribute('data-source', entry.source);
+      srcTag.textContent = entry.source === 'markdown' ? '文档' : '世书';
+
+      const tokTag = document.createElement('span');
+      tokTag.className = 'st-sr-ic-entry-tok';
+      tokTag.textContent = `~${entry.estimatedTokens}t`;
+
+      tagsBox.appendChild(srcTag);
+      tagsBox.appendChild(tokTag);
+      head.appendChild(entryTitle);
+      head.appendChild(tagsBox);
+
+      const entryBody = document.createElement('div');
+      entryBody.className = 'st-sr-ic-entry-body';
+      entryBody.textContent = entry.content;
+
+      entryCard.appendChild(head);
+      entryCard.appendChild(entryBody);
+      archivePanel.appendChild(entryCard);
+    }
+  }
+
+  if (snapshot.skippedEntries.length > 0) {
+    const skippedBox = document.createElement('div');
+    skippedBox.className = 'st-sr-ic-skipped';
+
+    const skippedTitle = document.createElement('div');
+    skippedTitle.className = 'st-sr-ic-skipped-title';
+    skippedTitle.textContent = `本轮未注入（已过滤 ${snapshot.skippedEntries.length} 条）`;
+    skippedBox.appendChild(skippedTitle);
+
+    const skippedList = document.createElement('ul');
+    skippedList.className = 'st-sr-ic-skipped-list';
+    for (const item of snapshot.skippedEntries) {
+      const li = document.createElement('li');
+      const srcName = item.source === 'markdown' ? '文档' : '世书';
+      const reasonText =
+        item.reason === 'duplicate_merged' ? '跨来源去重合并' : '单条超预算跳过';
+      li.textContent = `${item.title}（${srcName}）— ${reasonText}`;
+      skippedList.appendChild(li);
+    }
+    skippedBox.appendChild(skippedList);
+    archivePanel.appendChild(skippedBox);
+  }
+  tabPanels.set('archive', archivePanel);
+  bodyEl.appendChild(archivePanel);
+
+  // 2E. 预留「前尘」数据驱动扩展位（仅存在记忆数据时挂载）
+  if (hasMemories) {
+    const memoryPanel = document.createElement('div');
+    memoryPanel.className = 'st-sr-ic-panel';
+    memoryPanel.setAttribute('role', 'tabpanel');
+    memoryPanel.setAttribute('data-sr-tab-panel', 'memory');
+    memoryPanel.hidden = activeTab !== 'memory';
+    for (const mem of snapshot.memories) {
+      const itemEl = document.createElement('div');
+      itemEl.className = 'st-sr-ic-entry';
+      itemEl.textContent = typeof mem === 'string' ? mem : String(mem?.content || mem?.title || '');
+      memoryPanel.appendChild(itemEl);
+    }
+    tabPanels.set('memory', memoryPanel);
+    bodyEl.appendChild(memoryPanel);
+  }
+
+  card.appendChild(bodyEl);
+
+  headerBtn.addEventListener('click', () => {
+    const nextExpanded = card.getAttribute('data-sr-expanded') !== 'true';
+    card.setAttribute('data-sr-expanded', nextExpanded ? 'true' : 'false');
+    headerBtn.setAttribute('aria-expanded', nextExpanded ? 'true' : 'false');
+    bodyEl.hidden = !nextExpanded;
+  });
+
+  return card;
+}
+
+/**
+ * 在对应用户消息的 .mes_text 下方挂载或原地更新内联折叠卡（绝不挂到 AI 消息，绝不重复挂载）
+ * @param {import('./modules/flowController.js').InlineCardSnapshot} snapshot
+ */
+function mountOrUpdateInlineCardElement(snapshot) {
+  if (typeof document === 'undefined') return;
+  const mesSelector = `#chat .mes[mesid="${snapshot.mesId}"], .mes[mesid="${snapshot.mesId}"]`;
+  const mesEl = /** @type {HTMLElement | null} */ (document.querySelector(mesSelector));
+  if (!mesEl) return;
+
+  // 严禁挂载到 AI 回复消息
+  if (mesEl.getAttribute('is_user') === 'false') {
+    return;
+  }
+
+  const existingInMes = Array.from(mesEl.querySelectorAll('[data-sr-panel="true"]'));
+  const firstExisting = existingInMes[0] || null;
+  const prevState = firstExisting
+    ? {
+        expanded: firstExisting.getAttribute('data-sr-expanded') === 'true',
+        activeTab: /** @type {'summary' | 'archive' | 'memory'} */ (
+          firstExisting.getAttribute('data-sr-tab') || 'summary'
+        ),
+      }
+    : {};
+
+  const nextCard = buildInlineCardElement(snapshot, prevState);
+
+  if (firstExisting) {
+    firstExisting.replaceWith(nextCard);
+    for (let i = 1; i < existingInMes.length; i += 1) {
+      existingInMes[i].remove();
+    }
+    return;
+  }
+
+  const mesText = mesEl.querySelector('.mes_text');
+  if (mesText) {
+    mesText.insertAdjacentElement('afterend', nextCard);
+    return;
+  }
+
+  const mesBlock = mesEl.querySelector('.mes_block');
+  if (mesBlock) {
+    mesBlock.appendChild(nextCard);
+    return;
+  }
+
+  mesEl.appendChild(nextCard);
+}
+
+/**
+ * 绑定内联折叠卡与失败 Toast 运行时订阅（独立于设置抽屉挂载，确保首次发送即生效）
+ */
+function bindRuntimeInlineAndToastSubscriptions() {
+  if (runtimeUiSubscriptionsBound) return;
+  runtimeUiSubscriptionsBound = true;
+
+  subscribeInlineCards((ev) => {
+    if (ev.type === 'clear_all') {
+      removeAllInlineCardElements();
+      return;
+    }
+    if (ev.type === 'delete') {
+      removeInlineCardElementByMesId(ev.mesId);
+      return;
+    }
+    if (ev.type === 'upsert') {
+      if (Array.isArray(ev.evictedMesIds)) {
+        for (const oldMesId of ev.evictedMesIds) {
+          removeInlineCardElementByMesId(oldMesId);
+        }
+      }
+      mountOrUpdateInlineCardElement(ev.snapshot);
+    }
+  });
+
+  subscribeFailureNotices((notice) => {
+    if (notice?.toastMessage) {
+      notifyToast('error', notice.toastMessage);
+    }
+  });
 }
 
 /**
@@ -1036,6 +1549,8 @@ function syncFormFromConfig() {
 
   setCheck('st_sr_enabled', cfg.enabled);
   setCheck('st_sr_reuse_on_swipe', cfg.reuseOnSwipe);
+  setCheck('st_sr_show_inline_card', cfg.ui?.showInlineCard !== false);
+  setCheck('st_sr_show_error_toast', cfg.ui?.showErrorToast !== false);
 
   setVal('st_sr_provider', providerId);
 
@@ -1335,7 +1850,8 @@ function renderSanitizedDebugPanel(state) {
             ? ` [超预算:${item.budgetSkippedCount}]`
             : '';
         const summaryTag = formatSummaryLogTag(item.summaryStatus);
-        li.textContent = `[${item.timestamp}] #${item.seq} | ${item.status} | ${item.reason}${modePart}${provPart}${codePart}${finishPart}${attemptPart}${filterPart}${dedupPart}${budgetSkipPart}${summaryTag} | ${item.elapsedMs ?? item.latencyMs}ms`;
+        const errorTag = item.errorShortLabel ? ` [错误:${item.errorShortLabel}]` : '';
+        li.textContent = `[${item.timestamp}] #${item.seq} | ${item.status} | ${item.reason}${modePart}${provPart}${codePart}${finishPart}${attemptPart}${filterPart}${dedupPart}${budgetSkipPart}${summaryTag}${errorTag} | ${item.elapsedMs ?? item.latencyMs}ms`;
         logsList.appendChild(li);
       }
     }
@@ -1398,6 +1914,32 @@ function bindPanelControls() {
       d.reuseOnSwipe = v;
     },
     { bumpVersion: false, reason: 'toggle_reuse_swipe' },
+  );
+
+  bindCheckbox(
+    'st_sr_show_inline_card',
+    (d, _ch, v) => {
+      if (!d.ui || typeof d.ui !== 'object') {
+        d.ui = { showInlineCard: true, showErrorToast: true };
+      }
+      d.ui.showInlineCard = v;
+      if (!v) {
+        clearAllInlineCardSnapshots('setting_disabled');
+        removeAllInlineCardElements();
+      }
+    },
+    { bumpVersion: false, reason: 'toggle_show_inline_card' },
+  );
+
+  bindCheckbox(
+    'st_sr_show_error_toast',
+    (d, _ch, v) => {
+      if (!d.ui || typeof d.ui !== 'object') {
+        d.ui = { showInlineCard: true, showErrorToast: true };
+      }
+      d.ui.showErrorToast = v;
+    },
+    { bumpVersion: false, reason: 'toggle_show_error_toast' },
   );
 
   // 2A. 模型来源切换
@@ -2452,6 +2994,7 @@ async function initExtension() {
     return;
   }
 
+  bindRuntimeInlineAndToastSubscriptions();
   await mountSettingsPanelIfPossible();
 
   const ctx = getHostContext();
@@ -2462,6 +3005,7 @@ async function initExtension() {
     if (evTypes.APP_READY) {
       evSrc.on(evTypes.APP_READY, () => {
         bindFlowLifecycleHandlers();
+        bindRuntimeInlineAndToastSubscriptions();
         void mountSettingsPanelIfPossible();
         void renderLorebookChecklistUI({ forceHostRefresh: false });
         renderMarkdownDocsListUI();

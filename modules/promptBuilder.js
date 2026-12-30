@@ -145,7 +145,25 @@ function hasDifferentSource(seenSources, currentSource) {
  */
 
 /**
- * 本地回表并按主注入预算与双轨注入模式拼装最终提示词 (§4.4, §4.6, v1.6.1 §2.2/§2.3, v1.6.2 §2.2 & v1.6.3 §2.1)
+ * @typedef {{
+ *   title: string;
+ *   content: string;
+ *   source: 'lorebook' | 'markdown';
+ *   estimatedTokens: number;
+ *   nativeTriggered: boolean;
+ * }} IncludedCardEntry
+ */
+
+/**
+ * @typedef {{
+ *   title: string;
+ *   source: 'lorebook' | 'markdown';
+ *   reason: 'duplicate_merged' | 'over_budget';
+ * }} SkippedCardEntry
+ */
+
+/**
+ * 本地回表并按主注入预算与双轨注入模式拼装最终提示词 (§4.4, §4.6, v1.6.1 §2.2/§2.3, v1.6.2 §2.2, v1.6.3 §2.1 & v1.6.4 §2.1)
  *
  * @param {{
  *   summary: string;
@@ -168,6 +186,8 @@ function hasDifferentSource(seenSources, currentSource) {
  *   nativeTriggeredCount: number;
  *   nativeFallbackCount: number;
  *   includedTitles: ReadonlyArray<string>;
+ *   includedEntries: ReadonlyArray<IncludedCardEntry>;
+ *   skippedEntries: ReadonlyArray<SkippedCardEntry>;
  *   includedCount: number;
  *   duplicateMergedCount: number;
  *   droppedByBudgetCount: number;
@@ -208,6 +228,8 @@ export function buildRetrievedContextPrompt(params) {
   const directEntries = [];
   /** @type {string[]} */
   const nativeTriggeredTitles = [];
+  /** @type {IncludedCardEntry[]} */
+  const nativeTriggeredCardEntries = [];
   /** @type {string[]} */
   const triggerKeys = [];
   /** @type {Set<string>} */
@@ -240,6 +262,15 @@ export function buildRetrievedContextPrompt(params) {
           if (seenTriggerKeys.has(dedupeKey)) {
             nativeTriggeredCount += 1;
             nativeTriggeredTitles.push(found.title);
+            nativeTriggeredCardEntries.push(
+              Object.freeze({
+                title: found.title,
+                content: found.content,
+                source: 'lorebook',
+                estimatedTokens: estimateTokensConservative(found.content),
+                nativeTriggered: true,
+              }),
+            );
             continue;
           }
           const candidateKeys = [...triggerKeys, cleanKey];
@@ -252,6 +283,15 @@ export function buildRetrievedContextPrompt(params) {
             triggerKeys.push(cleanKey);
             nativeTriggeredCount += 1;
             nativeTriggeredTitles.push(found.title);
+            nativeTriggeredCardEntries.push(
+              Object.freeze({
+                title: found.title,
+                content: found.content,
+                source: 'lorebook',
+                estimatedTokens: estimateTokensConservative(found.content),
+                nativeTriggered: true,
+              }),
+            );
             continue;
           }
           // 超出触发词数量或总码点上限：严禁截断关键词，自动回退预算内原文直注
@@ -294,6 +334,8 @@ export function buildRetrievedContextPrompt(params) {
       nativeTriggeredCount: 0,
       nativeFallbackCount: 0,
       includedTitles: Object.freeze([]),
+      includedEntries: Object.freeze([]),
+      skippedEntries: Object.freeze([]),
       includedCount: 0,
       duplicateMergedCount: 0,
       droppedByBudgetCount: 0,
@@ -312,6 +354,8 @@ export function buildRetrievedContextPrompt(params) {
   // 在装入主注入预算前，按相关性顺序保留靠前条目，跳过跨来源（世界书 vs 外挂 Markdown 文档）完全重复项，避免挤占预算
   /** @type {Array<{ title: string; content: string; source: 'lorebook' | 'markdown' }>} */
   const dedupedDirectEntries = [];
+  /** @type {SkippedCardEntry[]} */
+  const skippedEntries = [];
   /** @type {Map<string, Set<string>>} */
   const seenLongContentSources = new Map();
   /** @type {Map<string, Set<string>>} */
@@ -326,6 +370,13 @@ export function buildRetrievedContextPrompt(params) {
       const existingSources = seenLongContentSources.get(normContent);
       if (hasDifferentSource(existingSources, entry.source)) {
         duplicateMergedCount += 1;
+        skippedEntries.push(
+          Object.freeze({
+            title: entry.title,
+            source: entry.source,
+            reason: /** @type {const} */ ('duplicate_merged'),
+          }),
+        );
         notes.push('duplicate_cross_source_merged');
         continue;
       }
@@ -340,6 +391,13 @@ export function buildRetrievedContextPrompt(params) {
       const existingSources = seenShortPairSources.get(shortKey);
       if (hasDifferentSource(existingSources, entry.source)) {
         duplicateMergedCount += 1;
+        skippedEntries.push(
+          Object.freeze({
+            title: entry.title,
+            source: entry.source,
+            reason: /** @type {const} */ ('duplicate_merged'),
+          }),
+        );
         notes.push('duplicate_cross_source_merged');
         continue;
       }
@@ -355,7 +413,7 @@ export function buildRetrievedContextPrompt(params) {
 
   // 2. 证据优先预算分配 (v1.6.1 §2.3)：按相关性逐条尝试加入完整原文，单条超限仅跳过该条并继续检查后续独立短证据
   const hadDirectEntries = dedupedDirectEntries.length > 0;
-  /** @type {Array<{ title: string; content: string }>} */
+  /** @type {Array<{ title: string; content: string; source: 'lorebook' | 'markdown' }>} */
   const keptDirectEntries = [];
   let droppedByBudgetCount = 0;
 
@@ -366,6 +424,13 @@ export function buildRetrievedContextPrompt(params) {
       keptDirectEntries.push(entry);
     } else {
       droppedByBudgetCount += 1;
+      skippedEntries.push(
+        Object.freeze({
+          title: entry.title,
+          source: entry.source,
+          reason: /** @type {const} */ ('over_budget'),
+        }),
+      );
       notes.push('entry_skipped_over_budget');
     }
   }
@@ -390,6 +455,8 @@ export function buildRetrievedContextPrompt(params) {
         nativeTriggeredCount: 0,
         nativeFallbackCount,
         includedTitles: Object.freeze([]),
+        includedEntries: Object.freeze([]),
+        skippedEntries: Object.freeze(skippedEntries),
         includedCount: 0,
         duplicateMergedCount,
         droppedByBudgetCount,
@@ -447,6 +514,8 @@ export function buildRetrievedContextPrompt(params) {
       nativeTriggeredCount: 0,
       nativeFallbackCount,
       includedTitles: Object.freeze([]),
+      includedEntries: Object.freeze([]),
+      skippedEntries: Object.freeze(skippedEntries),
       includedCount: 0,
       duplicateMergedCount,
       droppedByBudgetCount,
@@ -463,6 +532,19 @@ export function buildRetrievedContextPrompt(params) {
   const includedTitles = [
     ...nativeTriggeredTitles,
     ...keptDirectEntries.map((e) => e.title),
+  ];
+  /** @type {IncludedCardEntry[]} */
+  const includedEntries = [
+    ...nativeTriggeredCardEntries,
+    ...keptDirectEntries.map((e) =>
+      Object.freeze({
+        title: e.title,
+        content: e.content,
+        source: e.source,
+        estimatedTokens: estimateTokensConservative(e.content),
+        nativeTriggered: false,
+      }),
+    ),
   ];
   /** @type {'none' | 'submitted_unconfirmed' | 'fallback_only'} */
   const nativeTriggerStatus =
@@ -490,6 +572,8 @@ export function buildRetrievedContextPrompt(params) {
     nativeTriggeredCount,
     nativeFallbackCount,
     includedTitles: Object.freeze(includedTitles),
+    includedEntries: Object.freeze(includedEntries),
+    skippedEntries: Object.freeze(skippedEntries),
     includedCount: nativeTriggeredCount + keptDirectEntries.length,
     duplicateMergedCount,
     droppedByBudgetCount,

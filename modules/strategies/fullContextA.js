@@ -142,11 +142,15 @@ export function createFullContextStrategyA(deps) {
         deadlineMs: options.deadlineMs,
       });
 
+      const diagWithAuxTokens = response.diagnostics
+        ? { ...response.diagnostics, auxInputTokens: estimatedInputTokens }
+        : { auxInputTokens: estimatedInputTokens };
+
       if (!response.ok) {
         return {
           status: 'error',
           reason: response.reason,
-          diagnostics: response.diagnostics,
+          diagnostics: diagWithAuxTokens,
         };
       }
 
@@ -154,7 +158,7 @@ export function createFullContextStrategyA(deps) {
         response.data,
         entries,
         config.maxEntries,
-        response.diagnostics,
+        diagWithAuxTokens,
         { enableSummary: Boolean(config.enableSummary) },
       );
     },

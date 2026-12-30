@@ -50,8 +50,10 @@ import {
   resolveFollowMainConnection,
 } from './hostAdapter.js';
 import {
+  ERROR_RAW_SNIPPET_MAX_CHARS,
   extractJsonPayload,
   extractTextAndFinishReason,
+  sanitizeDiagnosticText,
   sanitizeFinishReason,
 } from './parser.js';
 
@@ -62,6 +64,7 @@ export { extractJsonPayload as parseJsonFromModelText };
  * @typedef {Object} RequestDiagnostics
  * @property {string | null} finishReason
  * @property {string} rawPreview
+ * @property {string} [rawSnippet]
  * @property {string} provider
  * @property {string} model
  * @property {string} attemptInfo
@@ -1638,6 +1641,10 @@ async function executeSingleChannelProtocolAttempt(profile, payload, signal) {
         httpStatus: res.status,
         finishReason: null,
         rawPreview: '',
+        rawSnippet: sanitizeDiagnosticText(rawBodyText, {
+          maxChars: ERROR_RAW_SNIPPET_MAX_CHARS,
+          preserveNewlines: true,
+        }),
         resolvedModel: targetModel,
       };
     }
@@ -1926,6 +1933,7 @@ async function executeWithFailoverAndRetry(config, params) {
             lastDiagnostics = {
               finishReason: sanitizeFinishReason(attemptRes.finishReason),
               rawPreview: '',
+              ...(attemptRes.rawSnippet ? { rawSnippet: attemptRes.rawSnippet } : {}),
               provider: profile.provider,
               model: modelLabel,
               attemptInfo: traceSteps.join(' > '),
@@ -1981,6 +1989,10 @@ async function executeWithFailoverAndRetry(config, params) {
             lastDiagnostics = {
               finishReason: sanitizeFinishReason(attemptRes.finishReason),
               rawPreview: '',
+              rawSnippet: sanitizeDiagnosticText(attemptRes.text, {
+                maxChars: ERROR_RAW_SNIPPET_MAX_CHARS,
+                preserveNewlines: true,
+              }),
               provider: profile.provider,
               model: modelLabel,
               attemptInfo: traceSteps.join(' > '),

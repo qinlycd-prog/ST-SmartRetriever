@@ -71,11 +71,13 @@ export { MAX_SUMMARY_CHARS };
  * @typedef {Object} RetrievalDiagnostics
  * @property {string | null} [finishReason]
  * @property {string} [rawPreview]
+ * @property {string} [rawSnippet]
  * @property {string} [provider]
  * @property {string} [model]
  * @property {string} [attemptInfo]
  * @property {number | null} [httpStatus]
  * @property {number} [elapsedMs]
+ * @property {number} [auxInputTokens]
  */
 
 /**

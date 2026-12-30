@@ -783,6 +783,10 @@ export function createDefaultConfig() {
       enableSummary: false,
       systemPrompt: DEFAULT_SYSTEM_PROMPT_NO_SUMMARY,
     },
+    ui: {
+      showInlineCard: true,
+      showErrorToast: true,
+    },
     stage1Mock: {
       enabled: false,
       scenario: 'ok',
@@ -1339,6 +1343,12 @@ export function migrateAndNormalizeConfig(raw) {
       injectionMode,
       enableSummary,
       systemPrompt,
+    },
+    ui: {
+      showInlineCard:
+        typeof raw?.ui?.showInlineCard === 'boolean' ? raw.ui.showInlineCard : true,
+      showErrorToast:
+        typeof raw?.ui?.showErrorToast === 'boolean' ? raw.ui.showErrorToast : true,
     },
     stage1Mock: {
       enabled:
