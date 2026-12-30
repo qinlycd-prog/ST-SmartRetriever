@@ -877,22 +877,32 @@ function normalizeSendDateToken(msg) {
 }
 
 /**
- * 校验拦截器入参中的目标用户消息与 getContext().chat 中的候选消息是否对应同一轮次 (v1.5.1 P1-04)
+ * 校验拦截器入参中的目标轮次消息与 getContext().chat 中的候选消息是否对应同一条消息 (v1.5.1 P1-04 & v1.6.3 §2.2)
+ * - continue 续写允许末尾为助手或用户消息（双方角色须一致，严禁排除末尾 AI 前文）
+ * - normal / swipe / regenerate 严格要求双方均为可见用户消息
  * - 若双方均携带明确时间戳且相互冲突，立即保守拒绝（用例 36）
- * @param {any} rawUserMsg
- * @param {any} liveUserMsg
+ * @param {any} rawMsg
+ * @param {any} liveMsg
+ * @param {'normal' | 'swipe' | 'regenerate' | 'continue'} normalizedType
  * @returns {boolean}
  */
-function isSameUserTurnMessage(rawUserMsg, liveUserMsg) {
-  if (!isUserMessage(rawUserMsg) || !isUserMessage(liveUserMsg)) {
+function isSameTurnTailMessage(rawMsg, liveMsg, normalizedType) {
+  if (normalizedType === 'continue') {
+    const bothUser = isUserMessage(rawMsg) && isUserMessage(liveMsg);
+    const bothAssistant = isAssistantMessage(rawMsg) && isAssistantMessage(liveMsg);
+    if (!bothUser && !bothAssistant) {
+      return false;
+    }
+  } else if (!isUserMessage(rawMsg) || !isUserMessage(liveMsg)) {
     return false;
   }
-  if (rawUserMsg === liveUserMsg) {
+
+  if (rawMsg === liveMsg) {
     return true;
   }
 
-  const rawDate = normalizeSendDateToken(rawUserMsg);
-  const liveDate = normalizeSendDateToken(liveUserMsg);
+  const rawDate = normalizeSendDateToken(rawMsg);
+  const liveDate = normalizeSendDateToken(liveMsg);
   if (rawDate && liveDate) {
     if (rawDate !== liveDate) {
       return false;
@@ -900,16 +910,16 @@ function isSameUserTurnMessage(rawUserMsg, liveUserMsg) {
     return true;
   }
 
-  if (typeof rawUserMsg.mes === 'string' && typeof liveUserMsg.mes === 'string') {
-    const rawTrim = rawUserMsg.mes.trim();
-    const liveTrim = liveUserMsg.mes.trim();
+  if (typeof rawMsg.mes === 'string' && typeof liveMsg.mes === 'string') {
+    const rawTrim = rawMsg.mes.trim();
+    const liveTrim = liveMsg.mes.trim();
     if (!liveTrim) {
       return rawTrim === '';
     }
     if (rawTrim === liveTrim || rawTrim.includes(liveTrim)) {
       return true;
     }
-    const liveClean = extractCleanVisibleText(liveUserMsg);
+    const liveClean = extractCleanVisibleText(liveMsg);
     if (liveClean && rawTrim.includes(liveClean)) {
       return true;
     }
@@ -1053,7 +1063,7 @@ function computeActiveScopedDocsTokens(ctx, scopeCtx = getActiveDocumentScopeCon
 /**
  * 计算当前实时轮次依赖状态签名（本轮正文 + 参考历史 + 角色/标签/人设身份 + 账户与作用域绑定键及有效文档集合）
  * @param {any} ctx
- * @param {'normal' | 'swipe' | 'regenerate'} normalizedType
+ * @param {'normal' | 'swipe' | 'regenerate' | 'continue'} normalizedType
  * @param {number} historyFloors
  * @returns {string | null}
  */
@@ -1088,7 +1098,7 @@ export function computeLiveTurnDependencySignature(ctx, normalizedType, historyF
  * 检查当前实时 getContext().chat 是否仍停留在指定的 turnKey 轮次，并可核验输入/历史/身份未变更（用于多点复核）
  * @param {any} ctx
  * @param {string} expectedTurnKey
- * @param {'normal' | 'swipe' | 'regenerate'} normalizedType
+ * @param {'normal' | 'swipe' | 'regenerate' | 'continue'} normalizedType
  * @param {{ historyFloors?: number; expectedDependencySignature?: string }} [extraCheck]
  * @returns {boolean}
  */
@@ -1120,19 +1130,22 @@ export function verifyLiveTurnStillCurrent(ctx, expectedTurnKey, normalizedType,
 
 /**
  * 构建当前轮次稳定标识
- * @param {number} liveUserIdx
- * @param {any} liveUserMsg
+ * @param {number} liveTargetIdx
+ * @param {any} liveTargetMsg
  * @returns {string}
  */
-function buildTurnKey(liveUserIdx, liveUserMsg) {
-  const sendDate = liveUserMsg?.send_date ? String(liveUserMsg.send_date) : '';
-  return `floor:${liveUserIdx}|date:${sendDate}`;
+function buildTurnKey(liveTargetIdx, liveTargetMsg) {
+  const sendDate = liveTargetMsg?.send_date ? String(liveTargetMsg.send_date) : '';
+  return `floor:${liveTargetIdx}|date:${sendDate}`;
 }
 
 /**
- * 在 getContext().chat 中定位本轮目标用户消息下标（绝不越过更早轮次）
+ * 在 getContext().chat 中定位本轮目标消息下标（绝不越过更早轮次 v1.6.3 §2.2）
+ * - swipe / regenerate：若末尾存在 1 条待替换的 AI 回复，归一化排除该楼层，定位到其前的用户消息
+ * - continue：严禁排除末尾 AI 回复，保留当前末尾可见消息（AI 或用户）作为续写前文锚点
+ * - normal：要求末尾可见消息为用户消息
  * @param {ReadonlyArray<any>} liveChat
- * @param {'normal' | 'swipe' | 'regenerate'} normalizedType
+ * @param {'normal' | 'swipe' | 'regenerate' | 'continue'} normalizedType
  * @returns {number} 找不到返回 -1
  */
 function locateLiveTargetUserIndex(liveChat, normalizedType) {
@@ -1147,10 +1160,20 @@ function locateLiveTargetUserIndex(liveChat, normalizedType) {
     return -1;
   }
 
+  if (normalizedType === 'continue') {
+    if (isAssistantMessage(liveChat[idx]) || isUserMessage(liveChat[idx])) {
+      return idx;
+    }
+    return -1;
+  }
+
   if ((normalizedType === 'swipe' || normalizedType === 'regenerate') && isAssistantMessage(liveChat[idx])) {
     idx -= 1;
     while (idx >= 0 && isHiddenOrSystemMessage(liveChat[idx]) && !hasToolMarkers(liveChat[idx])) {
       idx -= 1;
+    }
+    if (idx >= 0 && hasToolMarkers(liveChat[idx])) {
+      return -1;
     }
   }
 
@@ -1162,7 +1185,7 @@ function locateLiveTargetUserIndex(liveChat, normalizedType) {
 }
 
 /**
- * 检验拦截器入参并提取本轮干净检索上下文 (§3.1 & §4.2)
+ * 检验拦截器入参并提取本轮干净检索上下文 (§3.1, §4.2 & v1.6.3 §2.2)
  *
  * @param {any[]} rawChat 拦截器未经清洗的入参 chat
  * @param {string | undefined} type 拦截器入参生成类型
@@ -1171,7 +1194,7 @@ function locateLiveTargetUserIndex(liveChat, normalizedType) {
  * @returns {(
  *   | {
  *       allowed: true;
- *       normalizedType: 'normal' | 'swipe' | 'regenerate';
+ *       normalizedType: 'normal' | 'swipe' | 'regenerate' | 'continue';
  *       turnKey: string;
  *       liveUserIndex: number;
  *       retrievalContext: import('./strategies/baseStrategy.js').RetrievalContext;
@@ -1189,12 +1212,25 @@ export function inspectAndExtractTurn(rawChat, type, ctx, historyFloors = 3) {
   }
 
   const rawType = typeof type === 'string' ? type.trim().toLowerCase() : '';
-  if (rawType !== '' && rawType !== 'normal' && rawType !== 'swipe' && rawType !== 'regenerate') {
+  if (
+    rawType !== '' &&
+    rawType !== 'normal' &&
+    rawType !== 'swipe' &&
+    rawType !== 'regenerate' &&
+    rawType !== 'regen' &&
+    rawType !== 'continue'
+  ) {
     return { allowed: false, reason: `skip_type_${rawType}` };
   }
-  /** @type {'normal' | 'swipe' | 'regenerate'} */
+  /** @type {'normal' | 'swipe' | 'regenerate' | 'continue'} */
   const normalizedType =
-    rawType === 'swipe' ? 'swipe' : rawType === 'regenerate' ? 'regenerate' : 'normal';
+    rawType === 'swipe'
+      ? 'swipe'
+      : rawType === 'regenerate' || rawType === 'regen'
+        ? 'regenerate'
+        : rawType === 'continue'
+          ? 'continue'
+          : 'normal';
 
   if (!Array.isArray(rawChat) || rawChat.length === 0) {
     return { allowed: false, reason: 'empty_chat' };
@@ -1216,30 +1252,52 @@ export function inspectAndExtractTurn(rawChat, type, ctx, historyFloors = 3) {
   if (!Array.isArray(liveChat) || liveChat.length === 0) {
     return { allowed: false, reason: 'live_chat_unavailable' };
   }
-  if (normalizedType === 'normal' && hasToolMarkers(liveChat[liveChat.length - 1])) {
+  if (
+    (normalizedType === 'normal' || normalizedType === 'continue') &&
+    hasToolMarkers(liveChat[liveChat.length - 1])
+  ) {
     return { allowed: false, reason: 'tool_continuation' };
   }
 
-  // 2. 在入参 rawChat 尾部定位本轮用户消息（严禁盲目 pop 末条！）
+  // 2. 在入参 rawChat 尾部定位本轮目标消息 (v1.6.3 §2.2)：
+  // - swipe / regenerate：若末尾仍挂着 1 条待替换的旧 AI 回复，归一化排除该单条 AI 楼层，使首次生成与重生成/Swipe 命中同一用户锚点
+  // - continue：末尾 AI 消息属于已有前文，严禁排除
   let rawIdx = rawChat.length - 1;
   while (rawIdx >= 0 && isHiddenOrSystemMessage(rawChat[rawIdx])) {
     rawIdx -= 1;
+  }
+  if (
+    rawIdx >= 0 &&
+    (normalizedType === 'swipe' || normalizedType === 'regenerate') &&
+    isAssistantMessage(rawChat[rawIdx])
+  ) {
+    rawIdx -= 1;
+    while (rawIdx >= 0 && isHiddenOrSystemMessage(rawChat[rawIdx]) && !hasToolMarkers(rawChat[rawIdx])) {
+      rawIdx -= 1;
+    }
+    if (rawIdx >= 0 && hasToolMarkers(rawChat[rawIdx])) {
+      return { allowed: false, reason: 'tool_continuation' };
+    }
   }
   if (rawIdx < 0) {
     return { allowed: false, reason: 'no_visible_message' };
   }
   const rawTailMsg = rawChat[rawIdx];
-  if (!isUserMessage(rawTailMsg)) {
+  if (normalizedType === 'continue') {
+    if (!isAssistantMessage(rawTailMsg) && !isUserMessage(rawTailMsg)) {
+      return { allowed: false, reason: 'no_active_continue_turn' };
+    }
+  } else if (!isUserMessage(rawTailMsg)) {
     return { allowed: false, reason: 'no_active_user_turn' };
   }
 
-  // 3. 在 getContext().chat 快照中定位并交叉核验本轮用户消息，提取未拼接附件/推理块的干净正文
+  // 3. 在 getContext().chat 快照中定位并交叉核验本轮目标消息，提取未拼接附件/推理块的干净正文
   const liveUserIdx = locateLiveTargetUserIndex(liveChat, normalizedType);
   if (liveUserIdx < 0) {
     return { allowed: false, reason: 'live_user_turn_not_found' };
   }
   const liveUserMsg = liveChat[liveUserIdx];
-  if (!isSameUserTurnMessage(rawTailMsg, liveUserMsg)) {
+  if (!isSameTurnTailMessage(rawTailMsg, liveUserMsg, normalizedType)) {
     return { allowed: false, reason: 'unverified_clean_input' };
   }
 
@@ -1248,7 +1306,7 @@ export function inspectAndExtractTurn(rawChat, type, ctx, historyFloors = 3) {
     return { allowed: false, reason: 'empty_or_unverified_user_input' };
   }
 
-  // 4. 向前提取最多 N 条合格干净历史（排除隐藏消息、推理块、附件拼接、工具消息；最新用户输入仅发送一次）
+  // 4. 向前提取最多 N 条合格干净历史（排除隐藏消息、推理块、附件拼接、工具消息；最新目标消息仅发送一次）
   const maxHistory = Math.max(0, Math.min(50, Number(historyFloors) || 0));
   /** @type {import('./strategies/baseStrategy.js').RetrievalMessage[]} */
   const collectedReverse = [];

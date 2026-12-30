@@ -76,6 +76,7 @@ import {
   bindFlowLifecycleHandlers,
   clearMemoryDebugPreview,
   executeGenerateInterceptor,
+  getDebugStateSnapshot,
   recordTestConnectionDiagnostic,
   subscribeDebugState,
 } from './modules/flowController.js';
@@ -1151,6 +1152,62 @@ function syncFormFromConfig() {
   }
 
   renderMarkdownDocsListUI();
+
+  const liveDbg = getDebugStateSnapshot();
+  if (liveDbg.status === 'idle') {
+    renderSanitizedDebugPanel(liveDbg);
+  }
+}
+
+/**
+ * 按 5 态 summaryStatus 格式化调试面板「浓缩摘要预览」纯文本 (v1.6.3 §2.1)
+ * @param {ReturnType<import('./modules/flowController.js').getDebugStateSnapshot>} state
+ * @param {boolean} enableSummaryConfig
+ * @returns {string}
+ */
+function formatSummaryPreviewText(state, enableSummaryConfig) {
+  const preview = typeof state.summaryPreview === 'string' ? state.summaryPreview.trim() : '';
+  const status = state.summaryStatus;
+  if (status === 'disabled') {
+    return '(浓缩摘要未开启，可在设置中手动启用)';
+  }
+  if (status === 'empty_from_model') {
+    return '(已开启浓缩摘要，但辅助 AI 本轮未返回内容)';
+  }
+  if (status === 'injected') {
+    return preview ? `[已注入主提示]\n${preview}` : '[已注入主提示]';
+  }
+  if (status === 'preview_only_budget') {
+    return preview
+      ? `[仅预览 · 预算优先保留原文，未注入主提示]\n${preview}`
+      : '[仅预览 · 预算优先保留原文，未注入主提示]';
+  }
+  if (status === 'preview_only_empty_hit') {
+    return preview
+      ? `[仅预览 · 本轮空命中，未注入主提示]\n${preview}`
+      : '[仅预览 · 本轮空命中，未注入主提示]';
+  }
+  if (preview) {
+    return preview;
+  }
+  return enableSummaryConfig
+    ? '(已开启浓缩摘要，待本轮检索生成预览)'
+    : '(浓缩摘要未开启，可在设置中手动启用)';
+}
+
+/**
+ * 格式化脱敏时序日志中的紧凑摘要状态标记 (v1.6.3 §2.1)
+ * @param {string | undefined} summaryStatus
+ * @returns {string}
+ */
+function formatSummaryLogTag(summaryStatus) {
+  if (summaryStatus === 'injected') return ' [摘要:已注入]';
+  if (summaryStatus === 'preview_only_budget' || summaryStatus === 'preview_only_empty_hit') {
+    return ' [摘要:仅预览]';
+  }
+  if (summaryStatus === 'disabled') return ' [摘要:关]';
+  if (summaryStatus === 'empty_from_model') return ' [摘要:空]';
+  return '';
 }
 
 /**
@@ -1246,7 +1303,8 @@ function renderSanitizedDebugPanel(state) {
     }
   }
 
-  setText('st_sr_dbg_summary', state.summaryPreview || '（暂无本轮浓缩摘要）');
+  const enableSummaryConfig = Boolean(getConfig(getHostContext).retrieval?.enableSummary);
+  setText('st_sr_dbg_summary', formatSummaryPreviewText(state, enableSummaryConfig));
 
   const logsList = queryPanelEl('st_sr_dbg_logs');
   if (logsList) {
@@ -1276,7 +1334,8 @@ function renderSanitizedDebugPanel(state) {
           item.budgetSkippedCount && item.budgetSkippedCount > 0
             ? ` [超预算:${item.budgetSkippedCount}]`
             : '';
-        li.textContent = `[${item.timestamp}] #${item.seq} | ${item.status} | ${item.reason}${modePart}${provPart}${codePart}${finishPart}${attemptPart}${filterPart}${dedupPart}${budgetSkipPart} | ${item.elapsedMs ?? item.latencyMs}ms`;
+        const summaryTag = formatSummaryLogTag(item.summaryStatus);
+        li.textContent = `[${item.timestamp}] #${item.seq} | ${item.status} | ${item.reason}${modePart}${provPart}${codePart}${finishPart}${attemptPart}${filterPart}${dedupPart}${budgetSkipPart}${summaryTag} | ${item.elapsedMs ?? item.latencyMs}ms`;
         logsList.appendChild(li);
       }
     }

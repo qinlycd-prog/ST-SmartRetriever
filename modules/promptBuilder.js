@@ -141,7 +141,11 @@ function hasDifferentSource(seenSources, currentSource) {
 }
 
 /**
- * 本地回表并按主注入预算与双轨注入模式拼装最终提示词 (§4.4, §4.6, v1.6.1 §2.2/§2.3 & v1.6.2 §2.2)
+ * @typedef {'injected' | 'preview_only_budget' | 'preview_only_empty_hit' | 'disabled' | 'empty_from_model'} SummaryStatus
+ */
+
+/**
+ * 本地回表并按主注入预算与双轨注入模式拼装最终提示词 (§4.4, §4.6, v1.6.1 §2.2/§2.3, v1.6.2 §2.2 & v1.6.3 §2.1)
  *
  * @param {{
  *   summary: string;
@@ -168,6 +172,8 @@ function hasDifferentSource(seenSources, currentSource) {
  *   duplicateMergedCount: number;
  *   droppedByBudgetCount: number;
  *   summaryIncluded: boolean;
+ *   summaryStatus: SummaryStatus;
+ *   summaryPreview: string;
  *   estimatedTokens: number;
  *   notes: ReadonlyArray<string>;
  * }}
@@ -176,6 +182,8 @@ export function buildRetrievedContextPrompt(params) {
   const budget = Math.max(1, Number(params.mainInjectBudget) || 3000);
   const injectionMode = params.injectionMode === 'native_trigger' ? 'native_trigger' : 'cache_first';
   const enableSummary = Boolean(params.enableSummary);
+  const rawSummary =
+    enableSummary && typeof params.summary === 'string' ? params.summary.trim() : '';
   const hostSupportsNone = params.hostSupportsNone !== false;
   const maxTriggerKeys = Math.max(
     1,
@@ -268,8 +276,15 @@ export function buildRetrievedContextPrompt(params) {
     });
   }
 
-  // P1-06：若无任何有效回表命中的词条，禁止仅凭摘要注入
+  // P1-06 & v1.6.3 §2.1：若无任何有效回表命中的词条，禁止仅凭摘要注入主提示；
+  // 但开启摘要且模型返回了非空摘要时，保留用于调试面板仅预览展示 (preview_only_empty_hit)
   if (nativeTriggeredCount === 0 && directEntries.length === 0) {
+    /** @type {SummaryStatus} */
+    const emptySummaryStatus = !enableSummary
+      ? 'disabled'
+      : rawSummary
+        ? 'preview_only_empty_hit'
+        : 'empty_from_model';
     return {
       status: 'empty',
       prompt: '',
@@ -283,6 +298,8 @@ export function buildRetrievedContextPrompt(params) {
       duplicateMergedCount: 0,
       droppedByBudgetCount: 0,
       summaryIncluded: false,
+      summaryStatus: emptySummaryStatus,
+      summaryPreview: rawSummary,
       estimatedTokens: 0,
       notes: Object.freeze(notes),
     };
@@ -353,10 +370,16 @@ export function buildRetrievedContextPrompt(params) {
     }
   }
 
-  // 若全部直注原文均超出预算且无原生触发词，直接返回 budget_skipped（绝不单独注入摘要）
+  // 若全部直注原文均超出预算且无原生触发词，直接返回 budget_skipped（绝不单独注入摘要；但保留调试面板预览）
   if (hadDirectEntries && keptDirectEntries.length === 0) {
     notes.push('all_entries_dropped_by_budget');
     if (!triggerPrompt) {
+      /** @type {SummaryStatus} */
+      const budgetSummaryStatus = !enableSummary
+        ? 'disabled'
+        : rawSummary
+          ? 'preview_only_budget'
+          : 'empty_from_model';
       return {
         status: 'budget_skipped',
         prompt: '',
@@ -371,22 +394,24 @@ export function buildRetrievedContextPrompt(params) {
         duplicateMergedCount,
         droppedByBudgetCount,
         summaryIncluded: false,
+        summaryStatus: budgetSummaryStatus,
+        summaryPreview: rawSummary,
         estimatedTokens: 0,
         notes: Object.freeze(notes),
       };
     }
   }
 
-  // 3. 摘要仅在显式开启、存在完整保留原文、未裁剪证据且不挤出任何原文的剩余预算内注入
+  // 3. 摘要仅在显式开启、存在完整保留原文、未裁剪证据且不挤出任何原文的剩余预算内注入主提示；
+  // 预算紧张未注入时仍保留 summaryPreview 供调试面板预览 (v1.6.3 §2.1)
   let activeSummary = '';
   if (
     enableSummary &&
     keptDirectEntries.length > 0 &&
     droppedByBudgetCount === 0 &&
-    typeof params.summary === 'string' &&
-    params.summary.trim()
+    rawSummary
   ) {
-    const sumGuard = guardClosingTagBreakout(params.summary.trim());
+    const sumGuard = guardClosingTagBreakout(rawSummary);
     if (sumGuard.escaped) {
       notes.push('escaped_closing_tag_in_summary');
     }
@@ -396,12 +421,7 @@ export function buildRetrievedContextPrompt(params) {
     } else {
       notes.push('summary_rejected_over_remaining_budget');
     }
-  } else if (
-    enableSummary &&
-    droppedByBudgetCount > 0 &&
-    typeof params.summary === 'string' &&
-    params.summary.trim()
-  ) {
+  } else if (enableSummary && droppedByBudgetCount > 0 && rawSummary) {
     notes.push('summary_dropped_due_to_trimmed_evidence');
   }
 
@@ -411,6 +431,12 @@ export function buildRetrievedContextPrompt(params) {
       : '';
 
   if (!finalPrompt && !triggerPrompt) {
+    /** @type {SummaryStatus} */
+    const budgetSummaryStatus = !enableSummary
+      ? 'disabled'
+      : rawSummary
+        ? 'preview_only_budget'
+        : 'empty_from_model';
     return {
       status: 'budget_skipped',
       prompt: '',
@@ -425,6 +451,8 @@ export function buildRetrievedContextPrompt(params) {
       duplicateMergedCount,
       droppedByBudgetCount,
       summaryIncluded: false,
+      summaryStatus: budgetSummaryStatus,
+      summaryPreview: rawSummary,
       estimatedTokens: 0,
       notes: Object.freeze(notes),
     };
@@ -443,6 +471,15 @@ export function buildRetrievedContextPrompt(params) {
       : injectionMode === 'native_trigger' && nativeFallbackCount > 0
         ? 'fallback_only'
         : 'none';
+  const summaryIncluded = Boolean(activeSummary && finalPrompt);
+  /** @type {SummaryStatus} */
+  const summaryStatus = !enableSummary
+    ? 'disabled'
+    : !rawSummary
+      ? 'empty_from_model'
+      : summaryIncluded
+        ? 'injected'
+        : 'preview_only_budget';
 
   return {
     status: 'ok',
@@ -456,7 +493,9 @@ export function buildRetrievedContextPrompt(params) {
     includedCount: nativeTriggeredCount + keptDirectEntries.length,
     duplicateMergedCount,
     droppedByBudgetCount,
-    summaryIncluded: Boolean(activeSummary && finalPrompt),
+    summaryIncluded,
+    summaryStatus,
+    summaryPreview: rawSummary,
     estimatedTokens,
     notes: Object.freeze(notes),
   };

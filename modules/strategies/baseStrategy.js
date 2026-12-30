@@ -89,6 +89,7 @@ export { MAX_SUMMARY_CHARS };
  *     }
  *   | {
  *       status: 'empty';
+ *       summary?: string;
  *       warnings?: ReadonlyArray<string>;
  *       diagnostics?: RetrievalDiagnostics;
  *     }
@@ -123,10 +124,48 @@ export function countUnicodeChars(text) {
 }
 
 /**
- * 对辅助模型返回的 JSON 对象做本地严格校验 (v1.5.1 P1-06 & v1.6.1 §2.3)
- * - top_ids 缺失、非数组、为空或无任何有效短 ID 时直接返回 { status: 'empty' }，严禁仅凭摘要注入（用例 15–17）
+ * 校验并提取辅助模型返回的浓缩摘要（仅在 enableSummary === true 时调用）
+ * - 超 400 Unicode 码点或存在未知短 ID 幻觉时整体舍弃摘要并记录 warning
+ *
+ * @param {any} rawJson
+ * @param {boolean} hasUnknownId
+ * @param {string[]} warnings
+ * @returns {string}
+ */
+function extractValidatedSummary(rawJson, hasUnknownId, warnings) {
+  let summary =
+    typeof rawJson.summary === 'string'
+      ? rawJson.summary.trim()
+      : rawJson.summary !== null && rawJson.summary !== undefined
+        ? String(rawJson.summary).trim()
+        : '';
+
+  const summaryLen =
+    typeof rawJson.summaryCharLength === 'number' && Number.isFinite(rawJson.summaryCharLength)
+      ? Math.max(rawJson.summaryCharLength, countUnicodeChars(summary))
+      : countUnicodeChars(summary);
+
+  // 严格按 Unicode 码点区分 400 与 401：超 400 码点整体舍弃摘要（用例 18）
+  if (summary && summaryLen > MAX_SUMMARY_CHARS) {
+    summary = '';
+    warnings.push('summary_dropped_over_400_chars');
+  }
+
+  // 包含未知 ID 时整体舍弃摘要防幻觉（用例 19）
+  if (hasUnknownId) {
+    warnings.push('summary_dropped_unknown_id');
+    summary = '';
+  }
+
+  return summary;
+}
+
+/**
+ * 对辅助模型返回的 JSON 对象做本地严格校验 (v1.5.1 P1-06, v1.6.1 §2.3 & v1.6.3 §2.1)
+ * - top_ids 缺失、非数组、为空或无任何有效短 ID 时直接返回 { status: 'empty' }，严禁仅凭摘要注入主提示（用例 15–17）
  * - enableSummary !== true 时本地强制丢弃一切返回摘要（即使自定义提示词或模型仍返回 summary）
  * - enableSummary === true 时：
+ *   - 即使 top_ids 为空数组 []（合法空命中），若模型返回了合法长度内的非空 summary，仍保留于 result.summary 供调试面板仅预览展示（绝不注入主提示）
  *   - summary 超过 400 Unicode 码点（严格区分 400 与 401）整体舍弃摘要，保留合法原文（用例 18）
  *   - top_ids 包含快照外未知短 ID 时整体舍弃摘要防幻觉，保留合法原文（用例 19）
  *
@@ -148,11 +187,29 @@ export function validateAndMapModelSelection(
     return { status: 'error', reason: 'invalid_json_shape', diagnostics };
   }
 
-  // top_ids 必须为真实数组且非空；缺失或非数组直接返回 empty（禁止仅凭摘要注入）
-  if (!Array.isArray(rawJson.top_ids) || rawJson.top_ids.length === 0) {
+  const enableSummary = Boolean(options?.enableSummary);
+
+  // top_ids 缺失或非数组直接返回 empty（不信任异常形态下的 summary）
+  if (!Array.isArray(rawJson.top_ids)) {
     return {
       status: 'empty',
+      summary: '',
       warnings: Object.freeze(['no_valid_top_ids']),
+      diagnostics,
+    };
+  }
+
+  // top_ids 为合法空数组 []：仍保持 status='empty'（绝不注入主提示），但开启摘要时保留合法 summary 供调试面板仅预览
+  if (rawJson.top_ids.length === 0) {
+    /** @type {string[]} */
+    const emptyWarnings = ['no_valid_top_ids'];
+    const previewSummary = enableSummary
+      ? extractValidatedSummary(rawJson, false, emptyWarnings)
+      : '';
+    return {
+      status: 'empty',
+      summary: previewSummary,
+      warnings: Object.freeze(emptyWarnings),
       diagnostics,
     };
   }
@@ -194,43 +251,22 @@ export function validateAndMapModelSelection(
     }
   }
 
-  // 若无任何合法命中的有效原文词条，一律返回 empty（绝不仅凭摘要注入）
+  // 若无任何合法命中的有效原文词条，一律返回 empty（绝不仅凭摘要注入主提示）
   if (ranked.length === 0) {
-    if (hasUnknownId) {
+    const previewSummary = enableSummary
+      ? extractValidatedSummary(rawJson, hasUnknownId, warnings)
+      : '';
+    if (!enableSummary && hasUnknownId) {
       warnings.push('summary_dropped_unknown_id');
     }
     return warnings.length > 0
-      ? { status: 'empty', warnings: Object.freeze(warnings), diagnostics }
-      : { status: 'empty', diagnostics };
+      ? { status: 'empty', summary: previewSummary, warnings: Object.freeze(warnings), diagnostics }
+      : { status: 'empty', summary: previewSummary, diagnostics };
   }
 
-  const enableSummary = Boolean(options?.enableSummary);
   let summary = '';
-
   if (enableSummary) {
-    summary =
-      typeof rawJson.summary === 'string'
-        ? rawJson.summary.trim()
-        : rawJson.summary !== null && rawJson.summary !== undefined
-          ? String(rawJson.summary).trim()
-          : '';
-
-    const summaryLen =
-      typeof rawJson.summaryCharLength === 'number' && Number.isFinite(rawJson.summaryCharLength)
-        ? Math.max(rawJson.summaryCharLength, countUnicodeChars(summary))
-        : countUnicodeChars(summary);
-
-    // 严格按 Unicode 码点区分 400 与 401：超 400 码点整体舍弃摘要，保留合法原文（用例 18）
-    if (summary && summaryLen > MAX_SUMMARY_CHARS) {
-      summary = '';
-      warnings.push('summary_dropped_over_400_chars');
-    }
-
-    // 包含未知 ID 时整体舍弃摘要防幻觉，保留合法原文（用例 19）
-    if (hasUnknownId) {
-      warnings.push('summary_dropped_unknown_id');
-      summary = '';
-    }
+    summary = extractValidatedSummary(rawJson, hasUnknownId, warnings);
   } else if (hasUnknownId) {
     warnings.push('unknown_id_ignored');
   }

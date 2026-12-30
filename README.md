@@ -1,8 +1,20 @@
-# ST-SmartRetriever (v1.6.2)
+# ST-SmartRetriever (v1.6.3)
 
 轻量、零构建、严防串台的 **TauriTavern / SillyTavern** 智能设定检索前端扩展（纯原生 ES Module JS + HTML + CSS）。
 
 在主模型生成回复前，通过独立的**辅助模型接口（Auxiliary API）**（或**跟随酒馆主 API 的同源显式主通道**）对近期干净对话上下文与外挂设定库（世界书 + 独立 Markdown/TXT 文档）进行轻量目录路由或全文筛选，并按默认 `cache_first` 策略以 `IN_CHAT @ Depth 1 (scan = false)` 注入主提示词末尾，最大化保留主模型前缀缓存（Prompt Cache）并精准召回长线设定。
+
+---
+
+## v1.6.3 体验热修（浓缩摘要预览解耦 & 重新生成缓存复用）
+
+1. **浓缩摘要调试预览与主提示注入解耦（P0）**：
+   - 主提示词仍严格遵守「证据优先」原则：预算紧张时优先保留完整原文、空命中时绝不单独注入摘要、默认关闭浓缩摘要时仅请求 `top_ids` 并忽略多余摘要。
+   - 当用户手动开启浓缩摘要且辅助 AI 返回有效摘要时，即使因主注入预算紧张或本轮空命中未注入主提示，也会完整保留并展示在调试面板「浓缩摘要预览」中。
+   - 新增 5 态 `summaryStatus`（`injected` / `preview_only_budget` / `preview_only_empty_hit` / `disabled` / `empty_from_model`），调试预览清晰区分状态前缀，脱敏时序日志补充紧凑标记（`[摘要:已注入]` / `[摘要:仅预览]` / `[摘要:关]` / `[摘要:空]`），移动端长摘要自动换行零横向溢出。
+2. **Regenerate / Swipe 复用本轮检索缓存（P0）**：
+   - 在 `regenerate` 与 `swipe` 触发时，对 `rawChat` 与实时 `ctx.chat` 末尾可能存在的单条待替换 AI 回复统一归一化排除，确保首次生成与原样重生成/右滑 Swipe 计算出一致的轮次锚点与缓存指纹；`continue` 续写严禁排除末尾 AI 前文且不误复用旧缓存。
+   - 一轮生成结束后释放宿主提示键不再误清检索缓存；检索缓存支持 15 分钟 TTL（容量 8 条 LRU），命中缓存时 0 辅助请求毫秒级复用命中词条与摘要状态并标注 `cache_hit (regenerate)` / `cache_hit (swipe)`，同时在编辑用户消息、修改依赖世界书/文档或切聊/改配置时精准失效。
 
 ---
 

@@ -1336,7 +1336,7 @@ function evaluateSillyTavernStructuredRules(rules, identities) {
  *
  * @param {Record<string, any>} entry
  * @param {{
- *   normalizedType: 'normal' | 'swipe' | 'regenerate';
+ *   normalizedType: 'normal' | 'swipe' | 'regenerate' | 'continue';
  *   identities: ReturnType<typeof getActiveFilterIdentities>;
  * }} filterCtx
  * @returns {{ allowed: boolean; restrictedSkip: boolean }}

@@ -54,6 +54,8 @@ import { createFuzzySearchStrategyB } from './strategies/fuzzySearchB.js';
 import { createVectorHybridStrategyC } from './strategies/vectorHybridC.js';
 
 const MAX_DEBUG_HISTORY = 12;
+const RETRIEVAL_CACHE_TTL_MS = 15 * 60 * 1000; // 15 分钟 TTL（不低于 10 分钟，单会话短时阅读后重生成可稳定复用）
+const MAX_RETRIEVAL_CACHE_ENTRIES = 8;
 
 let currentGenSeq = 0;
 /** @type {AbortController | null} */
@@ -72,7 +74,7 @@ let activeTaskGuard = null;
  *   chatId: string;
  *   turnKey: string;
  *   chatLengthAtInject: number;
- *   normalizedType: 'normal' | 'swipe' | 'regenerate';
+ *   normalizedType: 'normal' | 'swipe' | 'regenerate' | 'continue';
  *   dependentBooks: ReadonlySet<string>;
  *   consumed: boolean;
  * } | null}
@@ -85,9 +87,9 @@ let hostEventsBound = false;
 const lifecycleUnsubscribers = [];
 
 /**
- * 内存级检索结果缓存（含 P2-11 & v1.6.1 §2.4/§2.5 真实候选书依赖与 follow_main 路由签名）
- * @type {{
+ * @typedef {{
  *   cacheKey: string;
+ *   cachedAt: number;
  *   status: 'ok' | 'empty';
  *   summary: string;
  *   ranked: ReadonlyArray<{ sourceKey: string; version: string }>;
@@ -97,9 +99,76 @@ const lifecycleUnsubscribers = [];
  *   succeededFollowMainRouteSig: string;
  *   usedBackup: boolean;
  *   dependentBooks: ReadonlySet<string>;
- * } | null}
+ * }} CachedRetrievalEntry
  */
-let retrievalCache = null;
+
+/**
+ * 内存级检索结果缓存（含 15 分钟 TTL、容量上限 8 条、真实候选书依赖与 follow_main 路由签名 v1.6.3 §2.2）
+ * @type {Map<string, CachedRetrievalEntry>}
+ */
+const retrievalCacheMap = new Map();
+
+/**
+ * @param {string} cacheKey
+ * @returns {CachedRetrievalEntry | null}
+ */
+function getValidCachedRetrieval(cacheKey) {
+  const entry = retrievalCacheMap.get(cacheKey);
+  if (!entry) return null;
+  if (Date.now() - entry.cachedAt > RETRIEVAL_CACHE_TTL_MS) {
+    retrievalCacheMap.delete(cacheKey);
+    return null;
+  }
+  // 刷新 LRU 顺序
+  retrievalCacheMap.delete(cacheKey);
+  retrievalCacheMap.set(cacheKey, entry);
+  return entry;
+}
+
+/**
+ * @param {CachedRetrievalEntry} entry
+ */
+function setCachedRetrieval(entry) {
+  retrievalCacheMap.delete(entry.cacheKey);
+  retrievalCacheMap.set(entry.cacheKey, entry);
+  while (retrievalCacheMap.size > MAX_RETRIEVAL_CACHE_ENTRIES) {
+    const oldestKey = retrievalCacheMap.keys().next().value;
+    if (oldestKey === undefined) break;
+    retrievalCacheMap.delete(oldestKey);
+  }
+}
+
+/**
+ * @param {string} bookName
+ * @returns {boolean}
+ */
+function hasCachedDependentBook(bookName) {
+  for (const entry of retrievalCacheMap.values()) {
+    if (!bookName || entry.dependentBooks.has(bookName)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * @param {string} bookName
+ */
+function deleteCachedEntriesByBook(bookName) {
+  if (!bookName) {
+    retrievalCacheMap.clear();
+    return;
+  }
+  for (const [key, entry] of retrievalCacheMap.entries()) {
+    if (entry.dependentBooks.has(bookName)) {
+      retrievalCacheMap.delete(key);
+    }
+  }
+}
+
+function clearAllRetrievalCache() {
+  retrievalCacheMap.clear();
+}
 
 /**
  * 仅存内存的脱敏调试状态（绝不包含密钥、私钥、Token 或模型原始未受信任正文片段）
@@ -136,6 +205,7 @@ function createInitialDebugState() {
     duplicateMergedCount: 0,
     budgetSkippedCount: 0,
     matchedTitles: /** @type {ReadonlyArray<string>} */ (Object.freeze([])),
+    summaryStatus: /** @type {'idle' | import('./promptBuilder.js').SummaryStatus} */ ('idle'),
     summaryPreview: '',
     promptKeyActive: false,
     totalAuxRequests: 0,
@@ -334,6 +404,7 @@ function writeHostDualPromptsSync(payload) {
  *   duplicateMergedCount?: number;
  *   budgetSkippedCount?: number;
  *   matchedTitles?: ReadonlyArray<string>;
+ *   summaryStatus?: 'idle' | import('./promptBuilder.js').SummaryStatus;
  *   summaryPreview?: string;
  * }} update
  */
@@ -365,6 +436,15 @@ function commitSanitizedDebugStateSync(update) {
       : 'none';
   const nativeFallbackCount = Math.max(0, Number(update.nativeFallbackCount ?? 0) || 0);
   const elapsedMs = Math.max(0, Math.round(update.latencyMs));
+  /** @type {'idle' | import('./promptBuilder.js').SummaryStatus} */
+  const summaryStatus =
+    update.summaryStatus === 'injected' ||
+    update.summaryStatus === 'preview_only_budget' ||
+    update.summaryStatus === 'preview_only_empty_hit' ||
+    update.summaryStatus === 'disabled' ||
+    update.summaryStatus === 'empty_from_model'
+      ? update.summaryStatus
+      : 'idle';
 
   const logEntry = Object.freeze({
     seq: update.seq,
@@ -386,6 +466,7 @@ function commitSanitizedDebugStateSync(update) {
     skippedRestrictedCount: skippedRestricted,
     duplicateMergedCount: duplicateMerged,
     budgetSkippedCount: budgetSkipped,
+    summaryStatus,
     latencyMs: elapsedMs,
     elapsedMs,
     timestamp: `${hh}:${mm}:${ss}`,
@@ -419,6 +500,7 @@ function commitSanitizedDebugStateSync(update) {
     duplicateMergedCount: duplicateMerged,
     budgetSkippedCount: budgetSkipped,
     matchedTitles: Object.freeze([...(update.matchedTitles || [])]),
+    summaryStatus,
     summaryPreview: typeof update.summaryPreview === 'string' ? update.summaryPreview : '',
     recentLogs: nextLogs,
   };
@@ -479,6 +561,7 @@ export function clearMemoryDebugPreview(options = {}) {
     duplicateMergedCount: 0,
     budgetSkippedCount: 0,
     matchedTitles: Object.freeze([]),
+    summaryStatus: 'idle',
     summaryPreview: '',
     recentLogs: options.resetLogs ? Object.freeze([]) : memoryDebugState.recentLogs,
   };
@@ -515,7 +598,7 @@ export function invalidateAllInFlightAndClearKey(reason, opts = {}) {
   clearAllHostPromptKeysSync();
 
   if (opts.clearCache) {
-    retrievalCache = null;
+    clearAllRetrievalCache();
   }
   if (opts.clearPreview) {
     memoryDebugState = {
@@ -542,6 +625,7 @@ export function invalidateAllInFlightAndClearKey(reason, opts = {}) {
       duplicateMergedCount: 0,
       budgetSkippedCount: 0,
       matchedTitles: Object.freeze([]),
+      summaryStatus: 'idle',
       summaryPreview: '',
       promptKeyActive: false,
       recentLogs: Object.freeze([]),
@@ -551,7 +635,7 @@ export function invalidateAllInFlightAndClearKey(reason, opts = {}) {
 }
 
 /**
- * 宿主完成本次真实生成的提示词组装或结束后，立即释放本扩展占用的全部提示键（双键同清）
+ * 宿主完成本次真实生成的提示词组装或结束后，立即释放本扩展占用的全部提示键（双键同清；绝不误清检索结果缓存）
  * @param {string} _triggerEvent
  */
 export function releaseConsumedPromptKey(_triggerEvent) {
@@ -599,7 +683,7 @@ function payloadConsumedDirectPrompt(payload, injection) {
  * @property {string} chatId
  * @property {string} characterKey
  * @property {string} turnKey
- * @property {'normal' | 'swipe' | 'regenerate'} normalizedType
+ * @property {'normal' | 'swipe' | 'regenerate' | 'continue'} normalizedType
  * @property {number} historyFloors
  * @property {string} dependencySignature
  * @property {number} configVersion
@@ -710,7 +794,7 @@ function buildRetrievalCacheKey(input) {
 /**
  * 核验上轮成功渠道路由（尤其是备用渠道或 follow_main 实际路由）是否依然一致 (P2-11 & v1.6.1 §2.5)
  * @param {Record<string, any>} configSnapshot
- * @param {NonNullable<typeof retrievalCache>} cached
+ * @param {CachedRetrievalEntry} cached
  * @param {string} accountHandle
  * @param {any} liveCtx
  * @returns {boolean}
@@ -819,15 +903,16 @@ export function bindFlowLifecycleHandlers() {
     lifecycleUnsubscribers.push(unsubCfg);
 
     const unsubData = subscribeDataInvalidation((ev) => {
-      if (ev.sourceKeyPrefix && ev.sourceKeyPrefix.startsWith('lb:') && retrievalCache) {
+      if (ev.sourceKeyPrefix && ev.sourceKeyPrefix.startsWith('lb:') && retrievalCacheMap.size > 0) {
         const bookKey = ev.sourceKeyPrefix.slice(3).replace(/:$/, '');
-        if (bookKey && !retrievalCache.dependentBooks.has(bookKey)) {
+        if (bookKey) {
+          deleteCachedEntriesByBook(bookKey);
           strategyB.invalidateIndex?.(ev.sourceKeyPrefix);
           strategyC.invalidateIndex?.(ev.sourceKeyPrefix);
           return;
         }
       }
-      retrievalCache = null;
+      clearAllRetrievalCache();
       strategyB.invalidateIndex?.(ev.sourceKeyPrefix);
       strategyC.invalidateIndex?.(ev.sourceKeyPrefix);
     });
@@ -957,8 +1042,8 @@ export function bindFlowLifecycleHandlers() {
         activeInjection !== null &&
         (isUnknownBook || activeInjection.dependentBooks.has(normalizedBook));
       const cacheAffected =
-        retrievalCache !== null &&
-        (isUnknownBook || retrievalCache.dependentBooks.has(normalizedBook));
+        retrievalCacheMap.size > 0 &&
+        (isUnknownBook || hasCachedDependentBook(normalizedBook));
 
       if (!activeTaskAffected && !activeInjectionAffected && !cacheAffected) {
         if (normalizedBook) {
@@ -975,10 +1060,13 @@ export function bindFlowLifecycleHandlers() {
         );
         invalidateAllInFlightAndClearKey('worldinfo_updated', {
           clearPreview: false,
-          clearCache: cacheAffected,
+          clearCache: isUnknownBook,
         });
+        if (!isUnknownBook && cacheAffected) {
+          deleteCachedEntriesByBook(normalizedBook);
+        }
       } else if (cacheAffected) {
-        retrievalCache = null;
+        deleteCachedEntriesByBook(normalizedBook);
         if (normalizedBook) {
           strategyB.invalidateIndex?.(`lb:${normalizedBook}:`);
           strategyC.invalidateIndex?.(`lb:${normalizedBook}:`);
@@ -1271,12 +1359,14 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
         quarantinedDocCount,
         unconfirmedAccountPaused,
         skippedRestrictedCount,
+        summaryStatus: enableSummary ? 'empty_from_model' : 'disabled',
+        summaryPreview: '',
         latencyMs: performance.now() - startedAt,
       });
       return;
     }
 
-    // 阶段 B：计算同轮检索缓存键（含 follow_main 完整脱敏路由签名、enableSummary、有效提示词及作用域双键）并检查 Swipe / Regenerate 可复用性
+    // 阶段 B：计算同轮检索缓存键（含 follow_main 完整脱敏路由签名、enableSummary、有效提示词及作用域双键）并检查 Regenerate / Swipe 可复用性 (v1.6.3 §2.2)
     const liveCtxNow = getHostContext() ?? ctx;
     const accountHandle = getHostAccountHandle(liveCtxNow);
     let followMainRoute = {};
@@ -1302,12 +1392,13 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
       retrievalConfigFingerprint,
     });
 
+    const cachedEntry =
+      Boolean(configSnapshot.reuseOnSwipe) && turnCheck.normalizedType !== 'continue'
+        ? getValidCachedRetrieval(cacheKey)
+        : null;
     const canReuseCache =
-      Boolean(configSnapshot.reuseOnSwipe) &&
-      (turnCheck.normalizedType === 'swipe' || turnCheck.normalizedType === 'regenerate') &&
-      retrievalCache !== null &&
-      retrievalCache.cacheKey === cacheKey &&
-      isCachedRouteStillConsistent(configSnapshot, retrievalCache, accountHandle, liveCtxNow);
+      cachedEntry !== null &&
+      isCachedRouteStillConsistent(configSnapshot, cachedEntry, accountHandle, liveCtxNow);
 
     /** @type {'ok' | 'empty'} */
     let resolvedStatus = 'empty';
@@ -1316,11 +1407,11 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
     let resolvedRanked = Object.freeze([]);
     let fromCache = false;
 
-    if (canReuseCache && retrievalCache) {
+    if (canReuseCache && cachedEntry) {
       fromCache = true;
-      resolvedStatus = retrievalCache.status;
-      resolvedSummary = enableSummary ? retrievalCache.summary : '';
-      resolvedRanked = retrievalCache.ranked;
+      resolvedStatus = cachedEntry.status;
+      resolvedSummary = enableSummary ? cachedEntry.summary : '';
+      resolvedRanked = cachedEntry.ranked;
     } else {
       // 【检查点 ②（外层）】：进入策略与网络请求前复核状态
       if (settled || !isExecutionGuardValid(guard)) {
@@ -1399,6 +1490,8 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
           quarantinedDocCount,
           unconfirmedAccountPaused,
           skippedRestrictedCount,
+          summaryStatus: enableSummary ? 'empty_from_model' : 'disabled',
+          summaryPreview: '',
           latencyMs: performance.now() - startedAt,
         });
         return;
@@ -1406,7 +1499,11 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
 
       resolvedStatus = strategyResult.status;
       resolvedSummary =
-        enableSummary && strategyResult.status === 'ok' ? strategyResult.summary : '';
+        enableSummary && (strategyResult.status === 'ok' || strategyResult.status === 'empty')
+          ? typeof strategyResult.summary === 'string'
+            ? strategyResult.summary.trim()
+            : ''
+          : '';
       resolvedRanked = strategyResult.status === 'ok' ? strategyResult.ranked : Object.freeze([]);
 
       const succeededProvider = diag?.provider || configSnapshot.activeProvider || '';
@@ -1415,19 +1512,22 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
           ? diag?.followMainRouteSig || pinnedFollowMainRouteSig || computeFollowMainRouteSignature(getHostContext())
           : '';
 
-      // 写入内存检索结果缓存（含真实候选书依赖与 follow_main 路由签名）
-      retrievalCache = {
-        cacheKey,
-        status: resolvedStatus,
-        summary: resolvedSummary,
-        ranked: resolvedRanked,
-        warnings: strategyResult.warnings ?? Object.freeze([]),
-        succeededProvider,
-        succeededModel: diag?.model || '',
-        succeededFollowMainRouteSig,
-        usedBackup: Boolean(diag?.usedBackup),
-        dependentBooks,
-      };
+      // 写入内存检索结果缓存（含 15 分钟 TTL、真实候选书依赖与 follow_main 路由签名；continue 不污染用户轮缓存）
+      if (turnCheck.normalizedType !== 'continue') {
+        setCachedRetrieval({
+          cacheKey,
+          cachedAt: Date.now(),
+          status: resolvedStatus,
+          summary: resolvedSummary,
+          ranked: resolvedRanked,
+          warnings: strategyResult.warnings ?? Object.freeze([]),
+          succeededProvider,
+          succeededModel: diag?.model || '',
+          succeededFollowMainRouteSig,
+          usedBackup: Boolean(diag?.usedBackup),
+          dependentBooks,
+        });
+      }
     }
 
     // 若缓存命中且当前处于 native_trigger 模式，实时重新核验宿主激活绑定状态 (v1.6.1 §2.3)
@@ -1450,6 +1550,12 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
     // 阶段 C：本地回表、双轨注入组装与证据优先预算裁剪（同步纯函数）
     const { types: promptTypes } = getHostPromptEnumsSync();
     const hostSupportsNone = promptTypes?.NONE === -1;
+    /** @type {import('./promptBuilder.js').SummaryStatus} */
+    const emptyHitSummaryStatus = !enableSummary
+      ? 'disabled'
+      : resolvedSummary
+        ? 'preview_only_empty_hit'
+        : 'empty_from_model';
     const built =
       resolvedStatus === 'empty'
         ? {
@@ -1465,6 +1571,8 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
             duplicateMergedCount: 0,
             droppedByBudgetCount: 0,
             summaryIncluded: false,
+            summaryStatus: emptyHitSummaryStatus,
+            summaryPreview: enableSummary ? resolvedSummary : '',
             estimatedTokens: 0,
             notes: /** @type {ReadonlyArray<string>} */ (Object.freeze([])),
           }
@@ -1491,6 +1599,9 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
     }
     settled = true;
 
+    const cacheReuseTag =
+      turnCheck.normalizedType === 'normal' ? 'same_turn' : turnCheck.normalizedType;
+
     if (built.status === 'ok' && (built.prompt || built.triggerPrompt)) {
       const wroteOk = writeHostDualPromptsSync({
         prompt: built.prompt,
@@ -1510,7 +1621,7 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
           finishReason: fromCache ? null : lastDiagnostics?.finishReason ?? null,
           provider: fromCache ? '' : lastDiagnostics?.provider ?? configSnapshot.activeProvider ?? '',
           model: fromCache ? '' : lastDiagnostics?.model ?? '',
-          attemptInfo: fromCache ? 'cache_reuse' : lastDiagnostics?.attemptInfo ?? '',
+          attemptInfo: fromCache ? `cache_reuse:${cacheReuseTag}` : lastDiagnostics?.attemptInfo ?? '',
           inputMode,
           injectionMode,
           activeDocCount,
@@ -1519,6 +1630,8 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
           skippedRestrictedCount,
           duplicateMergedCount: built.duplicateMergedCount,
           budgetSkippedCount: built.droppedByBudgetCount,
+          summaryStatus: built.summaryStatus,
+          summaryPreview: built.summaryPreview,
           latencyMs: performance.now() - startedAt,
         });
         return;
@@ -1543,12 +1656,12 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
       commitSanitizedDebugStateSync({
         seq: mySeq,
         status: fromCache ? 'cache_hit' : 'ok',
-        reason: fromCache ? 'reused_same_turn_cache' : 'retrieved_and_injected',
+        reason: fromCache ? `cache_hit (${cacheReuseTag})` : 'retrieved_and_injected',
         httpStatus: fromCache ? null : lastHttpStatus,
         finishReason: fromCache ? null : lastDiagnostics?.finishReason ?? null,
         provider: fromCache ? '' : lastDiagnostics?.provider ?? configSnapshot.activeProvider ?? '',
         model: fromCache ? '' : lastDiagnostics?.model ?? '',
-        attemptInfo: fromCache ? 'cache_reuse' : lastDiagnostics?.attemptInfo ?? '',
+        attemptInfo: fromCache ? `cache_reuse:${cacheReuseTag}` : lastDiagnostics?.attemptInfo ?? '',
         inputMode,
         injectionMode,
         activeDocCount,
@@ -1563,7 +1676,8 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
         duplicateMergedCount: built.duplicateMergedCount,
         budgetSkippedCount: built.droppedByBudgetCount,
         matchedTitles: built.includedTitles,
-        summaryPreview: enableSummary && built.summaryIncluded ? resolvedSummary : '',
+        summaryStatus: built.summaryStatus,
+        summaryPreview: built.summaryPreview,
       });
     } else if (built.status === 'budget_skipped') {
       activeInjection = null;
@@ -1571,12 +1685,14 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
       commitSanitizedDebugStateSync({
         seq: mySeq,
         status: 'budget_skipped',
-        reason: fromCache ? 'budget_skipped_on_cached_result' : 'main_inject_over_budget',
+        reason: fromCache
+          ? `budget_skipped_on_cached_result (${cacheReuseTag})`
+          : 'main_inject_over_budget',
         httpStatus: fromCache ? null : lastHttpStatus,
         finishReason: fromCache ? null : lastDiagnostics?.finishReason ?? null,
         provider: fromCache ? '' : lastDiagnostics?.provider ?? configSnapshot.activeProvider ?? '',
         model: fromCache ? '' : lastDiagnostics?.model ?? '',
-        attemptInfo: fromCache ? 'cache_reuse' : lastDiagnostics?.attemptInfo ?? '',
+        attemptInfo: fromCache ? `cache_reuse:${cacheReuseTag}` : lastDiagnostics?.attemptInfo ?? '',
         inputMode,
         injectionMode,
         activeDocCount,
@@ -1587,6 +1703,8 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
         skippedRestrictedCount,
         duplicateMergedCount: built.duplicateMergedCount,
         budgetSkippedCount: built.droppedByBudgetCount,
+        summaryStatus: built.summaryStatus,
+        summaryPreview: built.summaryPreview,
         latencyMs: performance.now() - startedAt,
       });
     } else {
@@ -1595,12 +1713,12 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
       commitSanitizedDebugStateSync({
         seq: mySeq,
         status: fromCache ? 'cache_hit' : 'empty',
-        reason: fromCache ? 'reused_empty_cache' : 'no_relevant_entries',
+        reason: fromCache ? `cache_hit_empty (${cacheReuseTag})` : 'no_relevant_entries',
         httpStatus: fromCache ? null : lastHttpStatus,
         finishReason: fromCache ? null : lastDiagnostics?.finishReason ?? null,
         provider: fromCache ? '' : lastDiagnostics?.provider ?? configSnapshot.activeProvider ?? '',
         model: fromCache ? '' : lastDiagnostics?.model ?? '',
-        attemptInfo: fromCache ? 'cache_reuse' : lastDiagnostics?.attemptInfo ?? '',
+        attemptInfo: fromCache ? `cache_reuse:${cacheReuseTag}` : lastDiagnostics?.attemptInfo ?? '',
         inputMode,
         injectionMode,
         activeDocCount,
@@ -1609,6 +1727,8 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
         skippedRestrictedCount,
         duplicateMergedCount: built.duplicateMergedCount,
         budgetSkippedCount: built.droppedByBudgetCount,
+        summaryStatus: built.summaryStatus,
+        summaryPreview: built.summaryPreview,
         latencyMs: performance.now() - startedAt,
       });
     }
