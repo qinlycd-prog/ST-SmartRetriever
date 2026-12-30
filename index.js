@@ -186,6 +186,7 @@ const INLINE_CARD_SUMMARY_BANNER_LABELS = Object.freeze({
   preview_only_empty_hit: '仅预览 · 本轮空命中未注入',
   disabled: '浓缩摘要未开启',
   empty_from_model: '辅助 AI 本轮未返回摘要',
+  write_failed: '宿主写入失败 · 未注入主提示',
 });
 
 /**
@@ -213,6 +214,12 @@ function resolveInlineCardPill(snapshot) {
       variant: 'error',
     };
   }
+  if (snapshot.nativeTriggerStatus === 'submitted_unconfirmed') {
+    return {
+      label: snapshot.fromCache ? '缓存 · 待宿主激活' : '待宿主激活',
+      variant: snapshot.fromCache ? 'cache' : 'preview',
+    };
+  }
   if (snapshot.fromCache) {
     return { label: '缓存复用', variant: 'cache' };
   }
@@ -229,6 +236,15 @@ function resolveInlineCardPill(snapshot) {
     return { label: '主预算跳过', variant: 'warn' };
   }
   if (snapshot.status === 'empty') {
+    if (snapshot.reason === 'no_candidate_entries') {
+      return { label: '无可用候选', variant: 'muted' };
+    }
+    if (snapshot.reason === 'account_unconfirmed_docs_paused') {
+      return { label: '账号未确认', variant: 'warn' };
+    }
+    if (snapshot.reason === 'docs_quarantined') {
+      return { label: '文档已隔离', variant: 'warn' };
+    }
     return { label: '无命中', variant: 'muted' };
   }
   return { label: '已注入', variant: 'ok' };
@@ -281,6 +297,14 @@ function removeInlineCardElementByMesId(mesId) {
  */
 function buildInlineCardElement(snapshot, prevState = {}) {
   const isError = Boolean(snapshot.errorInfo);
+  const isNativeUnconfirmed =
+    !isError && snapshot.nativeTriggerStatus === 'submitted_unconfirmed';
+  const isZeroCandidateEmpty =
+    !isError &&
+    snapshot.status === 'empty' &&
+    (snapshot.reason === 'no_candidate_entries' ||
+      snapshot.reason === 'account_unconfirmed_docs_paused' ||
+      snapshot.reason === 'docs_quarantined');
   const expanded = Boolean(prevState.expanded);
   const hasMemories = Array.isArray(snapshot.memories) && snapshot.memories.length > 0;
   /** @type {'summary' | 'archive' | 'memory'} */
@@ -318,6 +342,21 @@ function buildInlineCardElement(snapshot, prevState = {}) {
   titleEl.className = 'st-sr-ic-title';
   if (isError && snapshot.errorInfo) {
     titleEl.textContent = `SR 检索失败 · ${snapshot.errorInfo.shortLabel}`;
+  } else if (isZeroCandidateEmpty) {
+    const emptySub =
+      snapshot.reason === 'account_unconfirmed_docs_paused'
+        ? '账号未确认已暂停'
+        : snapshot.reason === 'docs_quarantined'
+          ? '文档已隔离'
+          : '无可用候选';
+    titleEl.textContent = `SR 本轮未注入（${emptySub}）`;
+  } else if (isNativeUnconfirmed) {
+    const directTok = Math.max(0, Number(snapshot.directInjectTokens) || 0);
+    const trigCount = Math.max(0, Number(snapshot.nativeTriggeredCount) || 0);
+    titleEl.textContent =
+      directTok > 0
+        ? `SR 注入 ~${directTok}t · 已提交 ${trigCount} 条触发词（未确认）`
+        : 'SR 已提交触发词 · 待宿主激活（未确认）';
   } else {
     const totalTok = Math.max(0, snapshot.userTokens) + Math.max(0, snapshot.injectTokens);
     titleEl.textContent = `SR 注入 ~${snapshot.injectTokens}t · 本条合计 ~${totalTok}t`;
@@ -409,7 +448,7 @@ function buildInlineCardElement(snapshot, prevState = {}) {
   }
   bodyEl.appendChild(tabBar);
 
-  // 2C. 「提要」Tab 面板（正常摘要 5 态，或柔和红错诊横幅 + 仅解析失败/截断附 <=500 字脱敏片段）
+  // 2C. 「提要」Tab 面板（正常摘要状态，或柔和红错诊横幅 + 仅解析失败/截断附默认收起二级折叠 <=500 字脱敏片段）
   const summaryPanel = document.createElement('div');
   summaryPanel.className = 'st-sr-ic-panel';
   summaryPanel.setAttribute('role', 'tabpanel');
@@ -454,14 +493,17 @@ function buildInlineCardElement(snapshot, prevState = {}) {
     summaryPanel.appendChild(errBox);
 
     if (err.rawSnippet) {
-      const snippetLabel = document.createElement('div');
-      snippetLabel.className = 'st-sr-ic-snippet-label';
-      snippetLabel.textContent = '脱敏原始返回片段（最多 500 字）';
+      const snippetDetails = document.createElement('details');
+      snippetDetails.className = 'st-sr-ic-snippet-details';
+      const snippetSummary = document.createElement('summary');
+      snippetSummary.className = 'st-sr-ic-snippet-summary';
+      snippetSummary.textContent = '查看脱敏异常片段（可能含对话上下文，最多 500 字）';
       const snippetPre = document.createElement('pre');
       snippetPre.className = 'st-sr-ic-snippet';
       snippetPre.textContent = err.rawSnippet;
-      summaryPanel.appendChild(snippetLabel);
-      summaryPanel.appendChild(snippetPre);
+      snippetDetails.appendChild(snippetSummary);
+      snippetDetails.appendChild(snippetPre);
+      summaryPanel.appendChild(snippetDetails);
     }
   } else {
     const banner = document.createElement('div');
@@ -501,7 +543,9 @@ function buildInlineCardElement(snapshot, prevState = {}) {
     emptyArchive.className = 'st-sr-ic-muted';
     emptyArchive.textContent = isError
       ? '本轮检索未完成，未注入任何卷宗条目。'
-      : '本轮未注入设定条目。';
+      : isZeroCandidateEmpty
+        ? '本轮未注入（无可用候选条目）。'
+        : '本轮未注入设定条目。';
     archivePanel.appendChild(emptyArchive);
   } else {
     for (const entry of snapshot.includedEntries) {
@@ -525,7 +569,9 @@ function buildInlineCardElement(snapshot, prevState = {}) {
 
       const tokTag = document.createElement('span');
       tokTag.className = 'st-sr-ic-entry-tok';
-      tokTag.textContent = `~${entry.estimatedTokens}t`;
+      tokTag.textContent = entry.nativeTriggered
+        ? '已提交触发词·未确认'
+        : `~${entry.estimatedTokens}t`;
 
       tagsBox.appendChild(srcTag);
       tagsBox.appendChild(tokTag);
@@ -1697,6 +1743,11 @@ function formatSummaryPreviewText(state, enableSummaryConfig) {
       ? `[仅预览 · 预算优先保留原文，未注入主提示]\n${preview}`
       : '[仅预览 · 预算优先保留原文，未注入主提示]';
   }
+  if (status === 'write_failed') {
+    return preview
+      ? `[宿主写入失败 · 未注入主提示]\n${preview}`
+      : '[宿主写入失败 · 未注入主提示]';
+  }
   if (status === 'preview_only_empty_hit') {
     return preview
       ? `[仅预览 · 本轮空命中，未注入主提示]\n${preview}`
@@ -1711,12 +1762,13 @@ function formatSummaryPreviewText(state, enableSummaryConfig) {
 }
 
 /**
- * 格式化脱敏时序日志中的紧凑摘要状态标记 (v1.6.3 §2.1)
+ * 格式化脱敏时序日志中的紧凑摘要状态标记 (v1.6.3 §2.1 & v1.6.5 §1.6)
  * @param {string | undefined} summaryStatus
  * @returns {string}
  */
 function formatSummaryLogTag(summaryStatus) {
   if (summaryStatus === 'injected') return ' [摘要:已注入]';
+  if (summaryStatus === 'write_failed') return ' [摘要:写入失败]';
   if (summaryStatus === 'preview_only_budget' || summaryStatus === 'preview_only_empty_hit') {
     return ' [摘要:仅预览]';
   }

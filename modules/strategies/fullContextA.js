@@ -44,11 +44,41 @@ export function formatIndexCandidateLine(entry, previewChars = 80) {
 export function buildStrategyAUserPayload(context, entries, maxEntries, modeOpts = {}) {
   const inputMode = modeOpts.retrievalInputMode === 'full' ? 'full' : 'index';
   const previewChars = Number(modeOpts.indexPreviewChars) || 80;
+  const isAssistantContinue = Boolean(context.isContinue && context.latestRole === 'assistant');
+
+  /** @type {ReadonlyArray<import('./baseStrategy.js').RetrievalMessage>} */
+  let historyMessages = context.recentMessages;
+  /** @type {string} */
+  let latestUserInstructionForContinue = '';
+
+  if (isAssistantContinue) {
+    let lastUserIdx = -1;
+    for (let i = context.recentMessages.length - 1; i >= 0; i -= 1) {
+      if (context.recentMessages[i].role === 'user') {
+        lastUserIdx = i;
+        break;
+      }
+    }
+    if (lastUserIdx >= 0) {
+      latestUserInstructionForContinue = context.recentMessages[lastUserIdx].content;
+      historyMessages = context.recentMessages.filter((_, idx) => idx !== lastUserIdx);
+    }
+  }
 
   // P1-05：外发历史仅拼接角色与正文，严禁附带角色名/人名
-  const historyLines = context.recentMessages.map(
+  const historyLines = historyMessages.map(
     (m, idx) => `[#${idx + 1} ${m.role === 'user' ? 'User' : 'Assistant'}]:\n${m.content}`,
   );
+
+  const currentTurnBlocks = isAssistantContinue
+    ? [
+        '【最近用户要求】：',
+        latestUserInstructionForContinue || '（无更早用户要求）',
+        '',
+        '【待续写的助手回复】：',
+        context.latestInput,
+      ]
+    : ['【本轮最新用户输入】：', context.latestInput];
 
   if (inputMode === 'full') {
     const minimalCandidates = entries.map((e) => ({
@@ -63,8 +93,7 @@ export function buildStrategyAUserPayload(context, entries, maxEntries, modeOpts
       '【近期对话历史】：',
       historyLines.length > 0 ? historyLines.join('\n\n') : '（无更早历史）',
       '',
-      '【本轮最新用户输入】：',
-      context.latestInput,
+      ...currentTurnBlocks,
       '',
       '【候选设定库（仅允许从以下 id 中选择）】：',
       JSON.stringify(minimalCandidates),
@@ -79,8 +108,7 @@ export function buildStrategyAUserPayload(context, entries, maxEntries, modeOpts
     '【近期对话历史】：',
     historyLines.length > 0 ? historyLines.join('\n\n') : '（无更早历史）',
     '',
-    '【本轮最新用户输入】：',
-    context.latestInput,
+    ...currentTurnBlocks,
     '',
     '【候选设定目录（仅允许从以下 [id] 中选择）】：',
     catalogLines.join('\n'),

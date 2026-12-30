@@ -350,45 +350,25 @@ export function buildRetrievedContextPrompt(params) {
   const triggerPrompt =
     triggerKeys.length > 0 ? `<!-- st-sr-triggers: ${triggerKeys.join(', ')} -->` : '';
 
-  // 1.5 跨来源确定性精确去重 (v1.6.2 §2.2)：
-  // 在装入主注入预算前，按相关性顺序保留靠前条目，跳过跨来源（世界书 vs 外挂 Markdown 文档）完全重复项，避免挤占预算
+  // 1.5 跨来源确定性精确去重 (v1.6.5 §1.1)：
+  // 在装入主注入预算前，按相关性顺序保留靠前条目；所有长度统一按「规整标题 + 规整正文」联合判断跨来源重复，
+  // 避免异名同文（如「北门」与「南门」共用同句规则）丢失独立主体
   /** @type {Array<{ title: string; content: string; source: 'lorebook' | 'markdown' }>} */
   const dedupedDirectEntries = [];
   /** @type {SkippedCardEntry[]} */
   const skippedEntries = [];
   /** @type {Map<string, Set<string>>} */
-  const seenLongContentSources = new Map();
-  /** @type {Map<string, Set<string>>} */
-  const seenShortPairSources = new Map();
+  const seenTitleContentSources = new Map();
   let duplicateMergedCount = 0;
 
   for (const entry of directEntries) {
     const normContent = normalizeForExactDedup(entry.content);
     const contentCharLen = countUnicodeChars(normContent);
 
-    if (contentCharLen >= EXACT_DEDUP_LONG_CONTENT_MIN_CHARS) {
-      const existingSources = seenLongContentSources.get(normContent);
-      if (hasDifferentSource(existingSources, entry.source)) {
-        duplicateMergedCount += 1;
-        skippedEntries.push(
-          Object.freeze({
-            title: entry.title,
-            source: entry.source,
-            reason: /** @type {const} */ ('duplicate_merged'),
-          }),
-        );
-        notes.push('duplicate_cross_source_merged');
-        continue;
-      }
-      if (existingSources) {
-        existingSources.add(entry.source);
-      } else {
-        seenLongContentSources.set(normContent, new Set([entry.source]));
-      }
-    } else if (contentCharLen > 0) {
+    if (contentCharLen > 0) {
       const normTitle = normalizeForExactDedup(entry.title);
-      const shortKey = `${normTitle}\u0000${normContent}`;
-      const existingSources = seenShortPairSources.get(shortKey);
+      const pairKey = `${normTitle}\u0000${normContent}`;
+      const existingSources = seenTitleContentSources.get(pairKey);
       if (hasDifferentSource(existingSources, entry.source)) {
         duplicateMergedCount += 1;
         skippedEntries.push(
@@ -404,7 +384,7 @@ export function buildRetrievedContextPrompt(params) {
       if (existingSources) {
         existingSources.add(entry.source);
       } else {
-        seenShortPairSources.set(shortKey, new Set([entry.source]));
+        seenTitleContentSources.set(pairKey, new Set([entry.source]));
       }
     }
 

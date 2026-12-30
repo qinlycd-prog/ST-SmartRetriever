@@ -76,7 +76,7 @@ export function sanitizeDiagnosticText(rawInput, options = {}) {
     .replace(/\b(gh[pousr]_[A-Za-z0-9_]{12,})\b/g, '[REDACTED_TOKEN]')
     .replace(/([?&](?:key|api_key|token|access_token)=)[^&\s"'<>]+/gi, '$1[REDACTED]');
 
-  // 清洗当前会话私密聊天正文（防模型回显导致调试状态/折叠卡泄露用户输入）
+  // 清洗当前会话私密聊天正文（防模型回显导致调试状态/折叠卡泄露用户输入 v1.6.5 §1.4）
   const privateTexts = Array.isArray(options.privateTexts) ? options.privateTexts : [];
   if (privateTexts.length > 0) {
     /** @type {Set<string>} */
@@ -84,13 +84,13 @@ export function sanitizeDiagnosticText(rawInput, options = {}) {
     for (const rawMsg of privateTexts) {
       if (typeof rawMsg !== 'string') continue;
       const trimmed = rawMsg.trim();
-      if (trimmed.length >= 4) {
+      if (Array.from(trimmed).length >= 4) {
         needles.add(trimmed);
       }
-      // 对包含多个词段的用户输入，按空白与常见标点拆出长标记（>=8 字符）一并清洗
-      const tokens = trimmed.split(/[\s,，。！？!?；;:"'<>()[\]{}]+/);
+      // 按空白与中英文标点拆分，所有 >=4 码点的短分句/密语一并纳入清洗，防止 4–7 字局部复述漏洗
+      const tokens = trimmed.split(/[\s,，。！？!?；;：:、"'“”‘’<>《》()（）[\]【】{}]+/);
       for (const tok of tokens) {
-        if (tok.length >= 8) {
+        if (Array.from(tok).length >= 4) {
           needles.add(tok);
         }
       }

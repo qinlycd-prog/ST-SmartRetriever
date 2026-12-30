@@ -1342,6 +1342,8 @@ export function inspectAndExtractTurn(rawChat, type, ctx, historyFloors = 3) {
 
   collectedReverse.reverse();
 
+  const latestRole = isUserMessage(liveUserMsg) ? 'user' : 'assistant';
+
   return {
     allowed: true,
     normalizedType,
@@ -1350,6 +1352,8 @@ export function inspectAndExtractTurn(rawChat, type, ctx, historyFloors = 3) {
     retrievalContext: Object.freeze({
       recentMessages: Object.freeze(collectedReverse),
       latestInput: cleanLatestInput,
+      latestRole,
+      isContinue: normalizedType === 'continue',
     }),
   };
 }

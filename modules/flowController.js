@@ -124,11 +124,15 @@ const lifecycleUnsubscribers = [];
  *   reason: string;
  *   inputMode: 'index' | 'full';
  *   injectionMode: 'cache_first' | 'native_trigger';
+ *   nativeTriggerStatus: 'none' | 'submitted_unconfirmed' | 'fallback_only';
+ *   nativeTriggeredCount: number;
+ *   nativeFallbackCount: number;
+ *   directInjectTokens: number;
  *   userTokens: number;
  *   injectTokens: number;
  *   auxInputTokens: number;
  *   elapsedMs: number;
- *   summaryStatus: 'idle' | import('./promptBuilder.js').SummaryStatus;
+ *   summaryStatus: 'idle' | 'write_failed' | import('./promptBuilder.js').SummaryStatus;
  *   summaryPreview: string;
  *   includedEntries: ReadonlyArray<import('./promptBuilder.js').IncludedCardEntry>;
  *   skippedEntries: ReadonlyArray<import('./promptBuilder.js').SkippedCardEntry>;
@@ -153,6 +157,8 @@ const lifecycleUnsubscribers = [];
  * }} CachedRetrievalEntry
  */
 
+const PENDING_REGEN_WINDOW_MS = 15 * 1000;
+
 /**
  * 内存级检索结果缓存（含 15 分钟 TTL、容量上限 8 条、真实候选书依赖与 follow_main 路由签名 v1.6.3 §2.2）
  * @type {Map<string, CachedRetrievalEntry>}
@@ -160,10 +166,23 @@ const lifecycleUnsubscribers = [];
 const retrievalCacheMap = new Map();
 
 /**
+ * 宿主真实 Regenerate 删楼顺序（先 MESSAGE_DELETED 删除末尾 AI，紧接着触发 regenerate）专用短期候选快照 (v1.6.5 §1.2)
+ * 仅允许紧随其后的 regenerate 在严格核验后消费一次，任何编辑/切聊/二次删楼/非 regenerate 触发立即清空。
+ * @type {{ movedAt: number; entries: Map<string, CachedRetrievalEntry> } | null}
+ */
+let pendingRegenCache = null;
+
+/**
  * 聊天内联折叠卡内存滑动窗口（仅保留最近 10 层，按 mesId 去重并支持 Regenerate/Swipe 原地更新 v1.6.4 §2.1）
  * @type {Map<number, InlineCardSnapshot>}
  */
 const inlineCardSnapshots = new Map();
+
+/**
+ * 单楼层最新已提交尝试序号（防止旧异步检索晚归覆盖同一楼层的新结果 v1.6.5 §1.3）
+ * @type {Map<number, number>}
+ */
+const inlineCardFloorSeqMap = new Map();
 
 /** @type {Set<(ev: { type: 'upsert'; snapshot: InlineCardSnapshot; evictedMesIds: number[] } | { type: 'delete'; mesId: number } | { type: 'clear_all'; reason: string }) => void>} */
 const inlineCardListeners = new Set();
@@ -436,7 +455,49 @@ function notifyInlineCardListeners(ev) {
  */
 export function clearAllInlineCardSnapshots(reason = 'cleared') {
   inlineCardSnapshots.clear();
+  inlineCardFloorSeqMap.clear();
   notifyInlineCardListeners({ type: 'clear_all', reason });
+}
+
+/**
+ * 解析宿主消息事件负载中的楼层下标（支持 number、纯数字字符串、对象或无参）
+ * @param {any} payload
+ * @returns {number}
+ */
+function parseHostMessageIndexPayload(payload) {
+  if (typeof payload === 'number') {
+    return payload;
+  }
+  if (typeof payload === 'string' && /^\d+$/.test(payload.trim())) {
+    return Number(payload.trim());
+  }
+  if (payload && typeof payload === 'object') {
+    const candidate = payload.mesId ?? payload.messageId ?? payload.id ?? payload.index;
+    if (
+      typeof candidate === 'number' ||
+      (typeof candidate === 'string' && /^\d+$/.test(candidate.trim()))
+    ) {
+      return Number(candidate);
+    }
+  }
+  return NaN;
+}
+
+/**
+ * 楼层编辑时同步清除对应楼层的旧折叠卡快照与 DOM，杜绝编辑后展示过期检索内容 (v1.6.5 §1.3)
+ * @param {any} editedPayload
+ */
+export function handleInlineCardMessageEdited(editedPayload) {
+  const numId = parseHostMessageIndexPayload(editedPayload);
+  if (!Number.isInteger(numId) || numId < 0) {
+    clearAllInlineCardSnapshots('message_edited');
+    return;
+  }
+  if (inlineCardSnapshots.has(numId)) {
+    inlineCardSnapshots.delete(numId);
+    inlineCardFloorSeqMap.delete(numId);
+    notifyInlineCardListeners({ type: 'delete', mesId: numId });
+  }
 }
 
 /**
@@ -445,18 +506,7 @@ export function clearAllInlineCardSnapshots(reason = 'cleared') {
  * @param {any} deletedPayload
  */
 export function handleInlineCardMessageDeleted(deletedPayload) {
-  let numId = NaN;
-  if (typeof deletedPayload === 'number') {
-    numId = deletedPayload;
-  } else if (typeof deletedPayload === 'string' && /^\d+$/.test(deletedPayload.trim())) {
-    numId = Number(deletedPayload.trim());
-  } else if (deletedPayload && typeof deletedPayload === 'object') {
-    const candidate =
-      deletedPayload.mesId ?? deletedPayload.messageId ?? deletedPayload.id ?? deletedPayload.index;
-    if (typeof candidate === 'number' || (typeof candidate === 'string' && /^\d+$/.test(candidate.trim()))) {
-      numId = Number(candidate);
-    }
-  }
+  const numId = parseHostMessageIndexPayload(deletedPayload);
 
   const liveChat = getHostContext()?.chat;
   const hasLiveChat = Array.isArray(liveChat);
@@ -470,6 +520,7 @@ export function handleInlineCardMessageDeleted(deletedPayload) {
       const liveMsg = liveChat[existingId];
       if (!liveMsg || liveMsg.is_user === false) {
         inlineCardSnapshots.delete(existingId);
+        inlineCardFloorSeqMap.delete(existingId);
         notifyInlineCardListeners({ type: 'delete', mesId: existingId });
       }
     }
@@ -480,13 +531,14 @@ export function handleInlineCardMessageDeleted(deletedPayload) {
     const liveMsg = hasLiveChat ? liveChat[existingId] : undefined;
     if (existingId >= numId || (hasLiveChat && (!liveMsg || liveMsg.is_user === false))) {
       inlineCardSnapshots.delete(existingId);
+      inlineCardFloorSeqMap.delete(existingId);
       notifyInlineCardListeners({ type: 'delete', mesId: existingId });
     }
   }
 }
 
 /**
- * 写入或原地更新某用户消息楼层的内联折叠卡快照，并严格维护最近 10 层滑动窗口 (v1.6.4 §2.1)
+ * 写入或原地更新某用户消息楼层的内联折叠卡快照，并严格维护最近 10 层滑动窗口与单楼层递增序号保护 (v1.6.4 §2.1 & v1.6.5 §1.3)
  * @param {InlineCardSnapshot} snapshot
  */
 function upsertInlineCardSnapshot(snapshot) {
@@ -494,6 +546,12 @@ function upsertInlineCardSnapshot(snapshot) {
   if (liveCfg.ui?.showInlineCard === false) {
     return;
   }
+  const prevFloorSeq = inlineCardFloorSeqMap.get(snapshot.mesId) ?? 0;
+  if (snapshot.seq < prevFloorSeq) {
+    return;
+  }
+  inlineCardFloorSeqMap.set(snapshot.mesId, snapshot.seq);
+
   const frozenSnap = Object.freeze(snapshot);
   inlineCardSnapshots.delete(frozenSnap.mesId);
   inlineCardSnapshots.set(frozenSnap.mesId, frozenSnap);
@@ -503,6 +561,7 @@ function upsertInlineCardSnapshot(snapshot) {
     const oldestMesId = inlineCardSnapshots.keys().next().value;
     if (oldestMesId === undefined) break;
     inlineCardSnapshots.delete(oldestMesId);
+    inlineCardFloorSeqMap.delete(oldestMesId);
     evictedMesIds.push(oldestMesId);
   }
   notifyInlineCardListeners({
@@ -537,6 +596,67 @@ function emitFailureToastNotice(errorInfo, mesId) {
       // 隔离 UI 回调异常
     }
   }
+}
+
+function clearPendingRegenCache() {
+  pendingRegenCache = null;
+}
+
+/**
+ * 宿主 MESSAGE_DELETED 触发时：将当前活跃缓存转存为短期「待重生成候选快照」并清空主缓存 (v1.6.5 §1.2)
+ * - 若当前仅剩末尾用户消息（典型 ST 1.20.1 / TT v2.5.1 删除末尾 AI 后紧接 regenerate），保留短期候选供 regenerate 严格复核复用；
+ * - 若主缓存为空（例如连续多次手动删楼）或当前末尾非用户消息，则直接清空待重生成候选。
+ */
+function stashRetrievalCacheForPendingRegen() {
+  if (retrievalCacheMap.size === 0) {
+    pendingRegenCache = null;
+    return;
+  }
+  const liveChat = getHostContext()?.chat;
+  let tailIsUser = false;
+  if (Array.isArray(liveChat) && liveChat.length > 0) {
+    let idx = liveChat.length - 1;
+    while (idx >= 0 && liveChat[idx]?.is_system) {
+      idx -= 1;
+    }
+    if (idx >= 0) {
+      const tail = liveChat[idx];
+      tailIsUser = Boolean(tail && (tail.is_user === true || tail.role === 'user'));
+    }
+  }
+
+  if (tailIsUser) {
+    pendingRegenCache = {
+      movedAt: Date.now(),
+      entries: new Map(retrievalCacheMap),
+    };
+  } else {
+    pendingRegenCache = null;
+  }
+  retrievalCacheMap.clear();
+}
+
+/**
+ * 仅在紧随 MESSAGE_DELETED 的 regenerate 触发时尝试消费短期候选快照 (v1.6.5 §1.2)
+ * 无论命中与否均立即清空待重生成暂存区；命中时晋升回主缓存，确保连续多次重生成也可复用。
+ * @param {string} cacheKey
+ * @returns {CachedRetrievalEntry | null}
+ */
+function consumePendingRegenCache(cacheKey) {
+  const pending = pendingRegenCache;
+  pendingRegenCache = null;
+  if (!pending) return null;
+  const now = Date.now();
+  if (now - pending.movedAt > PENDING_REGEN_WINDOW_MS) {
+    return null;
+  }
+  const entry = pending.entries.get(cacheKey);
+  if (!entry) return null;
+  if (now - entry.cachedAt > RETRIEVAL_CACHE_TTL_MS) {
+    return null;
+  }
+  setCachedRetrieval(entry);
+  return entry;
 }
 
 /**
@@ -579,6 +699,13 @@ function hasCachedDependentBook(bookName) {
       return true;
     }
   }
+  if (pendingRegenCache) {
+    for (const entry of pendingRegenCache.entries.values()) {
+      if (!bookName || entry.dependentBooks.has(bookName)) {
+        return true;
+      }
+    }
+  }
   return false;
 }
 
@@ -588,6 +715,7 @@ function hasCachedDependentBook(bookName) {
 function deleteCachedEntriesByBook(bookName) {
   if (!bookName) {
     retrievalCacheMap.clear();
+    pendingRegenCache = null;
     return;
   }
   for (const [key, entry] of retrievalCacheMap.entries()) {
@@ -595,10 +723,21 @@ function deleteCachedEntriesByBook(bookName) {
       retrievalCacheMap.delete(key);
     }
   }
+  if (pendingRegenCache) {
+    for (const [key, entry] of pendingRegenCache.entries.entries()) {
+      if (entry.dependentBooks.has(bookName)) {
+        pendingRegenCache.entries.delete(key);
+      }
+    }
+    if (pendingRegenCache.entries.size === 0) {
+      pendingRegenCache = null;
+    }
+  }
 }
 
 function clearAllRetrievalCache() {
   retrievalCacheMap.clear();
+  pendingRegenCache = null;
 }
 
 /**
@@ -869,15 +1008,23 @@ function commitSanitizedDebugStateSync(update) {
       : 'none';
   const nativeFallbackCount = Math.max(0, Number(update.nativeFallbackCount ?? 0) || 0);
   const elapsedMs = Math.max(0, Math.round(update.latencyMs));
-  /** @type {'idle' | import('./promptBuilder.js').SummaryStatus} */
+  /** @type {'idle' | 'write_failed' | import('./promptBuilder.js').SummaryStatus} */
   const summaryStatus =
     update.summaryStatus === 'injected' ||
     update.summaryStatus === 'preview_only_budget' ||
     update.summaryStatus === 'preview_only_empty_hit' ||
     update.summaryStatus === 'disabled' ||
-    update.summaryStatus === 'empty_from_model'
+    update.summaryStatus === 'empty_from_model' ||
+    update.summaryStatus === 'write_failed'
       ? update.summaryStatus
       : 'idle';
+  const cleanSummaryPreview =
+    typeof update.summaryPreview === 'string' && update.summaryPreview.trim()
+      ? sanitizeDiagnosticText(update.summaryPreview, {
+          maxChars: 1200,
+          preserveNewlines: true,
+        })
+      : '';
   const errorInfo = update.errorInfo ?? null;
 
   const logEntry = Object.freeze({
@@ -937,7 +1084,7 @@ function commitSanitizedDebugStateSync(update) {
     budgetSkippedCount: budgetSkipped,
     matchedTitles: Object.freeze([...(update.matchedTitles || [])]),
     summaryStatus,
-    summaryPreview: typeof update.summaryPreview === 'string' ? update.summaryPreview : '',
+    summaryPreview: cleanSummaryPreview,
     errorInfo,
     recentLogs: nextLogs,
   };
@@ -1203,8 +1350,9 @@ function isExecutionGuardValid(guard, opts = {}) {
 }
 
 /**
- * 计算检索结果缓存唯一键（纳入会话/角色作用域绑定键防串台 v1.6.1 §2.1）
+ * 计算检索结果缓存唯一键（纳入账号、会话/角色作用域绑定键防串台 v1.6.1 §2.1 & v1.6.5 §1.2）
  * @param {{
+ *   accountHandle?: string;
  *   chatId: string;
  *   characterKey: string;
  *   chatScopeKey: string;
@@ -1218,6 +1366,7 @@ function isExecutionGuardValid(guard, opts = {}) {
  */
 function buildRetrievalCacheKey(input) {
   const raw = JSON.stringify({
+    accountHandle: input.accountHandle || '',
     chatId: input.chatId,
     characterKey: input.characterKey,
     chatScopeKey: input.chatScopeKey,
@@ -1460,8 +1609,9 @@ export function bindFlowLifecycleHandlers() {
       });
     };
 
-    const onMessageEdited = () => {
-      // P1-04 (用例 20)：等待中编辑消息时立即使旧任务与缓存失效
+    const onMessageEdited = (editedPayload) => {
+      // P1-04 (用例 20) & v1.6.5 §1.3：编辑消息时同步清除对应楼层旧折叠卡并使旧任务与缓存失效
+      handleInlineCardMessageEdited(editedPayload);
       invalidateAllInFlightAndClearKey('message_edited', {
         clearPreview: false,
         clearCache: true,
@@ -1482,7 +1632,7 @@ export function bindFlowLifecycleHandlers() {
         activeInjection !== null &&
         (isUnknownBook || activeInjection.dependentBooks.has(normalizedBook));
       const cacheAffected =
-        retrievalCacheMap.size > 0 &&
+        (retrievalCacheMap.size > 0 || pendingRegenCache !== null) &&
         (isUnknownBook || hasCachedDependentBook(normalizedBook));
 
       if (!activeTaskAffected && !activeInjectionAffected && !cacheAffected) {
@@ -1515,15 +1665,16 @@ export function bindFlowLifecycleHandlers() {
     };
 
     const onMessageDeleted = (deletedPayload) => {
+      // v1.6.5 §1.2：删楼仍须取消在途任务、清理宿主提示键与对应楼层折叠卡，
+      // 但将主缓存转存为短期「待重生成候选快照」，供紧随其后的 ST/TT regenerate 严格复核复用
       handleInlineCardMessageDeleted(deletedPayload);
       if (activeTaskGuard || activeInjection) {
         invalidateAllInFlightAndClearKey('message_deleted', {
           clearPreview: false,
-          clearCache: true,
+          clearCache: false,
         });
-      } else {
-        clearAllRetrievalCache();
       }
+      stashRetrievalCacheForPendingRegen();
     };
 
     if (eventTypes.CHAT_COMPLETION_PROMPT_READY) {
@@ -1543,6 +1694,9 @@ export function bindFlowLifecycleHandlers() {
     }
     if (eventTypes.MESSAGE_EDITED) {
       eventSource.on(eventTypes.MESSAGE_EDITED, onMessageEdited);
+    }
+    if (eventTypes.MESSAGE_UPDATED) {
+      eventSource.on(eventTypes.MESSAGE_UPDATED, onMessageEdited);
     }
     if (eventTypes.MESSAGE_DELETED) {
       eventSource.on(eventTypes.MESSAGE_DELETED, onMessageDeleted);
@@ -1664,6 +1818,10 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
   const EMPTY_CARD_SKIPPED = Object.freeze([]);
   const EMPTY_CARD_MEMORIES = Object.freeze([]);
 
+  if (turnCheck.normalizedType !== 'regenerate') {
+    clearPendingRegenCache();
+  }
+
   /**
    * 仅当存在对应前置用户消息楼层时写入/原地更新聊天内联折叠卡快照
    * @param {{
@@ -1672,6 +1830,10 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
    *   fromCache: boolean;
    *   elapsedMs: number;
    *   injectTokens: number;
+   *   directInjectTokens?: number;
+   *   nativeTriggerStatus?: 'none' | 'submitted_unconfirmed' | 'fallback_only';
+   *   nativeTriggeredCount?: number;
+   *   nativeFallbackCount?: number;
    *   auxInputTokens: number;
    *   summaryStatus: InlineCardSnapshot['summaryStatus'];
    *   summaryPreview: string;
@@ -1682,6 +1844,18 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
    */
   const publishInlineCard = (payload) => {
     if (inlineCardMesId === null) return;
+    const cleanCardSummary =
+      typeof payload.summaryPreview === 'string' && payload.summaryPreview.trim()
+        ? sanitizeDiagnosticText(payload.summaryPreview, {
+            maxChars: 1200,
+            preserveNewlines: true,
+          })
+        : '';
+    const safeInjectTokens = Math.max(0, Number(payload.injectTokens) || 0);
+    const safeDirectTokens =
+      payload.directInjectTokens !== undefined
+        ? Math.max(0, Number(payload.directInjectTokens) || 0)
+        : safeInjectTokens;
     upsertInlineCardSnapshot({
       seq: mySeq,
       chatId: sessionAtStart.chatId,
@@ -1693,12 +1867,20 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
       reason: payload.reason,
       inputMode,
       injectionMode,
+      nativeTriggerStatus:
+        payload.nativeTriggerStatus === 'submitted_unconfirmed' ||
+        payload.nativeTriggerStatus === 'fallback_only'
+          ? payload.nativeTriggerStatus
+          : 'none',
+      nativeTriggeredCount: Math.max(0, Number(payload.nativeTriggeredCount) || 0),
+      nativeFallbackCount: Math.max(0, Number(payload.nativeFallbackCount) || 0),
+      directInjectTokens: safeDirectTokens,
       userTokens,
-      injectTokens: Math.max(0, Number(payload.injectTokens) || 0),
+      injectTokens: safeInjectTokens,
       auxInputTokens: Math.max(0, Number(payload.auxInputTokens) || 0),
       elapsedMs: Math.max(0, Math.round(payload.elapsedMs)),
       summaryStatus: payload.summaryStatus,
-      summaryPreview: typeof payload.summaryPreview === 'string' ? payload.summaryPreview : '',
+      summaryPreview: cleanCardSummary,
       includedEntries: payload.includedEntries ?? EMPTY_CARD_ENTRIES,
       skippedEntries: payload.skippedEntries ?? EMPTY_CARD_SKIPPED,
       memories: EMPTY_CARD_MEMORIES,
@@ -1905,6 +2087,8 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
 
     if (entries.length === 0) {
       settled = true;
+      clearPendingRegenCache();
+      const elapsedMs = performance.now() - startedAt;
       const emptyReason = unconfirmedAccountPaused
         ? 'account_unconfirmed_docs_paused'
         : quarantinedDocCount > 0
@@ -1923,12 +2107,27 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
         summaryStatus: enableSummary ? 'empty_from_model' : 'disabled',
         summaryPreview: '',
         errorInfo: null,
-        latencyMs: performance.now() - startedAt,
+        latencyMs: elapsedMs,
+      });
+      // v1.6.5 §1.3：零候选 / 账号暂停 / 文档隔离提前退出时同步原地更新该楼层折叠卡，杜绝残留上轮正文
+      publishInlineCard({
+        status: 'empty',
+        reason: emptyReason,
+        fromCache: false,
+        elapsedMs,
+        injectTokens: 0,
+        directInjectTokens: 0,
+        auxInputTokens: 0,
+        summaryStatus: enableSummary ? 'empty_from_model' : 'disabled',
+        summaryPreview: '',
+        includedEntries: EMPTY_CARD_ENTRIES,
+        skippedEntries: EMPTY_CARD_SKIPPED,
+        errorInfo: null,
       });
       return;
     }
 
-    // 阶段 B：计算同轮检索缓存键（含 follow_main 完整脱敏路由签名、enableSummary、有效提示词及作用域双键）并检查 Regenerate / Swipe 可复用性 (v1.6.3 §2.2)
+    // 阶段 B：计算同轮检索缓存键（含账号、follow_main 完整脱敏路由签名、enableSummary、有效提示词及作用域双键）并检查 Regenerate / Swipe 可复用性 (v1.6.3 §2.2 & v1.6.5 §1.2)
     const liveCtxNow = getHostContext() ?? ctx;
     const accountHandle = getHostAccountHandle(liveCtxNow);
     let followMainRoute = {};
@@ -1944,6 +2143,7 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
     const candidateFingerprint = computeCandidateManifestFingerprint(entries);
     const retrievalConfigFingerprint = getRetrievalConfigFingerprint(configSnapshot, followMainRoute);
     const cacheKey = buildRetrievalCacheKey({
+      accountHandle,
       chatId: guard.chatId,
       characterKey: guard.characterKey,
       chatScopeKey: scopeAtStart.chatScopeKey,
@@ -1954,10 +2154,15 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
       retrievalConfigFingerprint,
     });
 
-    const cachedEntry =
+    let cachedEntry =
       Boolean(configSnapshot.reuseOnSwipe) && turnCheck.normalizedType !== 'continue'
         ? getValidCachedRetrieval(cacheKey)
         : null;
+    if (!cachedEntry && Boolean(configSnapshot.reuseOnSwipe) && turnCheck.normalizedType === 'regenerate') {
+      cachedEntry = consumePendingRegenCache(cacheKey);
+    } else {
+      clearPendingRegenCache();
+    }
     const canReuseCache =
       cachedEntry !== null &&
       isCachedRouteStillConsistent(configSnapshot, cachedEntry, accountHandle, liveCtxNow);
@@ -2209,8 +2414,11 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
         roleName: configSnapshot.retrieval?.injectRole === 'user' ? 'user' : 'system',
       });
 
-      // P1-09 (用例 23)：宿主 setExtensionPrompt 失败或抛错时绝不宣称成功，标记 status='error' 且不登记持有者
+      // P1-09 (用例 23) & v1.6.5 §1.6 (R16)：宿主 setExtensionPrompt 失败或抛错时绝不宣称成功，
+      // 摘要状态同步回落为 write_failed，绝不在未写入宿主时误报 injected
       if (!wroteOk) {
+        const writeFailedSummaryStatus =
+          built.summaryStatus === 'injected' ? 'write_failed' : built.summaryStatus;
         const errorInfo = buildStructuredErrorInfo({
           reason: 'host_prompt_write_failed',
           httpStatus: fromCache ? null : lastHttpStatus,
@@ -2238,7 +2446,7 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
           skippedRestrictedCount,
           duplicateMergedCount: built.duplicateMergedCount,
           budgetSkippedCount: built.droppedByBudgetCount,
-          summaryStatus: built.summaryStatus,
+          summaryStatus: writeFailedSummaryStatus,
           summaryPreview: built.summaryPreview,
           errorInfo,
           latencyMs: elapsedMs,
@@ -2249,8 +2457,12 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
           fromCache,
           elapsedMs,
           injectTokens: 0,
+          directInjectTokens: 0,
+          nativeTriggerStatus: 'none',
+          nativeTriggeredCount: 0,
+          nativeFallbackCount: 0,
           auxInputTokens: fromCache ? 0 : liveAuxInputTokens,
-          summaryStatus: built.summaryStatus,
+          summaryStatus: writeFailedSummaryStatus,
           summaryPreview: built.summaryPreview,
           skippedEntries: built.skippedEntries,
           errorInfo,
@@ -2276,6 +2488,11 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
       };
 
       const okReason = fromCache ? `cache_hit (${cacheReuseTag})` : 'retrieved_and_injected';
+      const directInjectTokens = built.prompt ? estimateTokensConservative(built.prompt) : 0;
+      const cardInjectTokens =
+        built.nativeTriggerStatus === 'submitted_unconfirmed'
+          ? directInjectTokens
+          : built.estimatedTokens;
       commitSanitizedDebugStateSync({
         seq: mySeq,
         status: fromCache ? 'cache_hit' : 'ok',
@@ -2308,7 +2525,11 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
         reason: okReason,
         fromCache,
         elapsedMs,
-        injectTokens: built.estimatedTokens,
+        injectTokens: cardInjectTokens,
+        directInjectTokens,
+        nativeTriggerStatus: built.nativeTriggerStatus,
+        nativeTriggeredCount: built.nativeTriggeredCount,
+        nativeFallbackCount: built.nativeFallbackCount,
         auxInputTokens: fromCache ? 0 : liveAuxInputTokens,
         summaryStatus: built.summaryStatus,
         summaryPreview: built.summaryPreview,

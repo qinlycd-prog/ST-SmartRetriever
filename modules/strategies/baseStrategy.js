@@ -45,6 +45,8 @@ export { MAX_SUMMARY_CHARS };
  * @typedef {Object} RetrievalContext
  * @property {ReadonlyArray<RetrievalMessage>} recentMessages
  * @property {string} latestInput
+ * @property {'user' | 'assistant'} [latestRole]
+ * @property {boolean} [isContinue]
  */
 
 /**

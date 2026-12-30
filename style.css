@@ -998,6 +998,28 @@
   opacity: 0.82;
 }
 
+.st-sr-ic-snippet-details {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  border-radius: 6px;
+  border: 1px dashed var(--SmartThemeBorderColor, rgba(128, 138, 156, 0.34));
+  background: rgba(128, 138, 156, 0.06);
+  padding: 5px 8px;
+  max-width: 100%;
+  box-sizing: border-box;
+  min-width: 0;
+}
+
+.st-sr-ic-snippet-summary {
+  cursor: pointer;
+  font-size: 0.8em;
+  font-weight: 600;
+  opacity: 0.85;
+  word-break: break-word;
+  touch-action: manipulation;
+}
+
 .st-sr-ic-snippet {
   margin: 0;
   padding: 6px 8px;
