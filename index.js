@@ -8,6 +8,7 @@
  *    旧版多 Profile 逐条恢复、待重绑文档显式重绑、摘要开关与严格脱敏调试面板）
  */
 
+import { mountSituationPanel, describeLiveBlock, isSafeHolderName } from './modules/situationPanel.js';
 import {
   CHANNEL_PRESETS,
   DEFAULT_MAX_OUTPUT_TOKENS,
@@ -81,6 +82,7 @@ import {
 } from './modules/memoryManager.js';
 import {
   loadLiveStateForSpace,
+  resolveMultiHopFactValue,
   setLiveStateFactDisabled,
   subscribeLiveState,
   updateLiveStateOverrideManual,
@@ -4200,7 +4202,7 @@ async function renderLiveStatePreviewUI(spaceOpt = null) {
   }
 
   const record = await loadLiveStateForSpace(spaceId, ctx);
-  if (!mountedPanelRoot) return;
+  if (!mountedPanelRoot || latestMemoryUiInfo?.space?.spaceId !== spaceId) return;
 
   const checkedFloor = Math.max(0, Number(record?.checkedFloor || 0));
   if (floorBadge) {
@@ -4218,8 +4220,8 @@ async function renderLiveStatePreviewUI(spaceOpt = null) {
   if (previewBox) {
     previewBox.replaceChildren();
     const hasAny =
-      Boolean(cur.timeAndPlace) ||
-      Boolean(cur.protagonist) ||
+      Boolean(describeLiveBlock(cur.timeAndPlace, 'timeAndPlace')) ||
+      Boolean(describeLiveBlock(cur.protagonist, 'protagonist')) ||
       (Array.isArray(cur.keyItems) && cur.keyItems.length > 0) ||
       (Array.isArray(cur.activeQuests) && cur.activeQuests.length > 0) ||
       Boolean(cur.situationFocus);
@@ -4231,8 +4233,8 @@ async function renderLiveStatePreviewUI(spaceOpt = null) {
       previewBox.appendChild(hint);
     } else {
       const blocks = [
-        { label: '时间地点', text: cur.timeAndPlace || '（待补充）' },
-        { label: '主角状态', text: cur.protagonist || '（待补充）' },
+        { label: '时间地点', text: describeLiveBlock(cur.timeAndPlace, 'timeAndPlace') || '（待补充）' },
+        { label: '主角状态', text: describeLiveBlock(cur.protagonist, 'protagonist') || '（待补充）' },
         {
           label: '关键物品归属',
           text:
@@ -4297,13 +4299,19 @@ async function renderLiveStatePreviewUI(spaceOpt = null) {
       editBtn.type = 'button';
       editBtn.className = 'menu_button st-sr-chip';
       editBtn.textContent = '改持有者';
+      editBtn.disabled = Boolean(item.userDisabled || item.needsReverify);
 
       const toggleBtn = document.createElement('button');
       toggleBtn.type = 'button';
       toggleBtn.className = 'menu_button st-sr-chip';
+      // 聊天面板可以只停用一次交接。重新启用时必须操作原事件。
+      const { eventId } = resolveMultiHopFactValue(record, item.itemId, 'holder');
+      const toggleTarget = item.userDisabled && !record.disabledFactIds.includes(item.itemId) &&
+        eventId && record.disabledFactIds.includes(eventId) ? eventId : item.itemId;
       toggleBtn.textContent = item.userDisabled ? '重新启用' : '手动停用';
       toggleBtn.addEventListener('click', async () => {
-        await setLiveStateFactDisabled(spaceId, item.itemId, !item.userDisabled, getHostContext);
+        if (latestMemoryUiInfo?.space?.spaceId !== spaceId) return;
+        await setLiveStateFactDisabled(spaceId, toggleTarget, !item.userDisabled, ctx);
         await renderLiveStatePreviewUI({ spaceId });
       });
 
@@ -4320,11 +4328,16 @@ async function renderLiveStatePreviewUI(spaceOpt = null) {
       saveBtn.className = 'menu_button st-sr-chip';
       saveBtn.textContent = '保存';
       saveBtn.addEventListener('click', async () => {
+        if (latestMemoryUiInfo?.space?.spaceId !== spaceId) return;
+        if (!isSafeHolderName(holderInput.value)) {
+          notifyToast('warning', '请输入持有者名称，避免包含凭证');
+          return;
+        }
         await updateLiveStateOverrideManual(
           spaceId,
           item.itemId,
           { holder: holderInput.value.trim() || '未知' },
-          getHostContext,
+          ctx,
         );
         await renderLiveStatePreviewUI({ spaceId });
       });
@@ -4365,7 +4378,8 @@ async function renderLiveStatePreviewUI(spaceOpt = null) {
       toggleBtn.className = 'menu_button st-sr-chip';
       toggleBtn.textContent = q.userDisabled ? '重新启用' : '手动停用';
       toggleBtn.addEventListener('click', async () => {
-        await setLiveStateFactDisabled(spaceId, q.entityId, !q.userDisabled, getHostContext);
+        if (latestMemoryUiInfo?.space?.spaceId !== spaceId) return;
+        await setLiveStateFactDisabled(spaceId, q.entityId, !q.userDisabled, ctx);
         await renderLiveStatePreviewUI({ spaceId });
       });
 
@@ -5207,6 +5221,9 @@ async function mountSettingsPanelIfPossible() {
       document.body.appendChild(overlayEl);
       mountedWorkspaceRoot = overlayEl;
     }
+
+    const situationRoot = wrapper.querySelector('#st_sr_situation');
+    if (situationRoot instanceof HTMLElement) mountSituationPanel(situationRoot);
 
     populateGroupedProviderSelectUI();
     syncFormFromConfig();
