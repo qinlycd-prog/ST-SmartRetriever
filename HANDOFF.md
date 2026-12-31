@@ -1,22 +1,55 @@
-# ST-SmartRetriever 交接备忘（Handoff）
+# ST-SmartRetriever 开发交接
 
-## 1. 当前断点
-- **当前分支**：`main`
-- **最新提交**：`d4dfef5`（版本：`2.0.0-beta.1`），已推送至 `origin/main`
-- **当前状态**：`Batch 2`（双频自动记忆、实时状态表与多跳回退）**离线开发与全量回归已全部通过**，处于 **「离线完成，实机待验」** 状态。
+## 当前断点
 
-## 2. 本轮新增与修改文件
-- **新增模块**：`modules/liveStateManager.js`（5 区块高频状态表、20 楼环形快照、多跳求值与 0-AI 回退、单张锚点卡序列化与恢复）
-- **核心逻辑修改**：`modules/config.js`、`modules/parser.js`、`modules/memoryEntities.js`、`modules/memoryManager.js`、`modules/dataSources.js`、`modules/flowController.js`、`modules/promptBuilder.js`、`modules/strategies/baseStrategy.js`、`modules/strategies/fullContextA.js`
-- **UI 与版本**：`index.js`、`settings.html`、`style.css`、`manifest.json`、`README.md`
+从 `origin/main` 的 `0d75246` 切出 `wip/codex-v2`，承接 `d4dfef5` 的 Batch 2。Batch 3 的功能提交为 `3dd0712`，插件版本 `2.0.0`。当前已完成面板和模拟宿主验证，下一步优先完成 [TASKS.md](TASKS.md) §2.7。真实 ST 和 Android TT 尚未验收。v2.1 以长档实测需求为启动条件。
 
-## 3. 已知状态与注意事项
-1. **离线门禁全绿**：`V56–V65`（Batch 2）、`V51–V55`（工作台 UI）、`V42–V50`（Batch 1B）、`V32–V41/V42A–C`（Batch 1A）、`v1.7.1`、`v1.6.5` 与 `v1.6.1` 兼容套件在版本升级后全量复跑均 100% PASS；全仓 0 `console.*`、0 `generateQuietPrompt`。
-2. **默认开关保守**：`liveStateTriggerMode` 与 `autoMemoryTriggerMode` 默认均为 `'off'`，`enableFactionCards` 默认为 `false`（用户需在工作台「前尘·记忆 -> 实时状态 & 自动」手动开启）。
-3. **测试隔离纪律**：所有测试脚本与 Playwright 夹具均保存在工作区外的临时 `scratch/` 目录，**切勿向插件仓库提交任何测试脚本或 Mock 文件**。
+高频、低频自动更新仍分别默认关闭，势力卡默认关闭。所有验证脚本、模拟数据与截图均留在插件仓库外，未加入运行时依赖。架构与硬上限以 [PLAN.md](PLAN.md) 为准。
 
-## 4. 下一位开发者的首个切入点
-1. **若先做实机验收**：按 `TASKS.md` §2.7 在手机端 Android TauriTavern 验证高频更新、Swipe 0-AI 回退、停用不复活与锚点卡恢复。
-2. **若直接启动 Batch 3（`2.0.0` 局势档案面板）**：
-   - 直接订阅 `modules/liveStateManager.js` 的 `subscribeLiveState` 并调用 `loadLiveStateForSpace` / `setLiveStateFactDisabled` / `updateLiveStateOverrideManual`；
-   - 在 `index.js` 与 `style.css` 中挂载独立顶层（`document.body`）或主题自适应侧滑/抽屉状态栏，复用 `--SmartTheme*` CSS 变量与 `100dvh` 安全区样式，确保 `360×800` 零横向溢出。
+## 本轮改动
+
+| 文件 | 实现与边界 |
+| --- | --- |
+| 新增 `modules/situationPanel.js` | 聊天侧栏订阅实时状态与记忆空间。打开时按可见楼层复核快照，显示五区块与已核对楼层，按确认状态、来源和势力开关筛选长期摘要。支持改持有者、停用物品或任务、单独停用交接和手动更新。切聊、关闭或来源变化会丢弃面板旧操作。 |
+| `index.js`、`settings.html`、`style.css` | 面板挂到 body，使用宿主主题、动态视口、安全区和输入栏高度。全屏工作台打开时隐藏入口。两个界面共享本机记录和停用目标，修正工作台对象显示及写入时传错上下文的问题。 |
+| `modules/liveStateManager.js`、`modules/memoryManager.js` | 先计算有效事件再应用停用，手改不能覆盖停用或待重核。停用项不进入下一次更新请求。锚点须与空间匹配，落盘失败淘汰运行缓存。发送与接纳结果前重新核对启用状态、空间及最近两条来源。 |
+| `modules/flowController.js` | 回复后调度独立于提示键消费，空召回也可触发。核对生成序号、空间和末楼，重复结束事件只调度一次。停用记忆时跳过后台对齐。主通道路由变化时拒收旧结果并给出脱敏原因。 |
+| `modules/promptBuilder.js`、`modules/flowController.js` | 仅有实时状态或辅助返回空命中时仍可保留有效状态。仍按前尘与动态总预算计费，独立状态不占 3 + 3 + 4 卡片额度。 |
+| `manifest.json`、`README.md`、`settings.html` | 统一版本号并补充入口、手动更新的外发范围与验收边界。 |
+| `TASKS.md`、`HANDOFF.md` | 同步任务状态、测试证据与待验项目。 |
+
+## 离线验证
+
+仓库未包含上轮记录中的 V32–V65 等原始门禁包。本轮使用工作区已有的历史复现套件，并在仓库外补充对应场景。下表按不同套件分别计数，避免将历史结果当成本次复跑结果。
+
+| 本轮专项 | 通过 | 覆盖 |
+| --- | ---: | --- |
+| `live.mjs` | 11/11 | 23 次连续状态更新、20 楼上限、零逐轮写书、Swipe 与删楼零调用回退、手改与停用、失效链、清缓存后恢复及错空间拒绝 |
+| `before.mjs` | 6/6 | 默认关、串行成功、429、配置 3 秒超时放行、错配空间、低频未达门槛 |
+| `lifecycle.mjs` | 9/9 | 空召回、提示已消费、重复结束、取消与切分支。模拟时钟把 2 秒防抖缩短至 45 毫秒 |
+| `late.mjs` | 5/5 | 已取消、响应期间静默换聊、改末楼、关闭记忆、正常写回 |
+| `budget.mjs` 与 `standalone.mjs` | 6/6 与 2/2 | 蓝灯全量、动态预算、卡数与单条状态、空状态及超限、无候选零检索、空命中仍保留状态 |
+| `v2compat.mjs` | 6/6 | 双绑避让、首次排序与缓存复用、超限整块跳过和分段命中 |
+| `panel.cjs` | 29/29 | 隔离 Chromium，面板 320/360/1280 宽、工作台 360/1280 宽，高度均 800。主题、多行输入避让、两端编辑与恢复、凭证拒绝、切聊取消、零页面错误 |
+
+| 历史套件（原断言） | 基线 `0d75246` | 本轮 | 说明 |
+| --- | ---: | ---: | --- |
+| `review-v161-compat.mjs` | 40/40 | 40/40 | 无变化 |
+| `extra.mjs` | 20/20 | 20/20 | 无变化 |
+| `targets.mjs` | 37/40 | 39/40 | T02、T03 恢复，T31 仍失败 |
+| `runtime164.mjs` | 24/25 | 25/25 | R17 恢复 |
+| `regeneration.mjs` | 4/4 | 4/4 | ST 与 TT 事件回放 |
+| `personal.mjs` | 23/26 | 24/26 | P06 恢复，P09、P10 仍失败 |
+
+三项旧断言在基线和新版本都未通过，保留原始失败记录。
+
+- T31 预期切换注入模式后命中已有排序。原夹具把同一本书绑定给宿主，首轮按双绑避让规则没有发请求，切换后才首次排序。另测有可用排序时能复用。
+- P09、P10 预期把 3,692 字的无标题或单一级标题文档整块注入。两例均超出动态预算，返回 `main_inject_over_budget`。按二级标题拆分的 P11 通过。未放宽预算或截断原文。长文建议使用二级标题分段。
+- 静态检查通过。19 个 JS 文件均通过 `node --check`，HTML 240 个唯一 ID、212 个引用键（含两个单选组和一个偏好键）核对通过，CSS 313 对括号配平，生产代码无禁用调用，`git diff --check` 通过。旧扫描器把单选组和偏好键当成 ID，并统计规范文档中的禁用词，已逐项核实。
+
+## 下一步
+
+1. 在 Android TauriTavern 和真实 SillyTavern 使用合成存档。记录宿主、设备、系统和 WebView 版本。只开启高频更新，连续对话超过 20 次，观察逐轮世界书写入数应为零。再单独打开低频整理验证落盘边界。
+2. 模拟物品从甲交给乙，停用本次交接应显示未知。改楼、Swipe、删楼与切分支时核对楼层和请求次数。用测试存档完成一次低频保存后清除其本机缓存，触发召回，确认从匹配的唯一锚点恢复，其他空间不认领。
+3. 核验真实软键盘、多行输入、窄屏主题与系统返回键。保存过程中切聊，确认旧操作不能覆盖新会话。
+4. 有长档瓶颈样本后再评估层级总结、BM25 与可选向量初筛。本次没有开启这些功能。
