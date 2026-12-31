@@ -103,7 +103,7 @@ function renderRetrievedContextBlock(cleanSummary, resolvedEntries) {
     if (lines.length > 1) {
       lines.push('');
     }
-    lines.push('### 前尘记忆（近期衔接与剧情纪要）');
+    lines.push('### 前尘记忆（近期衔接、剧情纪要与实体档案）');
     memoryEntries.forEach((entry, index) => {
       if (index > 0) {
         lines.push('');
@@ -169,8 +169,11 @@ function hasDifferentSource(seenSources, currentSource) {
  *   estimatedTokens: number;
  *   nativeTriggered: boolean;
  *   passthroughConstant?: boolean;
- *   memoryKind?: 'summary';
+ *   memoryKind?: 'summary' | 'character' | 'quest';
  *   memoryMode?: 'recent_continuity' | 'on_demand';
+ *   sourceOrigin?: 'lorebook' | 'new_npc';
+ *   questStatus?: 'active' | 'completed' | 'failed';
+ *   evidenceLevel?: string;
  *   floorRange?: [number, number];
  * }} IncludedCardEntry
  */
@@ -186,10 +189,10 @@ function hasDifferentSource(seenSources, currentSource) {
 const CONSTANT_LARGE_WARNING_SOFT_TOKENS = 4000;
 
 /**
- * 本地回表并按主注入预算与双轨注入模式拼装最终提示词 (§4.4, §4.6, v1.6.1–v2.0 Batch 1A)
+ * 本地回表并按主注入预算与双轨注入模式拼装最终提示词 (§4.4, §4.6, v1.6.1–v2.0 Batch 1B)
  * - 蓝灯直通词条无条件全量透传，不参与检索预算扣减、绝不截断或因预算跳过
- * - mainInjectBudget 独立约束全部动态内容（绿灯/外挂文档 + 前尘近期衔接/按需纪要 + 可选摘要），从 0 起算
- * - 当存在前尘记忆时，按卷宗动态参考上限（默认 2500t）与前尘参考上限（默认 1500t）分账，合计受 mainInjectBudget 约束
+ * - mainInjectBudget 独立约束全部动态内容（绿灯/外挂文档 + 前尘近期衔接/按需纪要/实体卡 + 可选摘要），从 0 起算
+ * - 当存在前尘记忆时，按卷宗动态参考上限（默认 2500t）与前尘参考上限（默认 1500t）分账，且单轮前尘硬上限 <= 10 条（近期衔接 <=3、历史纪要 <=3、实体卡 <=4）
  *
  * @param {{
  *   summary: string;
@@ -200,6 +203,9 @@ const CONSTANT_LARGE_WARNING_SOFT_TOKENS = 4000;
  *   mainInjectBudget: number;
  *   lorebookBudgetCap?: number;
  *   memoryBudgetCap?: number;
+ *   maxRecentSummaries?: number;
+ *   maxOnDemandSummaries?: number;
+ *   maxOnDemandEntities?: number;
  *   injectionMode?: 'cache_first' | 'native_trigger';
  *   enableSummary?: boolean;
  *   hostSupportsNone?: boolean;
@@ -251,6 +257,10 @@ export function buildRetrievedContextPrompt(params) {
     1,
     Math.round(Number(params.maxTriggerCodepoints) || MAX_NATIVE_TRIGGER_CODEPOINTS),
   );
+  const maxRecentCap = Math.min(3, Math.max(0, Number(params.maxRecentSummaries ?? 3)));
+  const maxOnDemandSummaryCap = Math.min(3, Math.max(0, Number(params.maxOnDemandSummaries ?? 3)));
+  const maxOnDemandEntityCap = Math.min(4, Math.max(0, Number(params.maxOnDemandEntities ?? 4)));
+  const MAX_TOTAL_MEMORY_PER_TURN = 10;
 
   /** @type {string[]} */
   const notes = [];
@@ -277,7 +287,7 @@ export function buildRetrievedContextPrompt(params) {
     });
   }
 
-  // 0.5 准备近期衔接直发的前尘纪要（v2.0 Batch 1A §2.4.2，按 sourceKey 去重，受前尘参考上限与动态总上限约束）
+  // 0.5 准备近期衔接直发的前尘纪要（v2.0 Batch 1B §2.4，严格 <=3 条，按 sourceKey 去重，受前尘参考上限与动态总上限约束）
   /**
    * @typedef {{
    *   sourceKey: string;
@@ -285,8 +295,11 @@ export function buildRetrievedContextPrompt(params) {
    *   content: string;
    *   source: 'memory';
    *   passthroughConstant: false;
-   *   memoryKind: 'summary';
+   *   memoryKind: 'summary' | 'character' | 'quest';
    *   memoryMode: 'recent_continuity' | 'on_demand';
+   *   sourceOrigin?: 'lorebook' | 'new_npc';
+   *   questStatus?: 'active' | 'completed' | 'failed';
+   *   evidenceLevel?: string;
    *   floorRange?: [number, number];
    * }} PreparedMemoryEntry
    */
@@ -294,6 +307,7 @@ export function buildRetrievedContextPrompt(params) {
   const preparedRecentMemories = [];
   const seenMemorySourceKeys = new Set();
   for (const mEntry of params.recentMemoryEntries || []) {
+    if (preparedRecentMemories.length >= maxRecentCap) break;
     if (!mEntry || typeof mEntry.content !== 'string' || !mEntry.content.trim()) continue;
     const sk = typeof mEntry.sourceKey === 'string' ? mEntry.sourceKey : '';
     if (sk && seenMemorySourceKeys.has(sk)) continue;
@@ -328,6 +342,8 @@ export function buildRetrievedContextPrompt(params) {
   const directStaticEntries = [];
   /** @type {PreparedMemoryEntry[]} */
   const directOnDemandMemories = [];
+  let onDemandSummaryCount = 0;
+  let onDemandEntityCount = 0;
   /** @type {string[]} */
   const nativeTriggeredTitles = [];
   /** @type {IncludedCardEntry[]} */
@@ -350,6 +366,17 @@ export function buildRetrievedContextPrompt(params) {
       if (seenMemorySourceKeys.has(found.sourceKey)) {
         continue;
       }
+      const mKind =
+        found.meta?.memoryKind === 'character' || found.meta?.memoryKind === 'quest'
+          ? found.meta.memoryKind
+          : 'summary';
+      if (mKind === 'summary') {
+        if (onDemandSummaryCount >= maxOnDemandSummaryCap) continue;
+        onDemandSummaryCount += 1;
+      } else {
+        if (onDemandEntityCount >= maxOnDemandEntityCap) continue;
+        onDemandEntityCount += 1;
+      }
       seenMemorySourceKeys.add(found.sourceKey);
       const titleGuard = guardClosingTagBreakout(found.title);
       const contentGuard = guardClosingTagBreakout(found.content);
@@ -362,8 +389,11 @@ export function buildRetrievedContextPrompt(params) {
         content: contentGuard.text,
         source: 'memory',
         passthroughConstant: false,
-        memoryKind: 'summary',
+        memoryKind: mKind,
         memoryMode: found.meta?.memoryMode === 'recent_continuity' ? 'recent_continuity' : 'on_demand',
+        ...(found.meta?.sourceOrigin ? { sourceOrigin: found.meta.sourceOrigin } : {}),
+        ...(found.meta?.questStatus ? { questStatus: found.meta.questStatus } : {}),
+        ...(found.meta?.evidenceLevel ? { evidenceLevel: found.meta.evidenceLevel } : {}),
         ...(Array.isArray(found.meta?.floorRange)
           ? { floorRange: /** @type {[number, number]} */ ([...found.meta.floorRange]) }
           : {}),
@@ -548,9 +578,9 @@ export function buildRetrievedContextPrompt(params) {
     dedupedStaticEntries.push(entry);
   }
 
-  // 2. 蓝灯独立拆账 + 动态总预算分账 (v1.7.1 §2.1 & v2.0 Batch 1A §2.4.2)：
+  // 2. 蓝灯独立拆账 + 动态总预算分账 (v1.7.1 §2.1 & v2.0 Batch 1B §2.4.2)：
   //    - 蓝灯常驻直通词条一律无条件全量透传，不参与 mainInjectBudget 扣减、绝不截断或因预算跳过
-  //    - mainInjectBudget 专供动态内容（卷宗绿灯/文档 + 前尘近期衔接/按需纪要 + 可选摘要），从 0 起算
+  //    - mainInjectBudget 专供动态内容（卷宗绿灯/文档 + 前尘近期衔接/按需纪要/实体卡 + 可选摘要），从 0 起算
   //    - 存在前尘记忆时按卷宗参考上限（默认 2500t）与前尘参考上限（默认 1500t）分账，合计受 mainInjectBudget 约束
   const hasAnyMemoryCandidates =
     preparedRecentMemories.length > 0 || directOnDemandMemories.length > 0;
@@ -578,6 +608,7 @@ export function buildRetrievedContextPrompt(params) {
 
   // 2A. 优先装入近期衔接前尘纪要（<=3条，受前尘上限与动态总上限约束）
   for (const mEntry of preparedRecentMemories) {
+    if (keptMemoryEntries.length >= MAX_TOTAL_MEMORY_PER_TURN) break;
     const candMemOnly = [...keptMemoryEntries, mEntry];
     const candAllDynamic = [...keptGreenEntries, ...candMemOnly];
     if (
@@ -623,8 +654,9 @@ export function buildRetrievedContextPrompt(params) {
     }
   }
 
-  // 2C. 装入按需召回的前尘历史纪要（与近期衔接累计受前尘参考上限及动态总上限约束）
+  // 2C. 装入按需召回的前尘历史纪要与实体卡（总计 <=10 条，与近期衔接累计受前尘参考上限及动态总上限约束）
   for (const mEntry of directOnDemandMemories) {
+    if (keptMemoryEntries.length >= MAX_TOTAL_MEMORY_PER_TURN) break;
     const candMemOnly = [...keptMemoryEntries, mEntry];
     const candAllDynamic = [...keptGreenEntries, ...candMemOnly];
     if (
@@ -815,6 +847,9 @@ export function buildRetrievedContextPrompt(params) {
       passthroughConstant: false,
       memoryKind: e.memoryKind,
       memoryMode: e.memoryMode,
+      ...(e.sourceOrigin ? { sourceOrigin: e.sourceOrigin } : {}),
+      ...(e.questStatus ? { questStatus: e.questStatus } : {}),
+      ...(e.evidenceLevel ? { evidenceLevel: e.evidenceLevel } : {}),
       ...(e.floorRange ? { floorRange: e.floorRange } : {}),
     }),
   );

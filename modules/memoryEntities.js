@@ -1,0 +1,852 @@
+// @ts-check
+/**
+ * ST-SmartRetriever v2.0 Batch 1B 实体记忆卡纯逻辑模块 (memoryEntities.js)
+ *
+ * 严格模块边界：
+ * - 纯函数与数据结构归一化：负责角色动态卡 (character) 与任务/约定卡 (quest) 的
+ *   稳定 entityId 分配、别名匹配、出场校验、卷宗已有 vs 新 NPC 分流、
+ *   新 NPC 原话本地正文证据校验、状态机与证据力度校验、增量合并及快照回退
+ * - 严禁操作 DOM、网络或宿主提示词，严禁引入第三方依赖
+ */
+
+import { hashStringFNV1a } from './config.js';
+import { sanitizeDiagnosticText } from './parser.js';
+
+/**
+ * @typedef {'lorebook' | 'new_npc'} CharacterSourceOrigin
+ */
+
+/**
+ * @typedef {'active' | 'completed' | 'failed'} QuestStatus
+ */
+
+/**
+ * @typedef {'plan' | 'hearsay' | 'speculation' | 'committed' | 'completed'} QuestEvidenceLevel
+ */
+
+/**
+ * @typedef {{
+ *   text: string;
+ *   verified: boolean;
+ *   floor: number | null;
+ * }} VerifiedQuoteItem
+ */
+
+/**
+ * @typedef {{
+ *   title: string;
+ *   keys: string[];
+ *   content: string;
+ * }} StaticLoreMatchItem
+ */
+
+const QUEST_STATUS_LABELS = Object.freeze({
+  active: '进行中',
+  completed: '已完成',
+  failed: '已失效',
+});
+
+const QUEST_EVIDENCE_LABELS = Object.freeze({
+  plan: '计划',
+  hearsay: '转述',
+  speculation: '推测',
+  committed: '已承诺',
+  completed: '已完成',
+});
+
+/**
+ * 归一化实体名称/别名用于比较与稳定哈希
+ * @param {string} raw
+ * @returns {string}
+ */
+export function normalizeEntityNameKey(raw) {
+  if (typeof raw !== 'string') return '';
+  return raw
+    .trim()
+    .toLowerCase()
+    .replace(/[\s·・•\-_—–'"“”‘’「」『』()（）【】[\]<>《》]+/g, '');
+}
+
+/**
+ * 归一化文本用于新 NPC 原话本地子串证据校验（忽略全/半角引号、标点与连续空白差异）
+ * @param {string} raw
+ * @returns {string}
+ */
+export function normalizeForQuoteEvidence(raw) {
+  if (typeof raw !== 'string') return '';
+  return raw
+    .replace(/["'“”‘’「」『』《》<>]/g, '')
+    .replace(/，/g, ',')
+    .replace(/。/g, '.')
+    .replace(/！/g, '!')
+    .replace(/？/g, '?')
+    .replace(/：/g, ':')
+    .replace(/；/g, ';')
+    .replace(/（/g, '(')
+    .replace(/）/g, ')')
+    .replace(/、/g, ',')
+    .replace(/……/g, '...')
+    .replace(/\s+/g, '')
+    .toLowerCase();
+}
+
+/**
+ * 计算不可变稳定 entityId（char_<hash> / quest_<hash>）
+ * @param {'character' | 'quest'} kind
+ * @param {string} canonicalName
+ * @returns {string}
+ */
+export function computeStableEntityId(kind, canonicalName) {
+  const norm = normalizeEntityNameKey(canonicalName) || String(canonicalName || '').trim().toLowerCase();
+  const prefix = kind === 'quest' ? 'quest' : 'char';
+  const h = hashStringFNV1a(`sr_ent_v2::${prefix}::${norm}`).padStart(8, '0').slice(0, 8);
+  return `${prefix}_${h}`;
+}
+
+/**
+ * 归一化字符串数组（去重、裁剪、脱敏）
+ * @param {any} rawList
+ * @param {number} [maxItems]
+ * @param {number} [maxChars]
+ * @returns {string[]}
+ */
+export function cleanStringList(rawList, maxItems = 12, maxChars = 60) {
+  const arr = Array.isArray(rawList)
+    ? rawList
+    : typeof rawList === 'string' && rawList.trim()
+      ? rawList.split(/[、,，;；\n]+/)
+      : [];
+  /** @type {string[]} */
+  const out = [];
+  const seen = new Set();
+  for (const item of arr) {
+    const clean = sanitizeDiagnosticText(typeof item === 'string' ? item : String(item ?? ''), {
+      maxChars,
+      preserveNewlines: false,
+    });
+    if (!clean) continue;
+    const key = normalizeEntityNameKey(clean) || clean.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(clean);
+    if (out.length >= maxItems) break;
+  }
+  return out;
+}
+
+/**
+ * 归一化任务状态
+ * @param {any} raw
+ * @returns {QuestStatus}
+ */
+export function normalizeQuestStatus(raw) {
+  const s = String(raw || '').trim().toLowerCase();
+  if (
+    s === 'completed' ||
+    s === 'done' ||
+    s === 'finished' ||
+    s === '已完成' ||
+    s === '完成' ||
+    s === '已达成'
+  ) {
+    return 'completed';
+  }
+  if (
+    s === 'failed' ||
+    s === 'expired' ||
+    s === 'cancelled' ||
+    s === 'canceled' ||
+    s === 'abandoned' ||
+    s === 'invalid' ||
+    s === '已失效' ||
+    s === '失效' ||
+    s === '失败' ||
+    s === '已放弃' ||
+    s === '已取消'
+  ) {
+    return 'failed';
+  }
+  return 'active';
+}
+
+/**
+ * 归一化任务证据力度
+ * @param {any} raw
+ * @returns {QuestEvidenceLevel}
+ */
+export function normalizeQuestEvidenceLevel(raw) {
+  const s = String(raw || '').trim().toLowerCase();
+  if (s === 'completed' || s === 'done' || s === 'verified_done' || s === '已完成' || s === '已履约') {
+    return 'completed';
+  }
+  if (
+    s === 'committed' ||
+    s === 'promised' ||
+    s === 'confirmed' ||
+    s === 'agreed' ||
+    s === '已承诺' ||
+    s === '承诺' ||
+    s === '已约定'
+  ) {
+    return 'committed';
+  }
+  if (s === 'hearsay' || s === 'rumor' || s === 'reported' || s === '转述' || s === '听闻') {
+    return 'hearsay';
+  }
+  if (s === 'speculation' || s === 'guess' || s === 'inferred' || s === '推测' || s === '猜测') {
+    return 'speculation';
+  }
+  return 'plan';
+}
+
+/**
+ * 获取任务状态中文标签
+ * @param {QuestStatus} status
+ * @returns {string}
+ */
+export function getQuestStatusLabel(status) {
+  return QUEST_STATUS_LABELS[status] || QUEST_STATUS_LABELS.active;
+}
+
+/**
+ * 获取任务证据力度中文标签
+ * @param {QuestEvidenceLevel} level
+ * @returns {string}
+ */
+export function getQuestEvidenceLabel(level) {
+  return QUEST_EVIDENCE_LABELS[level] || QUEST_EVIDENCE_LABELS.plan;
+}
+
+/**
+ * 在已有实体列表中按 entityId 或规范名称/别名匹配（绝不因换称呼重复建卡）
+ * @param {ReadonlyArray<Record<string, any>>} existingEntities
+ * @param {'character' | 'quest'} kind
+ * @param {{ entityId?: string; name: string; aliases?: string[] }} incoming
+ * @returns {Record<string, any> | null}
+ */
+export function matchExistingEntity(existingEntities, kind, incoming) {
+  const candidates = (existingEntities || []).filter((e) => e && e.kind === kind);
+  if (candidates.length === 0) return null;
+
+  const reqEntityId = typeof incoming.entityId === 'string' ? incoming.entityId.trim() : '';
+  if (reqEntityId) {
+    const byId = candidates.find((e) => e.entityId === reqEntityId);
+    if (byId) return byId;
+  }
+
+  const incomingKeys = new Set();
+  const mainKey = normalizeEntityNameKey(incoming.name);
+  if (mainKey) incomingKeys.add(mainKey);
+  for (const a of incoming.aliases || []) {
+    const ak = normalizeEntityNameKey(a);
+    if (ak) incomingKeys.add(ak);
+  }
+  if (incomingKeys.size === 0) return null;
+
+  for (const ent of candidates) {
+    const entMain = normalizeEntityNameKey(ent.name);
+    if (entMain && incomingKeys.has(entMain)) {
+      return ent;
+    }
+    for (const alias of ent.aliases || []) {
+      const ak = normalizeEntityNameKey(alias);
+      if (ak && incomingKeys.has(ak)) {
+        return ent;
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * 校验角色是否在本区间可见对话中实际出场（出场才建卡，严禁为仅在原设世界书里存在的未出场人物建卡）
+ * @param {{ name: string; aliases: string[] }} charInfo
+ * @param {ReadonlyArray<{ floor: number; role: 'user' | 'assistant'; text: string }>} selectedFloors
+ * @param {{ activeCharName?: string; existingEntity?: Record<string, any> | null }} [opts]
+ * @returns {boolean}
+ */
+export function didCharacterAppearInFloors(charInfo, selectedFloors, opts = {}) {
+  if (!Array.isArray(selectedFloors) || selectedFloors.length === 0) {
+    return false;
+  }
+  const namesToCheck = new Set();
+  const pushName = (/** @type {any} */ v) => {
+    const clean = typeof v === 'string' ? v.trim() : '';
+    if (clean) namesToCheck.add(clean);
+  };
+  pushName(charInfo.name);
+  for (const a of charInfo.aliases || []) pushName(a);
+  if (opts.existingEntity) {
+    pushName(opts.existingEntity.name);
+    for (const a of opts.existingEntity.aliases || []) pushName(a);
+  }
+
+  const hasAssistantFloor = selectedFloors.some((f) => f.role === 'assistant');
+  const activeCharNorm = normalizeEntityNameKey(opts.activeCharName || '');
+  if (hasAssistantFloor && activeCharNorm) {
+    for (const n of namesToCheck) {
+      if (normalizeEntityNameKey(n) === activeCharNorm) {
+        return true;
+      }
+    }
+  }
+
+  const joinedNorm = selectedFloors
+    .map((f) => normalizeForQuoteEvidence(f.text))
+    .join('\n');
+  const joinedLower = selectedFloors
+    .map((f) => String(f.text || '').toLowerCase())
+    .join('\n');
+
+  for (const n of namesToCheck) {
+    const rawLower = n.toLowerCase();
+    const norm = normalizeForQuoteEvidence(n);
+    if (rawLower.length >= 1 && joinedLower.includes(rawLower)) {
+      return true;
+    }
+    if (norm.length >= 2 && joinedNorm.includes(norm)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * 对照当前会话有效静态卷宗（外挂世界书 + 独立 Markdown 文档 + 当前角色卡）轻量判定「卷宗已有 vs 新 NPC」
+ * @param {{ name: string; aliases: string[] }} charInfo
+ * @param {ReadonlyArray<StaticLoreMatchItem>} staticLoreItems
+ * @param {string} [activeCharName]
+ * @returns {{ matched: boolean; matchedEntries: StaticLoreMatchItem[] }}
+ */
+export function matchCharacterInStaticLore(charInfo, staticLoreItems, activeCharName = '') {
+  /** @type {string[]} */
+  const charKeys = [];
+  const seen = new Set();
+  const addKey = (/** @type {string} */ s) => {
+    const norm = normalizeEntityNameKey(s);
+    if (norm && norm.length >= 2 && !seen.has(norm)) {
+      seen.add(norm);
+      charKeys.push(norm);
+    }
+  };
+  addKey(charInfo.name);
+  for (const a of charInfo.aliases || []) addKey(a);
+
+  const activeNorm = normalizeEntityNameKey(activeCharName);
+  let matchedByActiveCard = false;
+  if (activeNorm && seen.has(activeNorm)) {
+    matchedByActiveCard = true;
+  }
+
+  /** @type {StaticLoreMatchItem[]} */
+  const matchedEntries = [];
+  for (const item of staticLoreItems || []) {
+    if (!item) continue;
+    const titleNorm = normalizeEntityNameKey(item.title || '');
+    const keyNorms = (item.keys || []).map((k) => normalizeEntityNameKey(k)).filter((k) => k.length >= 2);
+    let hit = false;
+    for (const ck of charKeys) {
+      if (titleNorm && (titleNorm === ck || titleNorm.includes(ck) || ck.includes(titleNorm))) {
+        hit = true;
+        break;
+      }
+      if (keyNorms.some((kn) => kn === ck || kn.includes(ck) || ck.includes(kn))) {
+        hit = true;
+        break;
+      }
+    }
+    if (hit) {
+      matchedEntries.push(item);
+    }
+  }
+
+  return {
+    matched: matchedByActiveCard || matchedEntries.length > 0,
+    matchedEntries,
+  };
+}
+
+/**
+ * 在当前区间已净化可见楼层正文中对原话进行本地归一化子串校验 (§2.1.3 & V43)
+ * @param {ReadonlyArray<string>} rawQuotes
+ * @param {ReadonlyArray<{ floor: number; role: 'user' | 'assistant'; text: string }>} selectedFloors
+ * @returns {{
+ *   items: VerifiedQuoteItem[];
+ *   verifiedCount: number;
+ *   unverifiedCount: number;
+ *   hasUnverifiedQuotes: boolean;
+ * }}
+ */
+export function verifyQuotesInVisibleFloors(rawQuotes, selectedFloors) {
+  const placeholderRegex = /^(?:无|暂无|暂无原话|无原话|无直接发言|未发言|沿用卷宗原设|n\/a|none|null)$/i;
+  const floorNorms = (selectedFloors || []).map((f) => ({
+    floor: f.floor,
+    norm: normalizeForQuoteEvidence(f.text),
+  }));
+
+  /** @type {VerifiedQuoteItem[]} */
+  const items = [];
+  const seen = new Set();
+
+  for (const rawQ of rawQuotes || []) {
+    const cleanQ = sanitizeDiagnosticText(String(rawQ || '').replace(/^["'“”‘’「」『』]+|["'“”‘’「」『』]+$/g, ''), {
+      maxChars: 160,
+      preserveNewlines: false,
+    });
+    if (!cleanQ || placeholderRegex.test(cleanQ)) continue;
+    const normQ = normalizeForQuoteEvidence(cleanQ);
+    if (!normQ || Array.from(normQ).length < 2) continue;
+    if (seen.has(normQ)) continue;
+    seen.add(normQ);
+
+    let matchedFloor = /** @type {number | null} */ (null);
+    for (const fn of floorNorms) {
+      if (fn.norm && fn.norm.includes(normQ)) {
+        matchedFloor = fn.floor;
+        break;
+      }
+    }
+
+    items.push({
+      text: cleanQ,
+      verified: matchedFloor !== null,
+      floor: matchedFloor,
+    });
+    if (items.length >= 3) break;
+  }
+
+  const verifiedCount = items.filter((i) => i.verified).length;
+  const unverifiedCount = items.length - verifiedCount;
+  return {
+    items,
+    verifiedCount,
+    unverifiedCount,
+    hasUnverifiedQuotes: unverifiedCount > 0,
+  };
+}
+
+/**
+ * 判断文本是否直接转抄了静态卷宗原设正文（且未出现在本区间对话中）
+ * @param {string} candidateText
+ * @param {ReadonlyArray<StaticLoreMatchItem>} matchedLoreEntries
+ * @param {ReadonlyArray<{ text: string }>} selectedFloors
+ * @returns {boolean}
+ */
+function isCopiedFromStaticLore(candidateText, matchedLoreEntries, selectedFloors) {
+  const normCand = normalizeForQuoteEvidence(candidateText);
+  if (!normCand || Array.from(normCand).length < 8) return false;
+  const floorsJoined = (selectedFloors || []).map((f) => normalizeForQuoteEvidence(f.text)).join('\n');
+  if (floorsJoined.includes(normCand)) {
+    return false;
+  }
+  for (const lore of matchedLoreEntries || []) {
+    const loreNorm = normalizeForQuoteEvidence(lore.content || '');
+    if (loreNorm && loreNorm.includes(normCand)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * 格式化角色动态卡的 10 个固定结构化字段正文 (§2.1.2)
+ * @param {Record<string, any>} fields
+ * @returns {string}
+ */
+export function formatCharacterCardContent(fields) {
+  const name = fields.name || '未命名角色';
+  const aliases = Array.isArray(fields.aliases) ? fields.aliases.filter(Boolean) : [];
+  const nameDisplay = aliases.length > 0 ? `${name}（别名：${aliases.join('、')}）` : name;
+  const sourceLabel = fields.sourceOrigin === 'lorebook' ? '卷宗已有' : '新NPC';
+  const exps = Array.isArray(fields.keyExperiences) ? fields.keyExperiences.filter(Boolean) : [];
+  const expText = exps.length > 0 ? exps.join('；') : '暂无';
+
+  return [
+    `姓名（含别名）：${nameDisplay}`,
+    `来源：${sourceLabel}`,
+    `性别与年龄：${fields.genderAge || '未知'}`,
+    `当前身份：${fields.identity || '待补充'}`,
+    `外貌与一句介绍：${fields.appearanceIntro || (fields.sourceOrigin === 'lorebook' ? '沿用卷宗原设' : '待补充')}`,
+    `与主角关系：${fields.relationship || '待补充'}`,
+    `当前地点：${fields.location || '未知'}`,
+    `最新近况：${fields.recentStatus || '待补充'}`,
+    `本档关键经历：${expText}`,
+    `底色与语料：${fields.toneAndQuotes || (fields.sourceOrigin === 'lorebook' ? '沿用卷宗原设' : '暂无原话')}`,
+  ].join('\n');
+}
+
+/**
+ * 格式化任务与约定卡的 6 个固定结构化字段正文 (§2.2.1)
+ * @param {Record<string, any>} fields
+ * @returns {string}
+ */
+export function formatQuestCardContent(fields) {
+  const status = normalizeQuestStatus(fields.questStatus);
+  const evidence = normalizeQuestEvidenceLevel(fields.evidenceLevel);
+  return [
+    `名称：${fields.name || '未命名任务'}`,
+    `描述：${fields.description || '待补充'}`,
+    `时限/触发条件：${fields.deadlineOrTrigger || '未明确'}`,
+    `状态：${getQuestStatusLabel(status)}`,
+    `当前进度：${fields.progress || '初始阶段'}`,
+    `证据力度：${getQuestEvidenceLabel(evidence)}`,
+  ].join('\n');
+}
+
+/**
+ * 合并单条角色动态卡提案（含出场校验、来源分流、新 NPC 原话本地校验、卷宗已有防静态转抄与手改保护）
+ * @param {Record<string, any>} rawChar
+ * @param {{
+ *   existingEntities: ReadonlyArray<Record<string, any>>;
+ *   selectedFloors: ReadonlyArray<{ floor: number; role: 'user' | 'assistant'; text: string }>;
+ *   staticLoreItems: ReadonlyArray<StaticLoreMatchItem>;
+ *   activeCharName?: string;
+ *   startFloor: number;
+ *   endFloor: number;
+ * }} ctxInfo
+ * @returns {Record<string, any> | null}
+ */
+export function buildCharacterProposal(rawChar, ctxInfo) {
+  if (!rawChar || typeof rawChar !== 'object') return null;
+
+  const rawName = sanitizeDiagnosticText(
+    rawChar.name || rawChar.character_name || rawChar.title || '',
+    { maxChars: 40, preserveNewlines: false },
+  );
+  if (!rawName) return null;
+
+  const incomingAliases = cleanStringList(rawChar.aliases || rawChar.alias || rawChar.nicknames || [], 8, 30)
+    .filter((a) => normalizeEntityNameKey(a) !== normalizeEntityNameKey(rawName));
+
+  const existing = matchExistingEntity(ctxInfo.existingEntities, 'character', {
+    entityId: rawChar.entity_id || rawChar.entityId || '',
+    name: rawName,
+    aliases: incomingAliases,
+  });
+
+  // 严格遵循出场才建卡：本区间未出场人物绝不新建或伪造更新
+  const appeared = didCharacterAppearInFloors(
+    { name: rawName, aliases: incomingAliases },
+    ctxInfo.selectedFloors,
+    { activeCharName: ctxInfo.activeCharName, existingEntity: existing },
+  );
+  if (!appeared) {
+    return null;
+  }
+
+  const canonicalName = existing?.name || rawName;
+  const mergedAliases = cleanStringList(
+    [
+      ...(existing?.aliases || []),
+      ...(normalizeEntityNameKey(rawName) !== normalizeEntityNameKey(canonicalName) ? [rawName] : []),
+      ...incomingAliases,
+    ],
+    10,
+    30,
+  ).filter((a) => normalizeEntityNameKey(a) !== normalizeEntityNameKey(canonicalName));
+
+  // 判定来源：卷宗已有 (lorebook) vs 新 NPC (new_npc)
+  const loreMatch = matchCharacterInStaticLore(
+    { name: canonicalName, aliases: mergedAliases },
+    ctxInfo.staticLoreItems,
+    ctxInfo.activeCharName,
+  );
+  const rawOrigin = String(rawChar.source_origin || rawChar.sourceOrigin || rawChar.source || '').trim().toLowerCase();
+  /** @type {CharacterSourceOrigin} */
+  const sourceOrigin =
+    loreMatch.matched || existing?.sourceOrigin === 'lorebook' || rawOrigin === 'lorebook' || rawOrigin === '卷宗已有'
+      ? 'lorebook'
+      : 'new_npc';
+
+  const cleanField = (/** @type {any} */ v, maxChars = 160) =>
+    sanitizeDiagnosticText(typeof v === 'string' ? v : '', { maxChars, preserveNewlines: false });
+
+  const prevFields = existing?.fields && typeof existing.fields === 'object' ? existing.fields : {};
+
+  let genderAge = cleanField(rawChar.gender_age || rawChar.genderAge, 40) || prevFields.genderAge || '';
+  let identity = cleanField(rawChar.identity || rawChar.current_identity || rawChar.role, 80) || prevFields.identity || '';
+  let appearanceIntro =
+    cleanField(rawChar.appearance_intro || rawChar.appearanceIntro || rawChar.appearance, 140) ||
+    prevFields.appearanceIntro ||
+    '';
+  const relationship =
+    cleanField(rawChar.relationship || rawChar.relation || rawChar.relation_to_user, 100) ||
+    prevFields.relationship ||
+    '';
+  const location =
+    cleanField(rawChar.location || rawChar.current_location, 80) || prevFields.location || '';
+  const recentStatus =
+    cleanField(rawChar.recent_status || rawChar.recentStatus || rawChar.status, 180) ||
+    prevFields.recentStatus ||
+    '';
+
+  const incomingExps = cleanStringList(
+    rawChar.key_experiences || rawChar.keyExperiences || rawChar.experiences || [],
+    6,
+    120,
+  );
+  const keyExperiences = cleanStringList(
+    [...(Array.isArray(prevFields.keyExperiences) ? prevFields.keyExperiences : []), ...incomingExps],
+    12,
+    120,
+  );
+
+  // 原话本地正文证据校验 & 卷宗已有防静态转抄
+  const rawQuotes = cleanStringList(rawChar.quotes || rawChar.sample_quotes || rawChar.lines || [], 4, 160);
+  const quoteCheck = verifyQuotesInVisibleFloors(rawQuotes, ctxInfo.selectedFloors);
+  let tone = cleanField(rawChar.tone || rawChar.voice || rawChar.tone_and_quotes || rawChar.toneAndQuotes, 140);
+
+  if (sourceOrigin === 'lorebook') {
+    // 卷宗已有角色：严禁转抄静态原设、背景或旧语料
+    if (appearanceIntro && isCopiedFromStaticLore(appearanceIntro, loreMatch.matchedEntries, ctxInfo.selectedFloors)) {
+      appearanceIntro = '沿用卷宗原设';
+    }
+    if (!appearanceIntro) {
+      appearanceIntro = '沿用卷宗原设';
+    }
+    if (tone && isCopiedFromStaticLore(tone, loreMatch.matchedEntries, ctxInfo.selectedFloors)) {
+      tone = '';
+    }
+    // 仅保留确实在本区间可见对话中命中的标志性新台词
+    const verifiedLoreQuotes = quoteCheck.items.filter((q) => q.verified);
+    const quoteParts = verifiedLoreQuotes.map((q) => `「${q.text}」（第 ${q.floor} 楼）`);
+    const parts = [];
+    if (tone && !/^(?:沿用卷宗原设|无|暂无)$/i.test(tone)) parts.push(tone);
+    if (quoteParts.length > 0) parts.push(`本档新台词：${quoteParts.join(' / ')}`);
+    const mergedLoreTone =
+      parts.length > 0
+        ? parts.join('；')
+        : prevFields.toneAndQuotes && prevFields.toneAndQuotes !== '暂无原话'
+          ? prevFields.toneAndQuotes
+          : '沿用卷宗原设';
+
+    const fields = {
+      name: canonicalName,
+      aliases: mergedAliases,
+      sourceOrigin,
+      genderAge,
+      identity,
+      appearanceIntro,
+      relationship,
+      location,
+      recentStatus,
+      keyExperiences,
+      toneAndQuotes: mergedLoreTone,
+      verifiedQuotes: verifiedLoreQuotes,
+      unverifiedQuotes: [],
+    };
+    const mergedContent = formatCharacterCardContent(fields);
+    const entityId = existing?.entityId || computeStableEntityId('character', canonicalName);
+    const title = `人物 · ${canonicalName}`;
+    const userEditedConflict = Boolean(existing?.userEdited);
+
+    return {
+      kind: /** @type {const} */ ('character'),
+      action: existing ? /** @type {const} */ ('update') : /** @type {const} */ ('create'),
+      entityId,
+      existingEntryId: existing?.entryId || '',
+      existingUid: existing?.uid || 0,
+      name: canonicalName,
+      aliases: mergedAliases,
+      sourceOrigin,
+      title: userEditedConflict ? existing.title : title,
+      content: userEditedConflict ? existing.content : mergedContent,
+      suggestedContent: mergedContent,
+      fields,
+      tags: cleanStringList(['人物', '卷宗已有', canonicalName, ...mergedAliases], 8, 30),
+      hasUnverifiedQuotes: false,
+      verifiedQuotes: verifiedLoreQuotes,
+      unverifiedQuotes: [],
+      userEdited: Boolean(existing?.userEdited),
+      userEditedConflict,
+      selected: true,
+      startFloor: ctxInfo.startFloor,
+      endFloor: ctxInfo.endFloor,
+    };
+  }
+
+  // 新 NPC：结合已核实原话（附楼层锚点）与未匹配降级原话（待核实原话）
+  const prevVerified = Array.isArray(prevFields.verifiedQuotes) ? prevFields.verifiedQuotes : [];
+  const allVerifiedMap = new Map();
+  for (const vq of [...prevVerified, ...quoteCheck.items.filter((q) => q.verified)]) {
+    const k = normalizeForQuoteEvidence(vq.text);
+    if (k && !allVerifiedMap.has(k)) allVerifiedMap.set(k, vq);
+  }
+  const verifiedQuotes = Array.from(allVerifiedMap.values()).slice(-3);
+  const unverifiedQuotes = quoteCheck.items.filter((q) => !q.verified);
+
+  /** @type {string[]} */
+  const toneParts = [];
+  if (tone && !/^(?:暂无原话|无|暂无)$/i.test(tone)) {
+    toneParts.push(tone);
+  }
+  if (verifiedQuotes.length > 0) {
+    toneParts.push(
+      `原话：${verifiedQuotes.map((q) => `「${q.text}」（第 ${q.floor} 楼）`).join(' / ')}`,
+    );
+  }
+  if (unverifiedQuotes.length > 0) {
+    toneParts.push(
+      `待核实原话（未匹配正文）：${unverifiedQuotes.map((q) => `「${q.text}」`).join(' / ')}`,
+    );
+  }
+  if (verifiedQuotes.length === 0 && unverifiedQuotes.length === 0) {
+    toneParts.push('暂无原话');
+  }
+
+  const fields = {
+    name: canonicalName,
+    aliases: mergedAliases,
+    sourceOrigin,
+    genderAge,
+    identity,
+    appearanceIntro,
+    relationship,
+    location,
+    recentStatus,
+    keyExperiences,
+    toneAndQuotes: toneParts.join('；'),
+    verifiedQuotes,
+    unverifiedQuotes,
+  };
+  const mergedContent = formatCharacterCardContent(fields);
+  const entityId = existing?.entityId || computeStableEntityId('character', canonicalName);
+  const title = `人物 · ${canonicalName}`;
+  const userEditedConflict = Boolean(existing?.userEdited);
+
+  return {
+    kind: /** @type {const} */ ('character'),
+    action: existing ? /** @type {const} */ ('update') : /** @type {const} */ ('create'),
+    entityId,
+    existingEntryId: existing?.entryId || '',
+    existingUid: existing?.uid || 0,
+    name: canonicalName,
+    aliases: mergedAliases,
+    sourceOrigin,
+    title: userEditedConflict ? existing.title : title,
+    content: userEditedConflict ? existing.content : mergedContent,
+    suggestedContent: mergedContent,
+    fields,
+    tags: cleanStringList(['人物', '新NPC', canonicalName, ...mergedAliases], 8, 30),
+    hasUnverifiedQuotes: unverifiedQuotes.length > 0,
+    verifiedQuotes,
+    unverifiedQuotes,
+    userEdited: Boolean(existing?.userEdited),
+    userEditedConflict,
+    selected: true,
+    startFloor: ctxInfo.startFloor,
+    endFloor: ctxInfo.endFloor,
+  };
+}
+
+/**
+ * 合并单条任务与约定卡提案（含状态机、证据力度防幻觉约束与手改保护，§2.2）
+ * @param {Record<string, any>} rawQuest
+ * @param {{
+ *   existingEntities: ReadonlyArray<Record<string, any>>;
+ *   startFloor: number;
+ *   endFloor: number;
+ * }} ctxInfo
+ * @returns {Record<string, any> | null}
+ */
+export function buildQuestProposal(rawQuest, ctxInfo) {
+  if (!rawQuest || typeof rawQuest !== 'object') return null;
+
+  const rawName = sanitizeDiagnosticText(
+    rawQuest.name || rawQuest.title || rawQuest.quest_name || '',
+    { maxChars: 60, preserveNewlines: false },
+  );
+  if (!rawName) return null;
+
+  const incomingAliases = cleanStringList(rawQuest.aliases || [], 4, 40)
+    .filter((a) => normalizeEntityNameKey(a) !== normalizeEntityNameKey(rawName));
+
+  const existing = matchExistingEntity(ctxInfo.existingEntities, 'quest', {
+    entityId: rawQuest.entity_id || rawQuest.entityId || '',
+    name: rawName,
+    aliases: incomingAliases,
+  });
+
+  const canonicalName = existing?.name || rawName;
+  const mergedAliases = cleanStringList(
+    [
+      ...(existing?.aliases || []),
+      ...(normalizeEntityNameKey(rawName) !== normalizeEntityNameKey(canonicalName) ? [rawName] : []),
+      ...incomingAliases,
+    ],
+    6,
+    40,
+  ).filter((a) => normalizeEntityNameKey(a) !== normalizeEntityNameKey(canonicalName));
+
+  const prevFields = existing?.fields && typeof existing.fields === 'object' ? existing.fields : {};
+  const cleanField = (/** @type {any} */ v, maxChars = 200) =>
+    sanitizeDiagnosticText(typeof v === 'string' ? v : '', { maxChars, preserveNewlines: false });
+
+  const description =
+    cleanField(rawQuest.description || rawQuest.desc || rawQuest.summary, 240) ||
+    prevFields.description ||
+    '';
+  const deadlineOrTrigger =
+    cleanField(rawQuest.deadline_or_trigger || rawQuest.deadlineOrTrigger || rawQuest.deadline || rawQuest.trigger, 120) ||
+    prevFields.deadlineOrTrigger ||
+    '未明确';
+  const progress =
+    cleanField(rawQuest.progress || rawQuest.current_progress, 200) ||
+    prevFields.progress ||
+    '初始阶段';
+
+  let evidenceLevel = normalizeQuestEvidenceLevel(
+    rawQuest.evidence_level || rawQuest.evidenceLevel || rawQuest.evidence || prevFields.evidenceLevel || 'plan',
+  );
+  let questStatus = normalizeQuestStatus(
+    rawQuest.status || rawQuest.quest_status || rawQuest.questStatus || prevFields.questStatus || 'active',
+  );
+
+  // 防幻觉约束：计划 / 转述 / 推测 不得直接标为 已完成！
+  if (
+    questStatus === 'completed' &&
+    (evidenceLevel === 'plan' || evidenceLevel === 'hearsay' || evidenceLevel === 'speculation')
+  ) {
+    questStatus = 'active';
+  }
+  if (evidenceLevel === 'completed' && questStatus === 'active') {
+    questStatus = 'completed';
+  }
+
+  const fields = {
+    name: canonicalName,
+    description,
+    deadlineOrTrigger,
+    questStatus,
+    progress,
+    evidenceLevel,
+  };
+  const mergedContent = formatQuestCardContent(fields);
+  const entityId = existing?.entityId || computeStableEntityId('quest', canonicalName);
+  const title = `任务 · ${canonicalName}`;
+  const userEditedConflict = Boolean(existing?.userEdited);
+  const statusLabel = getQuestStatusLabel(questStatus);
+
+  return {
+    kind: /** @type {const} */ ('quest'),
+    action: existing ? /** @type {const} */ ('update') : /** @type {const} */ ('create'),
+    entityId,
+    existingEntryId: existing?.entryId || '',
+    existingUid: existing?.uid || 0,
+    name: canonicalName,
+    aliases: mergedAliases,
+    questStatus,
+    evidenceLevel,
+    title: userEditedConflict ? existing.title : title,
+    content: userEditedConflict ? existing.content : mergedContent,
+    suggestedContent: mergedContent,
+    fields,
+    tags: cleanStringList(['任务', statusLabel, getQuestEvidenceLabel(evidenceLevel), canonicalName, ...mergedAliases], 8, 30),
+    hasUnverifiedQuotes: false,
+    userEdited: Boolean(existing?.userEdited),
+    userEditedConflict,
+    selected: true,
+    startFloor: ctxInfo.startFloor,
+    endFloor: ctxInfo.endFloor,
+  };
+}

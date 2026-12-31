@@ -15,8 +15,13 @@ export { MAX_SUMMARY_CHARS };
  * @property {number} [importance]
  * @property {string} [category]
  * @property {boolean} [passthroughConstant]
- * @property {'summary'} [memoryKind]
+ * @property {'summary' | 'character' | 'quest'} [memoryKind]
  * @property {'recent_continuity' | 'on_demand'} [memoryMode]
+ * @property {string} [entityId]
+ * @property {'lorebook' | 'new_npc'} [sourceOrigin]
+ * @property {'active' | 'completed' | 'failed'} [questStatus]
+ * @property {string} [evidenceLevel]
+ * @property {number} [lastEndFloor]
  * @property {string} [spaceId]
  * @property {string} [entryId]
  * @property {string} [batchId]
@@ -59,6 +64,7 @@ export { MAX_SUMMARY_CHARS };
  * @typedef {Object} RetrievalConfig
  * @property {number} maxEntries
  * @property {number} [maxMemoryEntries]
+ * @property {number} [maxMemoryEntities]
  * @property {string} systemPrompt
  * @property {'index' | 'full'} [retrievalInputMode]
  * @property {number} [indexPreviewChars]
@@ -183,19 +189,16 @@ function extractValidatedSummary(rawJson, hasUnknownId, warnings) {
 }
 
 /**
- * 对辅助模型返回的 JSON 对象做本地严格校验 (v1.5.1 P1-06, v1.6.1 §2.3 & v1.6.3 §2.1)
+ * 对辅助模型返回的 JSON 对象做本地严格校验 (v1.5.1 P1-06, v1.6.1 §2.3, v1.6.3 §2.1 & v2.0 Batch 1B §2.4)
  * - top_ids 缺失、非数组、为空或无任何有效短 ID 时直接返回 { status: 'empty' }，严禁仅凭摘要注入主提示（用例 15–17）
+ * - 卷宗（<= maxEntries）、前尘历史纪要（<= 3）与前尘实体卡（character + quest <= 4）严格独立分名额、互不挤占
  * - enableSummary !== true 时本地强制丢弃一切返回摘要（即使自定义提示词或模型仍返回 summary）
- * - enableSummary === true 时：
- *   - 即使 top_ids 为空数组 []（合法空命中），若模型返回了合法长度内的非空 summary，仍保留于 result.summary 供调试面板仅预览展示（绝不注入主提示）
- *   - summary 超过 400 Unicode 码点（严格区分 400 与 401）整体舍弃摘要，保留合法原文（用例 18）
- *   - top_ids 包含快照外未知短 ID 时整体舍弃摘要防幻觉，保留合法原文（用例 19）
  *
  * @param {any} rawJson
  * @param {ReadonlyArray<Readonly<StandardEntry>>} entries
  * @param {number} maxEntries
  * @param {RetrievalDiagnostics} [diagnostics]
- * @param {{ enableSummary?: boolean }} [options]
+ * @param {{ enableSummary?: boolean; maxMemoryEntries?: number; maxMemoryEntities?: number }} [options]
  * @returns {RetrievalResult}
  */
 export function validateAndMapModelSelection(
@@ -251,14 +254,27 @@ export function validateAndMapModelSelection(
   /** @type {RankedEntryRef[]} */
   const ranked = [];
   const limit = Math.max(1, Number(maxEntries) || 8);
-  const memoryLimit = Math.max(
-    0,
-    options?.maxMemoryEntries !== undefined && Number.isFinite(Number(options.maxMemoryEntries))
-      ? Number(options.maxMemoryEntries)
-      : 3,
+  const memorySummaryLimit = Math.min(
+    3,
+    Math.max(
+      0,
+      options?.maxMemoryEntries !== undefined && Number.isFinite(Number(options.maxMemoryEntries))
+        ? Number(options.maxMemoryEntries)
+        : 3,
+    ),
+  );
+  const memoryEntityLimit = Math.min(
+    4,
+    Math.max(
+      0,
+      options?.maxMemoryEntities !== undefined && Number.isFinite(Number(options.maxMemoryEntities))
+        ? Number(options.maxMemoryEntities)
+        : 4,
+    ),
   );
   let staticCount = 0;
-  let memoryCount = 0;
+  let memorySummaryCount = 0;
+  let memoryEntityCount = 0;
 
   for (const rawId of rawJson.top_ids) {
     if (typeof rawId !== 'string') {
@@ -277,8 +293,14 @@ export function validateAndMapModelSelection(
     }
     seenSourceKeys.add(matched.sourceKey);
     if (matched.source === 'memory') {
-      if (memoryCount < memoryLimit) {
-        memoryCount += 1;
+      const mKind = matched.meta?.memoryKind;
+      if (mKind === 'character' || mKind === 'quest') {
+        if (memoryEntityCount < memoryEntityLimit) {
+          memoryEntityCount += 1;
+          ranked.push(Object.freeze({ sourceKey: matched.sourceKey, version: matched.version }));
+        }
+      } else if (memorySummaryCount < memorySummaryLimit) {
+        memorySummaryCount += 1;
         ranked.push(Object.freeze({ sourceKey: matched.sourceKey, version: matched.version }));
       }
     } else if (staticCount < limit) {

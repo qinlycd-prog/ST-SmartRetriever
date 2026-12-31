@@ -731,7 +731,7 @@ function buildInlineCardElement(snapshot, prevState = {}) {
   tabPanels.set('archive', archivePanel);
   bodyEl.appendChild(archivePanel);
 
-  // 2E. 「前尘」Tab 面板（数据驱动亮出，展示 纪要 来源角标与 近期衔接/按需召回 模式 v2.0 Batch 1A §2.4.2）
+  // 2E. 「前尘」Tab 面板（数据驱动亮出，展示 纪要·衔接 / 纪要 / 人物·新NPC / 人物 / 任务·进行中 / 任务·归档 角标 v2.0 Batch 1B §2.4.3）
   if (hasMemories) {
     const memoryPanel = document.createElement('div');
     memoryPanel.className = 'st-sr-ic-panel';
@@ -752,17 +752,27 @@ function buildInlineCardElement(snapshot, prevState = {}) {
       const tagsBox = document.createElement('span');
       tagsBox.className = 'st-sr-ic-entry-tags';
 
+      const memKind =
+        typeof mem === 'object' && (mem?.memoryKind === 'character' || mem?.memoryKind === 'quest')
+          ? mem.memoryKind
+          : 'summary';
+      const isRecentCont = typeof mem === 'object' && mem?.memoryMode === 'recent_continuity';
+
       const srcTag = document.createElement('span');
       srcTag.className = 'st-sr-ic-source-tag';
       srcTag.setAttribute('data-source', 'memory');
-      srcTag.textContent = '纪要';
+      srcTag.setAttribute('data-memory-kind', memKind);
+      if (memKind === 'character') {
+        srcTag.textContent = mem?.sourceOrigin === 'new_npc' ? '人物·新NPC' : '人物';
+      } else if (memKind === 'quest') {
+        srcTag.textContent = mem?.questStatus === 'active' ? '任务·进行中' : '任务·归档';
+      } else {
+        srcTag.textContent = isRecentCont ? '纪要·衔接' : '纪要';
+      }
 
       const modeTag = document.createElement('span');
       modeTag.className = 'st-sr-ic-mode-tag';
-      modeTag.textContent =
-        typeof mem === 'object' && mem?.memoryMode === 'recent_continuity'
-          ? '近期衔接'
-          : '按需召回';
+      modeTag.textContent = isRecentCont ? '近期衔接' : '按需召回';
 
       tagsBox.appendChild(srcTag);
       tagsBox.appendChild(modeTag);
@@ -3503,6 +3513,8 @@ function bindPanelControls() {
 
 /** @type {import('./modules/memoryManager.js').MemorySummaryRecord | null} */
 let activeMemoryDraft = null;
+/** @type {'all' | 'summary' | 'character' | 'quest'} */
+let activeMemoryFilter = 'all';
 let memoryOpInProgress = false;
 let memoryRenderGen = 0;
 
@@ -3527,9 +3539,109 @@ function setMemoryErrorSnippetUI(snippetText = '') {
 }
 
 /**
- * 渲染设置面板「前尘记忆管理（手动区间纪要）」区块 (v2.0 Batch 1A §2.3.2 & v2.0.0-alpha.2)
+ * 渲染单类实体提案卡片组（人物动态卡 / 任务与约定卡，支持勾选、操作/状态徽章与直接手改正文，纯 DOM 零 innerHTML）
+ * @param {HTMLDetailsElement | null} detailsEl
+ * @param {HTMLElement | null} summaryEl
+ * @param {HTMLElement | null} listEl
+ * @param {Array<Record<string, any>>} items
+ * @param {'character' | 'quest'} kind
+ * @param {boolean} readOnly
+ */
+function renderEntityProposalGroupUI(detailsEl, summaryEl, listEl, items, kind, readOnly) {
+  if (!detailsEl || !summaryEl || !listEl) return;
+  listEl.replaceChildren();
+  if (!Array.isArray(items) || items.length === 0) {
+    detailsEl.open = false;
+    detailsEl.hidden = true;
+    summaryEl.textContent = kind === 'character' ? '角色动态卡提案（0）' : '任务与约定卡提案（0）';
+    return;
+  }
+
+  const warnCount = items.filter((i) => i.hasUnverifiedQuotes).length;
+  const baseLabel = kind === 'character' ? '角色动态卡提案' : '任务与约定卡提案';
+  summaryEl.textContent =
+    warnCount > 0
+      ? `${baseLabel}（${items.length} · 含 ${warnCount} 条待核实原话）`
+      : `${baseLabel}（${items.length}）`;
+  detailsEl.hidden = false;
+  detailsEl.open = true;
+
+  for (const item of items) {
+    const card = document.createElement('div');
+    card.className = 'st-sr-mem-proposal-card';
+    card.dataset.entityId = String(item.entityId || '');
+    card.dataset.entityKind = kind;
+
+    const head = document.createElement('div');
+    head.className = 'st-sr-mem-proposal-head';
+
+    const checkLabel = document.createElement('label');
+    checkLabel.className = 'st-sr-mem-proposal-check';
+    const cb = document.createElement('input');
+    cb.type = 'checkbox';
+    cb.checked = item.selected !== false;
+    cb.disabled = readOnly;
+    cb.addEventListener('change', () => {
+      item.selected = cb.checked;
+    });
+    const titleSpan = document.createElement('span');
+    titleSpan.textContent = String(item.title || item.name || '实体卡片');
+    checkLabel.appendChild(cb);
+    checkLabel.appendChild(titleSpan);
+    head.appendChild(checkLabel);
+
+    const actionBadge = document.createElement('span');
+    actionBadge.className = 'st-sr-mem-badge';
+    actionBadge.textContent = item.action === 'update' ? '增量更新' : '新建';
+    head.appendChild(actionBadge);
+
+    const typeBadge = document.createElement('span');
+    typeBadge.className = `st-sr-mem-badge ${kind === 'character' ? 'is-character' : 'is-quest'}`;
+    if (kind === 'character') {
+      typeBadge.textContent = item.sourceOrigin === 'lorebook' ? '卷宗已有' : '新NPC';
+    } else {
+      typeBadge.textContent =
+        item.questStatus === 'completed'
+          ? '已完成'
+          : item.questStatus === 'failed'
+            ? '已失效'
+            : '进行中';
+    }
+    head.appendChild(typeBadge);
+
+    if (item.hasUnverifiedQuotes) {
+      const warnBadge = document.createElement('span');
+      warnBadge.className = 'st-sr-mem-badge is-warn';
+      warnBadge.textContent = '待核实原话';
+      head.appendChild(warnBadge);
+    }
+
+    if (item.userEditedConflict) {
+      const lockBadge = document.createElement('span');
+      lockBadge.className = 'st-sr-mem-badge is-warn';
+      lockBadge.textContent = '已手改保护';
+      head.appendChild(lockBadge);
+    }
+
+    const area = document.createElement('textarea');
+    area.className = 'text_pole st-sr-textarea st-sr-mem-card-textarea';
+    area.rows = kind === 'character' ? 5 : 4;
+    area.readOnly = readOnly;
+    area.value = typeof item.editedContent === 'string' ? item.editedContent : String(item.content || '');
+    area.addEventListener('input', () => {
+      item.editedContent = area.value;
+    });
+
+    card.appendChild(head);
+    card.appendChild(area);
+    listEl.appendChild(card);
+  }
+}
+
+/**
+ * 渲染设置面板「前尘记忆管理（手动区间纪要与实体卡）」区块 (v2.0 Batch 1B §2.4.3)
  * - 纯 DOM 渲染，零 innerHTML，360px 移动端零横向溢出
- * - 按 draftBatchId 精准识别新草稿与在编草稿：新草稿必然回填标题与正文，后续重渲染不清空用户手改内容
+ * - 按 draftBatchId 精准识别新草稿与在编草稿：新草稿必然回填纪要与实体提案，后续重渲染不清空用户手改内容
  * @param {{ preserveInputs?: boolean; forceFillDraft?: boolean }} [opts]
  */
 async function renderMemoryManagementUI(opts = {}) {
@@ -3550,8 +3662,15 @@ async function renderMemoryManagementUI(opts = {}) {
   const draftBox = queryPanelEl('st_sr_mem_draft_box');
   const draftTitleInput = /** @type {HTMLInputElement | null} */ (queryPanelEl('st_sr_mem_draft_title'));
   const draftContentArea = /** @type {HTMLTextAreaElement | null} */ (queryPanelEl('st_sr_mem_draft_content'));
+  const charsDetails = /** @type {HTMLDetailsElement | null} */ (queryPanelEl('st_sr_mem_draft_chars_details'));
+  const charsSummary = queryPanelEl('st_sr_mem_draft_chars_summary');
+  const charsList = queryPanelEl('st_sr_mem_draft_chars_list');
+  const questsDetails = /** @type {HTMLDetailsElement | null} */ (queryPanelEl('st_sr_mem_draft_quests_details'));
+  const questsSummary = queryPanelEl('st_sr_mem_draft_quests_summary');
+  const questsList = queryPanelEl('st_sr_mem_draft_quests_list');
   const commitBtn = /** @type {HTMLButtonElement | null} */ (queryPanelEl('st_sr_mem_commit_btn'));
   const retryBtn = /** @type {HTMLButtonElement | null} */ (queryPanelEl('st_sr_mem_retry_btn'));
+  const filterBar = queryPanelEl('st_sr_mem_filter_bar');
   const entriesList = queryPanelEl('st_sr_mem_entries_list');
 
   const info = await inspectCurrentMemorySpaceForUI(getHostContext());
@@ -3614,13 +3733,19 @@ async function renderMemoryManagementUI(opts = {}) {
     }
   }
 
-  // 待核对/同步失败提案 或 预览草稿展示
+  // 待核对/同步失败提案 或 预览草稿展示（含角色动态卡与任务卡多卡片提案）
   const activePending = space.pendingBatch;
   const shownDraft = activePending || activeMemoryDraft;
   if (draftBox && draftTitleInput && draftContentArea && commitBtn && retryBtn) {
     if (shownDraft) {
       const draftKey = String(shownDraft.batchId || shownDraft.entryId || '');
       const isNewDraft = !draftKey || draftBox.dataset.draftBatchId !== draftKey;
+      const isRetryPending = Boolean(
+        activePending &&
+          (activePending.status === 'sync_failed' ||
+            activePending.status === 'deferred_foreground_busy' ||
+            activePending.status === 'pending_commit'),
+      );
       draftBox.hidden = false;
       if (opts.forceFillDraft || isNewDraft || !opts.preserveInputs) {
         draftTitleInput.value = shownDraft.title || '';
@@ -3630,14 +3755,19 @@ async function renderMemoryManagementUI(opts = {}) {
         if (draftKey) {
           draftBox.dataset.draftBatchId = draftKey;
         }
+        const proposalSource = isRetryPending
+          ? Array.isArray(shownDraft.batchEntities)
+            ? shownDraft.batchEntities
+            : []
+          : Array.isArray(shownDraft.entityProposals)
+            ? shownDraft.entityProposals
+            : [];
+        const charItems = proposalSource.filter((x) => x && x.kind === 'character');
+        const questItems = proposalSource.filter((x) => x && x.kind === 'quest');
+        renderEntityProposalGroupUI(charsDetails, charsSummary, charsList, charItems, 'character', isRetryPending);
+        renderEntityProposalGroupUI(questsDetails, questsSummary, questsList, questItems, 'quest', isRetryPending);
       }
-      draftContentArea.readOnly = Boolean(shownDraft.noNewFacts);
-      const isRetryPending = Boolean(
-        activePending &&
-          (activePending.status === 'sync_failed' ||
-            activePending.status === 'deferred_foreground_busy' ||
-            activePending.status === 'pending_commit'),
-      );
+      draftContentArea.readOnly = Boolean(shownDraft.noNewFacts || isRetryPending);
       retryBtn.hidden = !isRetryPending;
       commitBtn.hidden = isRetryPending;
     } else {
@@ -3646,32 +3776,68 @@ async function renderMemoryManagementUI(opts = {}) {
       draftTitleInput.value = '';
       draftContentArea.value = '';
       draftContentArea.readOnly = false;
+      renderEntityProposalGroupUI(charsDetails, charsSummary, charsList, [], 'character', false);
+      renderEntityProposalGroupUI(questsDetails, questsSummary, questsList, [], 'quest', false);
       retryBtn.hidden = true;
       commitBtn.hidden = false;
     }
   }
 
-  // 已确认/已停用/已失效纪要列表
+  // 同步筛选按钮高亮态
+  if (filterBar) {
+    const btns = filterBar.querySelectorAll('.st-sr-mem-filter-btn');
+    for (const btn of btns) {
+      const fVal = btn.getAttribute('data-mem-filter') || 'all';
+      btn.classList.toggle('is-active', fVal === activeMemoryFilter);
+    }
+  }
+
+  // 已落盘前尘卡片浏览区（纪要 + 角色动态卡 + 任务与约定卡，按筛选器过滤，支持单条停用/启用）
   if (entriesList) {
     entriesList.replaceChildren();
-    const visibleRecords = (space.entries || []).filter((e) => !e.noNewFacts);
-    if (visibleRecords.length === 0) {
+    const summaryCards = (space.entries || [])
+      .filter((e) => !e.noNewFacts)
+      .map((e) => ({ ...e, _cardKind: /** @type {const} */ ('summary') }));
+    const entityCards = (space.entities || []).map((e) => ({
+      ...e,
+      _cardKind: /** @type {'character' | 'quest'} */ (e.kind === 'quest' ? 'quest' : 'character'),
+    }));
+    const allCards = [...summaryCards, ...entityCards];
+    const filteredCards =
+      activeMemoryFilter === 'all'
+        ? allCards
+        : allCards.filter((c) => c._cardKind === activeMemoryFilter);
+
+    if (filteredCards.length === 0) {
       const emptyEl = document.createElement('div');
       emptyEl.className = 'st-sr-hint';
-      emptyEl.textContent = '（尚无已确认纪要）';
+      emptyEl.textContent =
+        activeMemoryFilter === 'all' ? '（尚无已落盘前尘卡片）' : '（当前筛选分类下暂无卡片）';
       entriesList.appendChild(emptyEl);
     } else {
-      for (const rec of visibleRecords) {
+      for (const rec of filteredCards) {
         const item = document.createElement('div');
         item.className = 'st-sr-mem-entry-item';
         item.dataset.entryId = rec.entryId;
+        item.dataset.cardKind = rec._cardKind;
 
         const head = document.createElement('div');
         head.className = 'st-sr-mem-entry-head';
 
-        const titleEl = document.createElement('span');
-        titleEl.className = 'st-sr-mem-entry-title';
-        titleEl.textContent = rec.title;
+        const titleWrap = document.createElement('span');
+        titleWrap.className = 'st-sr-mem-entry-title';
+        titleWrap.textContent = rec.title;
+
+        const badge = document.createElement('span');
+        badge.className = `st-sr-mem-badge ${rec._cardKind === 'character' ? 'is-character' : rec._cardKind === 'quest' ? 'is-quest' : ''}`;
+        if (rec._cardKind === 'character') {
+          badge.textContent = /** @type {any} */ (rec).sourceOrigin === 'new_npc' ? '人物·新NPC' : '人物';
+        } else if (rec._cardKind === 'quest') {
+          const qs = /** @type {any} */ (rec).questStatus;
+          badge.textContent = qs === 'completed' ? '任务·已完成' : qs === 'failed' ? '任务·已失效' : '任务·进行中';
+        } else {
+          badge.textContent = '纪要';
+        }
 
         const toggleBtn = document.createElement('button');
         toggleBtn.type = 'button';
@@ -3689,7 +3855,8 @@ async function renderMemoryManagementUI(opts = {}) {
           await renderMemoryManagementUI({ preserveInputs: true });
         });
 
-        head.appendChild(titleEl);
+        head.appendChild(titleWrap);
+        head.appendChild(badge);
         head.appendChild(toggleBtn);
 
         const metaEl = document.createElement('div');
@@ -3700,7 +3867,11 @@ async function renderMemoryManagementUI(opts = {}) {
             ? '用户已停用（不复活）'
             : '生效中（绿灯按需/衔接）';
         const editLabel = rec.userEdited ? ' · 已手改保护' : '';
-        metaEl.textContent = `区间 ${rec.startFloor}–${rec.endFloor} 层 · ${statusLabel}${editLabel}`;
+        const rangeLabel =
+          rec._cardKind === 'summary'
+            ? `区间 ${/** @type {any} */ (rec).startFloor}–${/** @type {any} */ (rec).endFloor} 层`
+            : `更新至第 ${/** @type {any} */ (rec).lastEndFloor || 0} 楼`;
+        metaEl.textContent = `${rangeLabel} · ${statusLabel}${editLabel}`;
 
         const previewEl = document.createElement('div');
         previewEl.className = 'st-sr-mem-entry-preview';
@@ -3720,7 +3891,7 @@ async function renderMemoryManagementUI(opts = {}) {
 }
 
 /**
- * 绑定「前尘记忆管理」交互事件（提炼预览、手改落盘、仅重试同步、放弃草稿、归属确认）
+ * 绑定「前尘记忆管理」交互事件（提炼预览、多卡片勾选手改落盘、仅重试同步、放弃草稿、归属确认与分类筛选）
  */
 function bindMemoryManagementControls() {
   const startInput = /** @type {HTMLInputElement | null} */ (queryPanelEl('st_sr_mem_start_floor'));
@@ -3730,6 +3901,7 @@ function bindMemoryManagementControls() {
   const retryBtn = /** @type {HTMLButtonElement | null} */ (queryPanelEl('st_sr_mem_retry_btn'));
   const discardBtn = /** @type {HTMLButtonElement | null} */ (queryPanelEl('st_sr_mem_discard_btn'));
   const confirmBindBtn = /** @type {HTMLButtonElement | null} */ (queryPanelEl('st_sr_mem_confirm_bind_btn'));
+  const filterBar = queryPanelEl('st_sr_mem_filter_bar');
   const feedbackEl = queryPanelEl('st_sr_mem_feedback');
   const draftTitleInput = /** @type {HTMLInputElement | null} */ (queryPanelEl('st_sr_mem_draft_title'));
   const draftContentArea = /** @type {HTMLTextAreaElement | null} */ (queryPanelEl('st_sr_mem_draft_content'));
@@ -3737,6 +3909,24 @@ function bindMemoryManagementControls() {
   const setFeedback = (/** @type {string} */ msg) => {
     if (feedbackEl) feedbackEl.textContent = msg;
   };
+
+  if (filterBar) {
+    const filterBtns = filterBar.querySelectorAll('.st-sr-mem-filter-btn');
+    for (const btn of filterBtns) {
+      btn.addEventListener('click', () => {
+        const nextFilter = btn.getAttribute('data-mem-filter');
+        if (
+          nextFilter === 'all' ||
+          nextFilter === 'summary' ||
+          nextFilter === 'character' ||
+          nextFilter === 'quest'
+        ) {
+          activeMemoryFilter = nextFilter;
+          void renderMemoryManagementUI({ preserveInputs: true });
+        }
+      });
+    }
+  }
 
   if (startInput) {
     startInput.addEventListener('input', () => {
@@ -3763,7 +3953,7 @@ function bindMemoryManagementControls() {
       memoryOpInProgress = true;
       extractBtn.disabled = true;
       setMemoryErrorSnippetUI('');
-      setFeedback('正在调用辅助模型提炼所选区间纪要（仅取材授权可见对话）...');
+      setFeedback('正在调用辅助模型联合提炼所选区间纪要与实体档案（仅取材授权可见对话）...');
       try {
         const sFloor = Number(startInput?.value) || 1;
         const eFloor = Number(endInput?.value) || sFloor;
@@ -3783,8 +3973,14 @@ function bindMemoryManagementControls() {
         }
         activeMemoryDraft = res.proposal;
         setMemoryErrorSnippetUI('');
+        const cCount = Array.isArray(res.characterProposals) ? res.characterProposals.length : 0;
+        const qCount = Array.isArray(res.questProposals) ? res.questProposals.length : 0;
+        const extraParts = [];
+        if (cCount > 0) extraParts.push(`${cCount} 张人物卡`);
+        if (qCount > 0) extraParts.push(`${qCount} 张任务卡`);
+        const extraSuffix = extraParts.length > 0 ? `（含 ${extraParts.join('、')}）` : '';
         setFeedback(
-          `已提炼 ${res.targetRange[0]}–${res.targetRange[1]} 层纪要草稿，可在下方手改后点击「确认落盘」。`,
+          `已提炼 ${res.targetRange[0]}–${res.targetRange[1]} 层纪要草稿${extraSuffix}，可在下方勾选手改后点击「确认落盘」。`,
         );
         await renderMemoryManagementUI({ preserveInputs: true, forceFillDraft: true });
       } finally {
@@ -3801,11 +3997,19 @@ function bindMemoryManagementControls() {
       commitBtn.disabled = true;
       setFeedback('正在安全落盘并执行独立持久化核验...');
       try {
+        const entitySelections = Array.isArray(activeMemoryDraft.entityProposals)
+          ? activeMemoryDraft.entityProposals.map((ep) => ({
+              entityId: ep.entityId,
+              selected: ep.selected !== false,
+              ...(typeof ep.editedContent === 'string' ? { editedContent: ep.editedContent } : {}),
+            }))
+          : [];
         const res = await commitMemorySummaryProposal(getHostContext, activeMemoryDraft, {
           editedTitle: draftTitleInput?.value ?? activeMemoryDraft.title,
           editedContent: activeMemoryDraft.noNewFacts
             ? ''
             : draftContentArea?.value ?? activeMemoryDraft.content,
+          entitySelections,
         });
         setFeedback(res.userMessage);
         if (res.ok) {

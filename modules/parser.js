@@ -364,10 +364,10 @@ export function extractJsonPayload(rawText) {
 }
 
 /**
- * 手动区间纪要专用响应解析器 (v2.0.0-alpha.2)：
- * 1. 优先解析 JSON（兼容代码块包裹 JSON 及 summary / content / text / body 字段别名）
- * 2. 若 JSON 解析成功但正文为空（含模型返回 no_new_facts: true 交白卷），明确判定失败，绝不回落为把原始 JSON 当正文
- * 3. 若模型输出非 JSON 纯文本纪要，剥离思考块与外层围栏后按纯文本纪要兜底提取标题与正文；
+ * 手动区间纪要与实体卡联合响应解析器 (v2.0.0-alpha.3 Batch 1B)：
+ * 1. 优先解析 JSON（兼容代码块包裹 JSON、summary / content / text / body 字段别名，以及联动产出的 characters[] 与 quests[]）
+ * 2. 若 JSON 解析成功但纪要正文为空（含模型返回 no_new_facts: true 交白卷），明确判定失败，绝不回落为把原始 JSON 当正文
+ * 3. 若模型输出非 JSON 纯文本纪要，剥离思考块与外层围栏后按纯文本纪要兜底提取标题与正文（characters/quests 置空数组）；
  *    若疑似截断/损坏 JSON 语法或仍无有效文本内容，判定失败
  *
  * @param {string} rawText
@@ -378,6 +378,8 @@ export function extractJsonPayload(rawText) {
  *         title: string;
  *         summary: string;
  *         tags: string[];
+ *         characters: Record<string, any>[];
+ *         quests: Record<string, any>[];
  *         no_new_facts: false;
  *         parseMode: 'json' | 'plain_text';
  *       };
@@ -395,39 +397,107 @@ export function extractMemorySummaryPayload(rawText) {
     return { ok: false, reason: 'empty_response', rawPreview: '' };
   }
 
-  const jsonRes = extractJsonPayload(rawText);
-  if (jsonRes.ok) {
-    const d = jsonRes.data;
-    const bodyText = (d.summary || d.content || d.text || d.body || '').trim();
+  const cleanedWithoutThink = stripThinkingBlocks(rawText);
+  if (!cleanedWithoutThink) {
+    return { ok: false, reason: 'empty_response', rawPreview: '' };
+  }
+
+  let candidateText = cleanedWithoutThink;
+  const fenceMatch = cleanedWithoutThink.match(/```(?:json[a-z0-9_-]*)?\s*([\s\S]*?)\s*```/i);
+  if (fenceMatch && fenceMatch[1].trim()) {
+    candidateText = fenceMatch[1].trim();
+  }
+
+  let rawParsed = tryParseJsonObjectFromText(candidateText);
+  if (!rawParsed && candidateText !== cleanedWithoutThink) {
+    rawParsed = tryParseJsonObjectFromText(cleanedWithoutThink);
+  }
+
+  if (rawParsed && typeof rawParsed === 'object' && !Array.isArray(rawParsed)) {
+    const nestedSummary =
+      rawParsed.summary && typeof rawParsed.summary === 'object' && !Array.isArray(rawParsed.summary)
+        ? rawParsed.summary
+        : null;
+
+    const titleText =
+      normalizeTextFieldValue(rawParsed.title) ||
+      normalizeTextFieldValue(rawParsed.heading) ||
+      normalizeTextFieldValue(rawParsed.subject) ||
+      (nestedSummary
+        ? normalizeTextFieldValue(nestedSummary.title) ||
+          normalizeTextFieldValue(nestedSummary.heading)
+        : '');
+
+    const bodyText = (
+      (nestedSummary
+        ? normalizeTextFieldValue(nestedSummary.summary) ||
+          normalizeTextFieldValue(nestedSummary.content) ||
+          normalizeTextFieldValue(nestedSummary.text) ||
+          normalizeTextFieldValue(nestedSummary.body)
+        : normalizeTextFieldValue(rawParsed.summary)) ||
+      normalizeTextFieldValue(rawParsed.content) ||
+      normalizeTextFieldValue(rawParsed.text) ||
+      normalizeTextFieldValue(rawParsed.body) ||
+      normalizeTextFieldValue(rawParsed.recap) ||
+      normalizeTextFieldValue(rawParsed.memo)
+    ).trim();
+
     if (!bodyText || !/[\p{L}\p{N}]/u.test(bodyText)) {
       return {
         ok: false,
-        reason: d.no_new_facts ? 'model_returned_no_new_facts' : 'empty_summary_output',
+        reason: rawParsed.no_new_facts === true ? 'model_returned_no_new_facts' : 'empty_summary_output',
         rawPreview: '',
       };
     }
+
+    const rawTags = Array.isArray(rawParsed.tags)
+      ? rawParsed.tags
+      : Array.isArray(nestedSummary?.tags)
+        ? nestedSummary.tags
+        : [];
+    const cleanTags = rawTags
+      .filter((/** @type {any} */ t) => typeof t === 'string' && t.trim())
+      .map((/** @type {string} */ t) => t.trim())
+      .slice(0, 12);
+
+    const rawCharacters =
+      (Array.isArray(rawParsed.characters) && rawParsed.characters) ||
+      (Array.isArray(rawParsed.character_cards) && rawParsed.character_cards) ||
+      (Array.isArray(rawParsed.characterCards) && rawParsed.characterCards) ||
+      (Array.isArray(rawParsed.npcs) && rawParsed.npcs) ||
+      [];
+    const characters = rawCharacters
+      .filter((/** @type {any} */ c) => c && typeof c === 'object' && !Array.isArray(c))
+      .slice(0, 16);
+
+    const rawQuests =
+      (Array.isArray(rawParsed.quests) && rawParsed.quests) ||
+      (Array.isArray(rawParsed.quest_cards) && rawParsed.quest_cards) ||
+      (Array.isArray(rawParsed.questCards) && rawParsed.questCards) ||
+      (Array.isArray(rawParsed.promises) && rawParsed.promises) ||
+      (Array.isArray(rawParsed.tasks) && rawParsed.tasks) ||
+      [];
+    const quests = rawQuests
+      .filter((/** @type {any} */ q) => q && typeof q === 'object' && !Array.isArray(q))
+      .slice(0, 16);
+
     return {
       ok: true,
       rawPreview: '',
       data: {
-        title: (d.title || '').trim(),
+        title: titleText,
         summary: bodyText,
-        tags: Array.isArray(d.tags) ? d.tags : [],
+        tags: cleanTags,
+        characters,
+        quests,
         no_new_facts: false,
         parseMode: 'json',
       },
     };
   }
 
-  if (jsonRes.reason === 'empty_response') {
-    return { ok: false, reason: 'empty_response', rawPreview: '' };
-  }
-
   // 非 JSON 响应：尝试纯文本纪要兜底
-  let plain = stripThinkingBlocks(rawText);
-  if (!plain) {
-    return { ok: false, reason: 'empty_response', rawPreview: '' };
-  }
+  let plain = cleanedWithoutThink;
 
   // 若整体被单个代码块包裹，剥离外层围栏
   const wholeFence = plain.match(/^```(?:[a-z0-9_-]*)\s*\r?\n?([\s\S]*?)\r?\n?```$/i);
@@ -437,7 +507,7 @@ export function extractMemorySummaryPayload(rawText) {
 
   // 严禁将损坏或截断的 JSON 语法原文直接塞进纪要正文框
   if (
-    /^\s*\{[\s\S]*?"(?:summary|content|text|body|title|heading|no_new_facts|tags)"\s*:/i.test(plain) ||
+    /^\s*\{[\s\S]*?"(?:summary|content|text|body|title|heading|no_new_facts|tags|characters|quests)"\s*:/i.test(plain) ||
     /^\s*[\[{][\s\S]*[\]}]\s*$/.test(plain)
   ) {
     return { ok: false, reason: 'invalid_json', rawPreview: '' };
@@ -486,6 +556,8 @@ export function extractMemorySummaryPayload(rawText) {
       title: plainTitle,
       summary: plainBody,
       tags: [],
+      characters: [],
+      quests: [],
       no_new_facts: false,
       parseMode: 'plain_text',
     },

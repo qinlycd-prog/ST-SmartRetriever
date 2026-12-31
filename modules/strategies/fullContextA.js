@@ -18,12 +18,21 @@ import { buildEntryPreview } from '../dataSources.js';
  * @returns {string}
  */
 export function formatIndexCandidateLine(entry, previewChars = 80) {
-  const sourcePrefix =
-    entry.source === 'memory'
-      ? entry.meta?.memoryKind === 'summary'
-        ? '[前尘·纪要] '
-        : '[前尘] '
-      : '';
+  let sourcePrefix = '';
+  if (entry.source === 'memory') {
+    const mKind = entry.meta?.memoryKind;
+    if (mKind === 'character') {
+      sourcePrefix =
+        entry.meta?.sourceOrigin === 'new_npc' ? '[前尘·人物·新NPC] ' : '[前尘·人物] ';
+    } else if (mKind === 'quest') {
+      const qs = entry.meta?.questStatus;
+      const statusTag =
+        qs === 'completed' ? '[已完成]' : qs === 'failed' ? '[已失效]' : '[进行中]';
+      sourcePrefix = `[前尘·任务]${statusTag} `;
+    } else {
+      sourcePrefix = '[前尘·纪要] ';
+    }
+  }
   const parts = [`[${entry.id}] ${sourcePrefix}${entry.title}`];
   const topTags = Array.isArray(entry.tags)
     ? entry.tags.filter((t) => typeof t === 'string' && t.trim()).map((t) => t.trim()).slice(0, 6)
@@ -40,18 +49,24 @@ export function formatIndexCandidateLine(entry, previewChars = 80) {
 }
 
 /**
- * 构造仅含最小外发字段的辅助模型用户载荷 (§4.2, v1.6 §2.2 & v2.0 Batch 1A §2.4)
+ * 构造仅含最小外发字段的辅助模型用户载荷 (§4.2, v1.6 §2.2 & v2.0 Batch 1B §2.4)
  * @param {import('./baseStrategy.js').RetrievalContext} context
  * @param {ReadonlyArray<Readonly<import('./baseStrategy.js').StandardEntry>>} entries
  * @param {number} maxEntries
- * @param {{ retrievalInputMode?: 'index' | 'full'; indexPreviewChars?: number; maxMemoryEntries?: number }} [modeOpts]
+ * @param {{ retrievalInputMode?: 'index' | 'full'; indexPreviewChars?: number; maxMemoryEntries?: number; maxMemoryEntities?: number }} [modeOpts]
  * @returns {string}
  */
 export function buildStrategyAUserPayload(context, entries, maxEntries, modeOpts = {}) {
   const inputMode = modeOpts.retrievalInputMode === 'full' ? 'full' : 'index';
   const previewChars = Number(modeOpts.indexPreviewChars) || 80;
-  const hasMemoryEntries = entries.some((e) => e.source === 'memory');
-  const maxMemoryEntries = Math.max(0, Number(modeOpts.maxMemoryEntries ?? 3));
+  const hasMemorySummaries = entries.some(
+    (e) => e.source === 'memory' && e.meta?.memoryKind !== 'character' && e.meta?.memoryKind !== 'quest',
+  );
+  const hasMemoryEntities = entries.some(
+    (e) => e.source === 'memory' && (e.meta?.memoryKind === 'character' || e.meta?.memoryKind === 'quest'),
+  );
+  const maxMemoryEntries = Math.min(3, Math.max(0, Number(modeOpts.maxMemoryEntries ?? 3)));
+  const maxMemoryEntities = Math.min(4, Math.max(0, Number(modeOpts.maxMemoryEntities ?? 4)));
   const isAssistantContinue = Boolean(context.isContinue && context.latestRole === 'assistant');
 
   /** @type {ReadonlyArray<import('./baseStrategy.js').RetrievalMessage>} */
@@ -88,15 +103,37 @@ export function buildStrategyAUserPayload(context, entries, maxEntries, modeOpts
       ]
     : ['【本轮最新用户输入】：', context.latestInput];
 
-  const quotaHint =
-    hasMemoryEntries && maxMemoryEntries > 0
-      ? `【检索数量上限】：卷宗静态设定最多选择 ${maxEntries} 条，前尘记忆最多另选 ${maxMemoryEntries} 条（各自独立名额，宁缺毋滥）。`
-      : `【检索数量上限】：最多选择 ${maxEntries} 条最相关词条（宁缺毋滥）。`;
+  let quotaHint = `【检索数量上限】：最多选择 ${maxEntries} 条最相关词条（宁缺毋滥）。`;
+  if (hasMemorySummaries || hasMemoryEntities) {
+    const quotaParts = [`卷宗静态设定最多选择 ${maxEntries} 条`];
+    if (hasMemorySummaries && maxMemoryEntries > 0) {
+      quotaParts.push(`前尘历史纪要最多另选 ${maxMemoryEntries} 条`);
+    }
+    if (hasMemoryEntities && maxMemoryEntities > 0) {
+      quotaParts.push(`前尘人物与任务卡合计最多另选 ${maxMemoryEntities} 条`);
+    }
+    quotaHint = `【检索数量上限】：${quotaParts.join('，')}（各自独立名额，允许空选，宁缺毋滥）。`;
+  }
 
   if (inputMode === 'full') {
     const minimalCandidates = entries.map((e) => ({
       id: e.id,
-      ...(e.source === 'memory' ? { kind: 'memory' } : {}),
+      ...(e.source === 'memory'
+        ? {
+            kind: 'memory',
+            memoryKind: e.meta?.memoryKind || 'summary',
+            ...(e.meta?.memoryKind === 'quest' && e.meta?.questStatus
+              ? {
+                  status:
+                    e.meta.questStatus === 'completed'
+                      ? '已完成'
+                      : e.meta.questStatus === 'failed'
+                        ? '已失效'
+                        : '进行中',
+                }
+              : {}),
+          }
+        : {}),
       title: e.title,
       content: e.content,
     }));
@@ -130,9 +167,11 @@ export function buildStrategyAUserPayload(context, entries, maxEntries, modeOpts
 }
 
 /**
- * 辅助输入超限降级保护（v2.0 Batch 1A §2.4.3 & V39）：
- * 当新增记忆导致辅助输入超出 auxTokenBudget 时，优先裁减较早/低优先级旧前尘记忆，
- * 绝不让新增记忆导致整轮卷宗静态设定停止检索（aux_over_budget）。
+ * 辅助输入超限降级保护（v2.0 Batch 1B §2.4.2 & V39 / V48）：
+ * 当新增记忆导致辅助输入超出 auxTokenBudget 时，严格按以下顺序优先裁减（先裁低优先级、优先保全高优先级）：
+ * 1) 先裁低相关旧历史纪要（summary，越早越先裁）
+ * 2) 再裁已归档旧任务（completed / failed）与远期未出场角色
+ * 3) 优先保住静态卷宗、`进行中` 任务与近期出场角色
  *
  * @param {import('./baseStrategy.js').RetrievalContext} context
  * @param {ReadonlyArray<Readonly<import('./baseStrategy.js').StandardEntry>>} entries
@@ -153,6 +192,7 @@ function prepareAuxPayloadWithMemoryDegradation(context, entries, config, auxTok
     ),
     indexPreviewChars: config.indexPreviewChars || 80,
     maxMemoryEntries: config.maxMemoryEntries ?? 3,
+    maxMemoryEntities: config.maxMemoryEntities ?? 4,
   };
   const systemTokens = estimateTokensConservative(config.systemPrompt);
 
@@ -178,16 +218,27 @@ function prepareAuxPayloadWithMemoryDegradation(context, entries, config, auxTok
   // 分离静态卷宗与前尘记忆；若无记忆可裁减则沿用既有 aux_over_budget 行为
   /** @type {Array<{ entry: Readonly<import('./baseStrategy.js').StandardEntry>; origIdx: number }>} */
   const staticItems = [];
-  /** @type {Array<{ entry: Readonly<import('./baseStrategy.js').StandardEntry>; origIdx: number; endFloor: number }>} */
+  /** @type {Array<{ entry: Readonly<import('./baseStrategy.js').StandardEntry>; origIdx: number; endFloor: number; memoryKind: string; questStatus: string }>} */
   const memoryItems = [];
+  let maxMemoryFloor = 0;
 
   for (let i = 0; i < entries.length; i += 1) {
     const item = entries[i];
     if (item.source === 'memory') {
-      const endFloor = Array.isArray(item.meta?.floorRange)
-        ? Number(item.meta.floorRange[1]) || 0
-        : 0;
-      memoryItems.push({ entry: item, origIdx: i, endFloor });
+      const endFloor =
+        typeof item.meta?.lastEndFloor === 'number'
+          ? item.meta.lastEndFloor
+          : Array.isArray(item.meta?.floorRange)
+            ? Number(item.meta.floorRange[1]) || 0
+            : 0;
+      if (endFloor > maxMemoryFloor) maxMemoryFloor = endFloor;
+      memoryItems.push({
+        entry: item,
+        origIdx: i,
+        endFloor,
+        memoryKind: item.meta?.memoryKind || 'summary',
+        questStatus: item.meta?.questStatus || '',
+      });
     } else {
       staticItems.push({ entry: item, origIdx: i });
     }
@@ -218,10 +269,28 @@ function prepareAuxPayloadWithMemoryDegradation(context, entries, config, auxTok
     }
   }
 
-  // 按最新优先排序前尘记忆（较晚楼层优先保留，较早旧记忆优先裁减）
-  const prioritizedMemories = [...memoryItems].sort((a, b) =>
-    b.endFloor !== a.endFloor ? b.endFloor - a.endFloor : b.origIdx - a.origIdx,
-  );
+  // 识别近期出场角色阈值：距离当前最晚前尘楼层 <= 15 楼视为近期出场角色，更早视为远期未出场角色
+  const recentCharCutoff = Math.max(0, maxMemoryFloor - 15);
+  const getRetentionTier = (/** @type {(typeof memoryItems)[number]} */ item) => {
+    if (item.memoryKind === 'quest' && item.questStatus === 'active') {
+      return 4; // 最高优：进行中任务
+    }
+    if (item.memoryKind === 'character' && item.endFloor >= recentCharCutoff && item.endFloor > 0) {
+      return 3; // 次高优：近期出场角色
+    }
+    if (item.memoryKind === 'quest' || item.memoryKind === 'character') {
+      return 2; // 中低优：已归档旧任务 与 远期未出场角色
+    }
+    return 1; // 最低优（最先裁减）：旧历史纪要
+  };
+
+  // 按保留优先级从高到低排序（末尾项最先被裁减）
+  const prioritizedMemories = [...memoryItems].sort((a, b) => {
+    const tierDiff = getRetentionTier(b) - getRetentionTier(a);
+    if (tierDiff !== 0) return tierDiff;
+    if (b.endFloor !== a.endFloor) return b.endFloor - a.endFloor;
+    return b.origIdx - a.origIdx;
+  });
 
   /**
    * 构造保留前 k 条最高优先前尘记忆的组合列表（还原原始相对顺序）
@@ -270,7 +339,24 @@ function prepareAuxPayloadWithMemoryDegradation(context, entries, config, auxTok
     };
   }
 
-  const droppedMemoryCount = memoryItems.length - bestK;
+  const droppedItems = prioritizedMemories.slice(bestK);
+  const droppedMemoryCount = droppedItems.length;
+  const droppedSummaries = droppedItems.filter((x) => x.memoryKind === 'summary').length;
+  const droppedArchivedQuests = droppedItems.filter(
+    (x) => x.memoryKind === 'quest' && x.questStatus !== 'active',
+  ).length;
+  const droppedChars = droppedItems.filter((x) => x.memoryKind === 'character').length;
+  const droppedActiveQuests = droppedItems.filter(
+    (x) => x.memoryKind === 'quest' && x.questStatus === 'active',
+  ).length;
+
+  /** @type {string[]} */
+  const scopeParts = [];
+  if (droppedSummaries > 0) scopeParts.push(`旧历史纪要 ${droppedSummaries} 条`);
+  if (droppedArchivedQuests > 0) scopeParts.push(`归档任务 ${droppedArchivedQuests} 条`);
+  if (droppedChars > 0) scopeParts.push(`角色卡 ${droppedChars} 条`);
+  if (droppedActiveQuests > 0) scopeParts.push(`进行中任务 ${droppedActiveQuests} 条`);
+
   /** @type {import('./baseStrategy.js').AuxDegradationInfo} */
   const auxDegradation = Object.freeze({
     degraded: droppedMemoryCount > 0,
@@ -280,8 +366,8 @@ function prepareAuxPayloadWithMemoryDegradation(context, entries, config, auxTok
     reason: 'aux_input_budget_trim_old_memory',
     summaryText:
       bestK > 0
-        ? `辅助输入超限：已优先裁减 ${droppedMemoryCount} 条较早旧前尘记忆（保留 ${bestK}/${memoryItems.length} 条），以保全卷宗正常检索。`
-        : `辅助输入超限：已临时裁减全部 ${droppedMemoryCount} 条按需前尘记忆，以保全卷宗正常检索。`,
+        ? `辅助输入超限：已优先裁减 ${droppedMemoryCount} 条前尘记忆（${scopeParts.join('、') || '旧记忆'}，保留 ${bestK}/${memoryItems.length} 条），优先保全静态卷宗、进行中任务与近期角色。`
+        : `辅助输入超限：已临时裁减全部 ${droppedMemoryCount} 条按需前尘记忆（${scopeParts.join('、') || '全部'}），以保全静态卷宗正常检索。`,
   });
 
   return {
@@ -379,6 +465,7 @@ export function createFullContextStrategyA(deps) {
         {
           enableSummary: Boolean(config.enableSummary),
           maxMemoryEntries: config.maxMemoryEntries ?? 3,
+          maxMemoryEntities: config.maxMemoryEntities ?? 4,
         },
       );
 

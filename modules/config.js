@@ -770,6 +770,7 @@ export function createDefaultConfig() {
       lorebookBudgetCap: 2500,
       maxRecentSummaries: 3,
       maxOnDemandSummaries: 3,
+      maxOnDemandEntities: 4,
       knownSpaceBooks: {},
     },
     dataSources: {
@@ -1436,14 +1437,20 @@ export function migrateAndNormalizeConfig(raw) {
       maxRecentSummaries: clampInt(
         memRaw.maxRecentSummaries,
         0,
-        10,
+        3,
         defaults.memoryConfig.maxRecentSummaries,
       ),
       maxOnDemandSummaries: clampInt(
         memRaw.maxOnDemandSummaries,
         0,
-        10,
+        3,
         defaults.memoryConfig.maxOnDemandSummaries,
+      ),
+      maxOnDemandEntities: clampInt(
+        memRaw.maxOnDemandEntities,
+        0,
+        4,
+        defaults.memoryConfig.maxOnDemandEntities,
       ),
       knownSpaceBooks: (() => {
         /** @type {Record<string, string>} */

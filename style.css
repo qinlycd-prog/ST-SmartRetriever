@@ -1439,3 +1439,120 @@
   word-break: break-word;
   overflow-wrap: anywhere;
 }
+
+.st-sr-mem-proposal-details {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--SmartThemeBorderColor, rgba(168, 85, 247, 0.34));
+  background: rgba(168, 85, 247, 0.05);
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+
+.st-sr-mem-proposal-details[hidden] {
+  display: none !important;
+}
+
+.st-sr-mem-proposal-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 6px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.st-sr-mem-proposal-card {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 6px 7px;
+  border-radius: 6px;
+  border: 1px solid var(--SmartThemeBorderColor, rgba(128, 138, 156, 0.3));
+  background: rgba(128, 138, 156, 0.07);
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+
+.st-sr-mem-proposal-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 6px;
+  min-width: 0;
+}
+
+.st-sr-mem-proposal-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 0.82em;
+  font-weight: 600;
+  min-width: 0;
+  word-break: break-word;
+}
+
+.st-sr-mem-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 0.72em;
+  font-weight: 600;
+  border: 1px solid var(--SmartThemeBorderColor, rgba(128, 138, 156, 0.34));
+  background: rgba(128, 138, 156, 0.14);
+  white-space: nowrap;
+}
+
+.st-sr-mem-badge.is-warn {
+  border-color: rgba(245, 158, 11, 0.6);
+  background: rgba(245, 158, 11, 0.16);
+}
+
+.st-sr-mem-badge.is-character {
+  border-color: rgba(56, 189, 248, 0.55);
+  background: rgba(56, 189, 248, 0.14);
+}
+
+.st-sr-mem-badge.is-quest {
+  border-color: rgba(52, 211, 153, 0.55);
+  background: rgba(52, 211, 153, 0.14);
+}
+
+.st-sr-mem-card-textarea {
+  width: 100%;
+  max-width: 100%;
+  box-sizing: border-box;
+  font-size: 0.8em;
+  line-height: 1.4;
+}
+
+.st-sr-mem-filter-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-bottom: 6px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.st-sr-mem-filter-btn.is-active {
+  border-color: rgba(168, 85, 247, 0.75);
+  background: rgba(168, 85, 247, 0.2);
+  font-weight: 700;
+}
+
+.st-sr-ic-source-tag[data-memory-kind="character"] {
+  border-color: rgba(56, 189, 248, 0.55);
+  background: rgba(56, 189, 248, 0.16);
+}
+
+.st-sr-ic-source-tag[data-memory-kind="quest"] {
+  border-color: rgba(52, 211, 153, 0.55);
+  background: rgba(52, 211, 153, 0.16);
+}

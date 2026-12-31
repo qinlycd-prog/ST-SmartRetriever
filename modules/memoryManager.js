@@ -13,6 +13,7 @@ import {
   getConfig,
   hashStringFNV1a,
   registerKnownMemorySpaceBook,
+  resolveEffectiveWorldbooks,
 } from './config.js';
 import {
   extractCleanVisibleText,
@@ -36,10 +37,17 @@ import {
 } from './parser.js';
 import {
   bumpDataVersion,
+  loadMarkdownDocument,
   loadMemoryRecord,
   runSerialDocTask,
   saveMemoryRecord,
 } from './storage.js';
+import {
+  buildCharacterProposal,
+  buildQuestProposal,
+  getQuestEvidenceLabel,
+  getQuestStatusLabel,
+} from './memoryEntities.js';
 
 export const MEMORY_BOOK_PREFIX = 'SR-Mem-';
 export const MEMORY_META_ENTRY_COMMENT = '__SR_MEM_META__';
@@ -48,13 +56,21 @@ export const MEMORY_META_SCHEMA_VERSION = 1;
 const SPACE_RECORD_PREFIX = 'space_';
 
 const MANUAL_SUMMARY_SYSTEM_PROMPT = [
-  '你是精准的剧情纪要整理助手。请仅根据用户提供的已完成可见对话区间，提炼客观、紧凑、可追溯的中文剧情纪要。',
-  '要求：',
-  '1. 严格忠实于给定对话正文，严禁编造未出现的事实、人物、台词或时间线；保留关键短句承诺与因果转折。',
-  '2. 尽量标注时间节点、关键地点、出场人物动向与重要事件结果。',
-  '3. 只要所给区间内存在有效可见对话，哪怕是开局设定、场景引入或日常铺垫，也必须简洁概括已发生的客观事实、场景状态与人物动向，严禁交白卷，严禁返回空正文或以 no_new_facts: true 跳过总结。',
-  '4. 必须仅输出合法 JSON 对象，格式如下（严禁输出额外解释）：',
-  '{"title": "纪要标题", "summary": "带时点标注的精炼纪要正文（非空）", "tags": ["关键词1", "关键词2"]}',
+  '你是精准的剧情纪要整理助手（同时负责实体记忆档案联动整理）。请仅根据用户提供的已完成可见对话区间，在同一次回复中联动提炼：区间剧情纪要（summary）、本区间出场角色动态卡提案（characters）与任务/约定卡提案（quests）。',
+  '硬性要求：',
+  '1. 严格忠实于给定可见对话正文，严禁编造未出现的事实、人物、台词或时间线；保留关键短句承诺与因果转折。',
+  '2. 区间纪要（summary）必须非空：只要区间内存在有效可见对话，哪怕是开局设定、场景引入或日常铺垫，也必须用 1–3 句简洁概括客观事实、时间/地点与人物动向，严禁交白卷，严禁返回空正文，严禁以 no_new_facts: true 跳过提炼。',
+  '3. 角色动态卡（characters，允许空数组 []）：',
+  '   - 严格遵循「出场才建卡」，严禁为本区间未实际出场、仅存在于世界书背景的人物建卡。',
+  '   - 若对应角色已在【已有前尘实体清单】中出现（含换别名如“陆小姐/阿岚”），必须在 entity_id 填入其已有 entityId 以增量更新，严禁重复建卡。',
+  '   - 区分来源 source_origin：在静态卷宗已有设定的角色填 "lorebook"，本档新出场 NPC 填 "new_npc"。',
+  '   - 对 "new_npc"：仅当该角色在本区间有直接发言时，在 quotes 中逐字摘抄 1–2 句最具代表性的原文台词；未直接发言则 quotes 填 []，严禁编造台词！',
+  '   - 对 "lorebook"（卷宗已有角色）：严禁转抄原版世界书的静态人设、背景或既有语料，仅记录本档剧情的动态状态变化；若无重大心态转折或本档标志性新台词，tone 留空且 quotes 填 []。',
+  '4. 任务与约定卡（quests，允许空数组 []）：',
+  '   - 一事一卡；若更新已有任务，在 entity_id 填入已有 entityId。',
+  '   - 必须严格区分证据力度 evidence_level（"计划" / "转述" / "推测" / "已承诺" / "已完成"）与状态 status（"进行中" / "已完成" / "已失效"），严禁把未经证实的口头计划、转述或主观推测直接标为 "已承诺" 或 "已完成"。',
+  '5. 必须仅输出一个合法 JSON 对象（严禁输出额外解释），结构如下：',
+  '{"title":"纪要标题","summary":"1-3句精炼纪要正文（非空）","tags":["关键词1"],"characters":[{"entity_id":"","name":"规范姓名","aliases":[],"source_origin":"new_npc","gender_age":"","identity":"","appearance_intro":"","relationship":"","location":"","recent_status":"","key_experiences":[],"tone":"","quotes":[]}],"quests":[{"entity_id":"","name":"任务名称","description":"","deadline_or_trigger":"","status":"进行中","progress":"","evidence_level":"计划"}]}',
 ].join('\n');
 
 /**
@@ -67,6 +83,59 @@ const MANUAL_SUMMARY_SYSTEM_PROMPT = [
  * @property {'user' | 'assistant'} role
  * @property {number} swipeId
  * @property {string} textHash
+ */
+
+/**
+ * @typedef {Object} MemoryEntitySnapshot
+ * @property {string} batchId
+ * @property {number} startFloor
+ * @property {number} endFloor
+ * @property {string} sourceFingerprint
+ * @property {FloorSnapshotItem[]} sourceFloorsSnapshot
+ * @property {number} revision
+ * @property {string} title
+ * @property {string} content
+ * @property {string[]} tags
+ * @property {string} name
+ * @property {string[]} aliases
+ * @property {'lorebook' | 'new_npc'} [sourceOrigin]
+ * @property {'active' | 'completed' | 'failed'} [questStatus]
+ * @property {'plan' | 'hearsay' | 'speculation' | 'committed' | 'completed'} [evidenceLevel]
+ * @property {Record<string, any>} fields
+ * @property {string} contentHash
+ * @property {boolean} userEdited
+ * @property {string} savedAt
+ */
+
+/**
+ * @typedef {Object} MemoryEntityRecord
+ * @property {string} entryId
+ * @property {string} entityId
+ * @property {'character' | 'quest'} kind
+ * @property {number} uid
+ * @property {string} title
+ * @property {string} content
+ * @property {string[]} tags
+ * @property {string} name
+ * @property {string[]} aliases
+ * @property {'lorebook' | 'new_npc'} [sourceOrigin]
+ * @property {'active' | 'completed' | 'failed'} [questStatus]
+ * @property {'plan' | 'hearsay' | 'speculation' | 'committed' | 'completed'} [evidenceLevel]
+ * @property {Record<string, any>} fields
+ * @property {boolean} [hasUnverifiedQuotes]
+ * @property {string} createdBatchId
+ * @property {string} lastBatchId
+ * @property {number} lastEndFloor
+ * @property {number} revision
+ * @property {string} contentHash
+ * @property {string} lastPluginContentHash
+ * @property {'confirmed' | 'pending_commit' | 'sync_failed' | 'deferred_foreground_busy' | 'source_invalidated'} status
+ * @property {MemoryDisableReason} disableReason
+ * @property {boolean} userEdited
+ * @property {boolean} manualConflict
+ * @property {MemoryEntitySnapshot[]} snapshots
+ * @property {string} createdAt
+ * @property {string} updatedAt
  */
 
 /**
@@ -90,6 +159,8 @@ const MANUAL_SUMMARY_SYSTEM_PROMPT = [
  * @property {boolean} userEdited
  * @property {boolean} manualConflict
  * @property {boolean} noNewFacts
+ * @property {Array<Record<string, any>>} [entityProposals]
+ * @property {Array<Record<string, any>>} [batchEntities]
  * @property {string} createdAt
  * @property {string} updatedAt
  */
@@ -112,6 +183,7 @@ const MANUAL_SUMMARY_SYSTEM_PROMPT = [
  * @property {number} nextUid
  * @property {number} nextSeq
  * @property {MemorySummaryRecord[]} entries
+ * @property {MemoryEntityRecord[]} entities
  * @property {MemorySummaryRecord | null} pendingBatch
  * @property {string} updatedAt
  */
@@ -570,9 +642,95 @@ function createEmptySpaceState(identity) {
     nextUid: 1,
     nextSeq: 1,
     entries: [],
+    entities: [],
     pendingBatch: null,
     updatedAt: now,
   };
+}
+
+/**
+ * 轻量只读收集当前会话有效静态卷宗（外挂世界书 + 独立 Markdown 文档）标题与关键词，
+ * 仅用于「卷宗已有 vs 新 NPC」来源判定与静态转抄防重（绝不修改原设世界书与文档）
+ * @param {any} ctx
+ * @param {Record<string, any>} cfg
+ * @returns {Promise<Array<{ title: string; keys: string[]; content: string }>>}
+ */
+async function collectActiveStaticLoreIndexForMemory(ctx, cfg) {
+  /** @type {Array<{ title: string; keys: string[]; content: string }>} */
+  const items = [];
+  try {
+    const identity = getMemorySpaceIdentityContext(ctx);
+    const resolvedBooks = resolveEffectiveWorldbooks(cfg, {
+      accountScopeKey: identity.accountScopeKey,
+      charScopeKey: identity.charScopeKey,
+      isGroup: false,
+    });
+    const selectedBooks = resolvedBooks?.effectiveBooks || [];
+    const hostBindings = inspectHostWorldbookBindingsSync(ctx);
+    const candidateBooks = Array.from(
+      new Set([...(selectedBooks || []), ...Array.from(hostBindings?.allSet || [])]),
+    ).filter((b) => b && !isDedicatedMemoryBook(b, null, cfg));
+
+    for (const bookName of candidateBooks.slice(0, 12)) {
+      const bookData = await readHostLorebook(bookName);
+      if (!bookData || typeof bookData !== 'object' || isDedicatedMemoryBook(bookName, bookData, cfg)) {
+        continue;
+      }
+      const rawEntries = Array.isArray(bookData.entries)
+        ? bookData.entries
+        : bookData.entries && typeof bookData.entries === 'object'
+          ? Object.values(bookData.entries)
+          : [];
+      for (const entry of rawEntries) {
+        if (!entry || typeof entry !== 'object') continue;
+        if (entry.disable === true || entry.disabled === true) continue;
+        const title = typeof entry.comment === 'string' ? entry.comment.trim() : '';
+        const keys = [
+          ...(Array.isArray(entry.key) ? entry.key : []),
+          ...(Array.isArray(entry.keysecondary) ? entry.keysecondary : []),
+        ]
+          .filter((k) => typeof k === 'string' && k.trim())
+          .map((k) => k.trim());
+        const content = typeof entry.content === 'string' ? entry.content.trim() : '';
+        if (title || keys.length > 0) {
+          items.push({ title, keys, content });
+        }
+      }
+    }
+  } catch {
+    // 静态世界书读取失败时降级为空匹配，不影响纪要提炼
+  }
+
+  try {
+    const mdMetas = Array.isArray(cfg?.dataSources?.markdownDocsMeta)
+      ? cfg.dataSources.markdownDocsMeta
+      : [];
+    for (const meta of mdMetas) {
+      if (!meta || meta.enabled !== true || meta.needsRebind === true) continue;
+      if (meta.name) {
+        items.push({ title: String(meta.name).trim(), keys: [], content: '' });
+      }
+      if (meta.docId) {
+        const storedDoc = await loadMarkdownDocument(meta.docId, {
+          accountHandle: meta.accountScopeKey || '',
+        });
+        const chunks = Array.isArray(storedDoc?.chunks) ? storedDoc.chunks : [];
+        for (const ch of chunks) {
+          if (ch && (ch.title || ch.content)) {
+            items.push({
+              title: typeof ch.title === 'string' ? ch.title.trim() : String(meta.name || ''),
+              keys: [],
+              content: typeof ch.content === 'string' ? ch.content.trim() : '',
+            });
+          }
+        }
+      }
+    }
+  } catch {
+    // 忽略本地文档只读异常
+  }
+
+  return items;
 }
 
 /**
@@ -606,6 +764,9 @@ export async function getOrLoadCurrentMemorySpace(ctx = getHostContext()) {
   const { spaceId } = computeDeterministicSpaceId(identity);
   const cached = memorySpaceCache.get(spaceId);
   if (cached) {
+    if (!Array.isArray(cached.entities)) {
+      cached.entities = [];
+    }
     // 复核元数据是否新出现改名/复制/导入冲突
     if (identity.chatMetaSpaceId && identity.chatMetaSpaceId !== spaceId && cached.bindingStatus === 'bound') {
       cached.bindingStatus = 'needs_confirm';
@@ -625,6 +786,7 @@ export async function getOrLoadCurrentMemorySpace(ctx = getHostContext()) {
       ...stored,
       confirmedRanges: mergeFloorRanges(stored.confirmedRanges || []),
       entries: Array.isArray(stored.entries) ? stored.entries : [],
+      entities: Array.isArray(stored.entities) ? stored.entities : [],
       pendingBatch: stored.pendingBatch && typeof stored.pendingBatch === 'object' ? stored.pendingBatch : null,
     };
     recomputeSpaceRangesAndWatermark(hydrated);
@@ -716,39 +878,40 @@ async function resolveSafeMemoryBookName(space, ctx) {
 }
 
 /**
- * 构建带 __SR_MEM_META__ 锚点与最新全员绿灯条目的专属记忆世界书数据结构
- * @param {MemorySpaceState} space
- * @param {{ entries: Record<string, any> } | null} existingBook
- * @param {MemorySummaryRecord} targetEntry
- * @returns {{ entries: Record<string, any> }}
+ * 将单条纪要或实体卡写入世界书条目字典（全员绿灯 constant: false）
+ * @param {Record<string, any>} nextEntries
+ * @param {string} spaceId
+ * @param {Record<string, any>} rec
+ * @param {string} batchIdOverride
  */
-function buildMemoryWorldbookPayload(space, existingBook, targetEntry) {
-  /** @type {Record<string, any>} */
-  const nextEntries =
-    existingBook && existingBook.entries && typeof existingBook.entries === 'object'
-      ? JSON.parse(JSON.stringify(existingBook.entries))
-      : {};
-
-  // 先确保已有所有已确认条目及当前目标条目均保留且全员绿灯 (constant: false)
-  const entryKey = String(targetEntry.uid);
+function upsertMemoryRecordIntoWorldbookEntries(nextEntries, spaceId, rec, batchIdOverride = '') {
+  if (!rec || rec.noNewFacts) return;
+  const entryKey = String(rec.uid);
   const existingTarget = nextEntries[entryKey];
   const isDisabled =
-    targetEntry.disableReason === 'user_disabled' ||
-    targetEntry.disableReason === 'source_invalidated' ||
-    targetEntry.disableReason === 'archived';
+    rec.disableReason === 'user_disabled' ||
+    rec.disableReason === 'source_invalidated' ||
+    rec.disableReason === 'archived';
+  const kind = rec.kind === 'character' || rec.kind === 'quest' ? rec.kind : 'summary';
+  const effectiveBatchId = batchIdOverride || rec.batchId || rec.lastBatchId || '';
 
   nextEntries[entryKey] = {
     ...(existingTarget && typeof existingTarget === 'object' ? existingTarget : {}),
-    uid: targetEntry.uid,
-    key: Array.isArray(targetEntry.tags) && targetEntry.tags.length > 0
-      ? [...targetEntry.tags]
-      : ['纪要', `${targetEntry.startFloor}-${targetEntry.endFloor}层`],
+    uid: rec.uid,
+    key:
+      Array.isArray(rec.tags) && rec.tags.length > 0
+        ? [...rec.tags]
+        : kind === 'character'
+          ? ['人物', rec.name || rec.title]
+          : kind === 'quest'
+            ? ['任务', rec.name || rec.title]
+            : ['纪要', `${rec.startFloor}-${rec.endFloor}层`],
     keysecondary: [],
-    comment: targetEntry.title,
-    content: targetEntry.content,
+    comment: rec.title,
+    content: rec.content,
     constant: false, // 严格红线：专属记忆书全员绿灯！
     selective: false,
-    order: 100,
+    order: kind === 'summary' ? 100 : kind === 'quest' ? 95 : 98,
     position: 0,
     disable: isDisabled,
     extensions: {
@@ -756,26 +919,61 @@ function buildMemoryWorldbookPayload(space, existingBook, targetEntry) {
         ? existingTarget.extensions
         : {}),
       st_sr_mem: {
-        spaceId: space.spaceId,
-        batchId: targetEntry.batchId,
-        entryId: targetEntry.entryId,
-        kind: 'summary',
-        startFloor: targetEntry.startFloor,
-        endFloor: targetEntry.endFloor,
-        revision: targetEntry.revision,
-        contentHash: targetEntry.contentHash,
-        disableReason: targetEntry.disableReason,
+        spaceId,
+        batchId: effectiveBatchId,
+        entryId: rec.entryId,
+        ...(rec.entityId ? { entityId: rec.entityId } : {}),
+        kind,
+        ...(kind === 'character' && rec.sourceOrigin ? { sourceOrigin: rec.sourceOrigin } : {}),
+        ...(kind === 'quest' && rec.questStatus ? { questStatus: rec.questStatus } : {}),
+        ...(kind === 'quest' && rec.evidenceLevel ? { evidenceLevel: rec.evidenceLevel } : {}),
+        ...(typeof rec.startFloor === 'number' ? { startFloor: rec.startFloor } : {}),
+        ...(typeof rec.endFloor === 'number' ? { endFloor: rec.endFloor } : {}),
+        revision: rec.revision || 1,
+        contentHash: rec.contentHash,
+        disableReason: rec.disableReason || '',
       },
     },
   };
+}
+
+/**
+ * 构建带 __SR_MEM_META__ 锚点与最新全员绿灯条目的专属记忆世界书数据结构（支持单条更新与多卡片原子批次）
+ * @param {MemorySpaceState} space
+ * @param {{ entries: Record<string, any> } | null} existingBook
+ * @param {MemorySummaryRecord | MemoryEntityRecord} targetRecord
+ * @returns {{ entries: Record<string, any> }}
+ */
+function buildMemoryWorldbookPayload(space, existingBook, targetRecord) {
+  /** @type {Record<string, any>} */
+  const nextEntries =
+    existingBook && existingBook.entries && typeof existingBook.entries === 'object'
+      ? JSON.parse(JSON.stringify(existingBook.entries))
+      : {};
+
+  const batchEntities =
+    targetRecord && Array.isArray(/** @type {any} */ (targetRecord).batchEntities)
+      ? /** @type {any[]} */ (/** @type {any} */ (targetRecord).batchEntities)
+      : [];
+  const batchId =
+    /** @type {any} */ (targetRecord).batchId || /** @type {any} */ (targetRecord).lastBatchId || '';
+
+  // 写入主目标条目（纪要或单条实体）以及同批次全部实体卡（全员绿灯 constant: false）
+  if (!/** @type {any} */ (targetRecord).noNewFacts) {
+    upsertMemoryRecordIntoWorldbookEntries(nextEntries, space.spaceId, targetRecord, batchId);
+  }
+  for (const ent of batchEntities) {
+    upsertMemoryRecordIntoWorldbookEntries(nextEntries, space.spaceId, ent, batchId);
+  }
 
   // 构建 __SR_MEM_META__ 内部归属与版本核验锚点（disable: true, constant: false，绝不进入主提示词）
   /** @type {Record<string, any>} */
   const entriesMap = {};
-  for (const rec of space.entries) {
+  for (const rec of space.entries || []) {
     if (rec.noNewFacts) continue;
     entriesMap[rec.entryId] = {
       uid: rec.uid,
+      kind: 'summary',
       batchId: rec.batchId,
       revision: rec.revision,
       contentHash: rec.contentHash,
@@ -784,15 +982,47 @@ function buildMemoryWorldbookPayload(space, existingBook, targetEntry) {
       disableReason: rec.disableReason,
     };
   }
-  entriesMap[targetEntry.entryId] = {
-    uid: targetEntry.uid,
-    batchId: targetEntry.batchId,
-    revision: targetEntry.revision,
-    contentHash: targetEntry.contentHash,
-    startFloor: targetEntry.startFloor,
-    endFloor: targetEntry.endFloor,
-    disableReason: targetEntry.disableReason,
-  };
+  for (const ent of space.entities || []) {
+    entriesMap[ent.entryId] = {
+      uid: ent.uid,
+      kind: ent.kind,
+      entityId: ent.entityId,
+      batchId: ent.lastBatchId,
+      revision: ent.revision,
+      contentHash: ent.contentHash,
+      disableReason: ent.disableReason,
+    };
+  }
+  if (!/** @type {any} */ (targetRecord).noNewFacts) {
+    entriesMap[targetRecord.entryId] = {
+      uid: targetRecord.uid,
+      kind: targetRecord.kind || 'summary',
+      ...(/** @type {any} */ (targetRecord).entityId
+        ? { entityId: /** @type {any} */ (targetRecord).entityId }
+        : {}),
+      batchId,
+      revision: targetRecord.revision,
+      contentHash: targetRecord.contentHash,
+      ...(typeof /** @type {any} */ (targetRecord).startFloor === 'number'
+        ? { startFloor: /** @type {any} */ (targetRecord).startFloor }
+        : {}),
+      ...(typeof /** @type {any} */ (targetRecord).endFloor === 'number'
+        ? { endFloor: /** @type {any} */ (targetRecord).endFloor }
+        : {}),
+      disableReason: targetRecord.disableReason,
+    };
+  }
+  for (const ent of batchEntities) {
+    entriesMap[ent.entryId] = {
+      uid: ent.uid,
+      kind: ent.kind,
+      entityId: ent.entityId,
+      batchId,
+      revision: ent.revision,
+      contentHash: ent.contentHash,
+      disableReason: ent.disableReason || '',
+    };
+  }
 
   const metaObj = {
     srMemoryMeta: MEMORY_META_SCHEMA_VERSION,
@@ -801,8 +1031,8 @@ function buildMemoryWorldbookPayload(space, existingBook, targetEntry) {
     charScopeKey: space.charScopeKey,
     fullChatId: space.fullChatId,
     branchId: space.branchId,
-    lastBatchId: targetEntry.batchId,
-    lastBatchRevision: targetEntry.revision,
+    lastBatchId: batchId,
+    lastBatchRevision: targetRecord.revision || 1,
     updatedAt: new Date().toISOString(),
     entriesMap,
   };
@@ -824,61 +1054,17 @@ function buildMemoryWorldbookPayload(space, existingBook, targetEntry) {
 }
 
 /**
- * 在独立持久化视图中核验指定批次是否真实落盘，并检测用户手改与手动禁用 (V33 / V34 / V36)
- * @param {{ entries: Record<string, any> } | null} persistedBook
- * @param {string} spaceId
- * @param {MemorySummaryRecord} batch
- * @returns {{
- *   verified: boolean;
- *   ownershipMismatch: boolean;
- *   manualConflict: boolean;
- *   persistedTitle: string;
- *   persistedContent: string;
- *   persistedDisabled: boolean;
- *   reason: string;
- * }}
+ * 核验持久化世界书中的单条记录（供多卡片原子批次统一复用）
+ * @param {{ entries: Record<string, any> }} persistedBook
+ * @param {Record<string, any>} meta
+ * @param {Record<string, any>} expectedItem
+ * @param {string} batchId
  */
-function verifyBatchInPersistentBook(persistedBook, spaceId, batch) {
-  if (!persistedBook || !persistedBook.entries || typeof persistedBook.entries !== 'object') {
-    return {
-      verified: false,
-      ownershipMismatch: false,
-      manualConflict: false,
-      persistedTitle: '',
-      persistedContent: '',
-      persistedDisabled: false,
-      reason: 'book_not_persisted',
-    };
-  }
-  const meta = parseMemoryBookMeta(persistedBook);
-  if (!meta) {
-    return {
-      verified: false,
-      ownershipMismatch: true,
-      manualConflict: false,
-      persistedTitle: '',
-      persistedContent: '',
-      persistedDisabled: false,
-      reason: 'missing_space_meta',
-    };
-  }
-  if (meta.spaceId !== spaceId) {
-    return {
-      verified: false,
-      ownershipMismatch: true,
-      manualConflict: false,
-      persistedTitle: '',
-      persistedContent: '',
-      persistedDisabled: false,
-      reason: 'space_id_mismatch',
-    };
-  }
-
-  const entryObj = persistedBook.entries[String(batch.uid)];
+function verifySingleItemInPersistentBook(persistedBook, meta, expectedItem, batchId) {
+  const entryObj = persistedBook.entries[String(expectedItem.uid)];
   if (!entryObj || typeof entryObj !== 'object') {
     return {
       verified: false,
-      ownershipMismatch: false,
       manualConflict: false,
       persistedTitle: '',
       persistedContent: '',
@@ -891,23 +1077,21 @@ function verifyBatchInPersistentBook(persistedBook, spaceId, batch) {
   const persistedContent = typeof entryObj.content === 'string' ? entryObj.content.trim() : '';
   const persistedHash = computeSummaryContentHash(persistedTitle, persistedContent);
   const persistedDisabled = entryObj.disable === true || entryObj.disabled === true;
-  const metaEntry = meta.entriesMap?.[batch.entryId];
+  const metaEntry = meta.entriesMap?.[expectedItem.entryId];
   const extMeta = entryObj.extensions?.st_sr_mem;
-
-  const batchMatched =
-    metaEntry?.batchId === batch.batchId || extMeta?.batchId === batch.batchId;
+  const batchMatched = metaEntry?.batchId === batchId || extMeta?.batchId === batchId;
 
   // 若持久化内容已被用户手工修改（与本批次目标哈希及旧插件哈希均不同），识别为人工版本冲突（绝不覆盖！）
   if (
     persistedContent &&
-    persistedHash !== batch.contentHash &&
-    (!batch.lastPluginContentHash || persistedHash !== batch.lastPluginContentHash)
+    persistedHash !== expectedItem.contentHash &&
+    (!expectedItem.lastPluginContentHash || persistedHash !== expectedItem.lastPluginContentHash) &&
+    (!expectedItem.prevPersistedHash || persistedHash !== expectedItem.prevPersistedHash)
   ) {
     return {
       verified: batchMatched,
-      ownershipMismatch: false,
       manualConflict: true,
-      persistedTitle: persistedTitle || batch.title,
+      persistedTitle: persistedTitle || expectedItem.title,
       persistedContent,
       persistedDisabled,
       reason: 'manual_edit_conflict',
@@ -917,7 +1101,6 @@ function verifyBatchInPersistentBook(persistedBook, spaceId, batch) {
   if (entryObj.constant === true) {
     return {
       verified: false,
-      ownershipMismatch: false,
       manualConflict: false,
       persistedTitle,
       persistedContent,
@@ -926,10 +1109,9 @@ function verifyBatchInPersistentBook(persistedBook, spaceId, batch) {
     };
   }
 
-  if (batchMatched && persistedHash === batch.contentHash) {
+  if (batchMatched && persistedHash === expectedItem.contentHash) {
     return {
       verified: true,
-      ownershipMismatch: false,
       manualConflict: false,
       persistedTitle,
       persistedContent,
@@ -940,7 +1122,6 @@ function verifyBatchInPersistentBook(persistedBook, spaceId, batch) {
 
   return {
     verified: false,
-    ownershipMismatch: false,
     manualConflict: false,
     persistedTitle,
     persistedContent,
@@ -950,7 +1131,96 @@ function verifyBatchInPersistentBook(persistedBook, spaceId, batch) {
 }
 
 /**
- * 将独立持久化书中的用户手工修改与手动禁用状态同步回本地空间记录（绝不覆盖用户手改、绝不复活用户禁用，V36）
+ * 在独立持久化视图中核验指定批次（含纪要 + 同批次全部实体卡）是否真实落盘，并检测用户手改与手动禁用 (V33 / V34 / V36 / V46)
+ * @param {{ entries: Record<string, any> } | null} persistedBook
+ * @param {string} spaceId
+ * @param {MemorySummaryRecord} batch
+ * @returns {{
+ *   verified: boolean;
+ *   ownershipMismatch: boolean;
+ *   manualConflict: boolean;
+ *   persistedTitle: string;
+ *   persistedContent: string;
+ *   persistedDisabled: boolean;
+ *   entityChecks: Record<string, { verified: boolean; manualConflict: boolean; persistedTitle: string; persistedContent: string; persistedDisabled: boolean; reason: string }>;
+ *   reason: string;
+ * }}
+ */
+function verifyBatchInPersistentBook(persistedBook, spaceId, batch) {
+  /** @type {Record<string, any>} */
+  const entityChecks = {};
+  if (!persistedBook || !persistedBook.entries || typeof persistedBook.entries !== 'object') {
+    return {
+      verified: false,
+      ownershipMismatch: false,
+      manualConflict: false,
+      persistedTitle: '',
+      persistedContent: '',
+      persistedDisabled: false,
+      entityChecks,
+      reason: 'book_not_persisted',
+    };
+  }
+  const meta = parseMemoryBookMeta(persistedBook);
+  if (!meta) {
+    return {
+      verified: false,
+      ownershipMismatch: true,
+      manualConflict: false,
+      persistedTitle: '',
+      persistedContent: '',
+      persistedDisabled: false,
+      entityChecks,
+      reason: 'missing_space_meta',
+    };
+  }
+  if (meta.spaceId !== spaceId) {
+    return {
+      verified: false,
+      ownershipMismatch: true,
+      manualConflict: false,
+      persistedTitle: '',
+      persistedContent: '',
+      persistedDisabled: false,
+      entityChecks,
+      reason: 'space_id_mismatch',
+    };
+  }
+
+  const summaryCheck = verifySingleItemInPersistentBook(persistedBook, meta, batch, batch.batchId);
+  let anyManualConflict = summaryCheck.manualConflict;
+  let allVerified = summaryCheck.verified || summaryCheck.manualConflict;
+  let firstFailReason = summaryCheck.verified || summaryCheck.manualConflict ? 'verified' : summaryCheck.reason;
+
+  const batchEntities = Array.isArray(batch.batchEntities) ? batch.batchEntities : [];
+  for (const ent of batchEntities) {
+    const eCheck = verifySingleItemInPersistentBook(persistedBook, meta, ent, batch.batchId);
+    entityChecks[ent.entryId] = eCheck;
+    if (eCheck.manualConflict) {
+      anyManualConflict = true;
+    }
+    if (!eCheck.verified && !eCheck.manualConflict) {
+      allVerified = false;
+      if (firstFailReason === 'verified') {
+        firstFailReason = `entity_${ent.entryId}:${eCheck.reason}`;
+      }
+    }
+  }
+
+  return {
+    verified: allVerified && !anyManualConflict,
+    ownershipMismatch: false,
+    manualConflict: anyManualConflict,
+    persistedTitle: summaryCheck.persistedTitle,
+    persistedContent: summaryCheck.persistedContent,
+    persistedDisabled: summaryCheck.persistedDisabled,
+    entityChecks,
+    reason: anyManualConflict ? 'manual_edit_conflict' : firstFailReason,
+  };
+}
+
+/**
+ * 将独立持久化书中的用户手工修改与手动禁用状态同步回本地空间记录（涵盖纪要与实体卡，绝不覆盖用户手改、绝不复活用户禁用，V36 / V44）
  * @param {MemorySpaceState} space
  * @param {{ entries: Record<string, any> } | null} persistedBook
  * @returns {boolean} 是否发生状态变更
@@ -965,8 +1235,10 @@ function reconcileUserEditsFromPersistentBook(space, persistedBook) {
   }
 
   let changed = false;
-  for (const rec of space.entries) {
-    if (rec.noNewFacts || rec.status !== 'confirmed') continue;
+  /** @type {Array<MemorySummaryRecord | MemoryEntityRecord>} */
+  const allRecords = [...(space.entries || []), ...(space.entities || [])];
+  for (const rec of allRecords) {
+    if (/** @type {any} */ (rec).noNewFacts || rec.status !== 'confirmed') continue;
     const diskEntry = persistedBook.entries[String(rec.uid)];
     if (!diskEntry || typeof diskEntry !== 'object') {
       // 若用户在世界书中手动删除了该条目 -> 视为 user_disabled，绝不复活！
@@ -988,7 +1260,13 @@ function reconcileUserEditsFromPersistentBook(space, persistedBook) {
     const diskContent = typeof diskEntry.content === 'string' ? diskEntry.content.trim() : '';
     if (diskContent) {
       const diskHash = computeSummaryContentHash(diskTitle || rec.title, diskContent);
-      if (diskHash !== rec.contentHash) {
+      const diskPluginHash =
+        typeof diskEntry.extensions?.st_sr_mem?.contentHash === 'string'
+          ? diskEntry.extensions.st_sr_mem.contentHash
+          : '';
+      // 若磁盘正文哈希仍等于插件写入时登记的 st_sr_mem.contentHash，说明仅为尚未同步落盘的旧插件版本（如刚执行本地快照回退），绝非用户手改！
+      const isStalePluginVersion = Boolean(diskPluginHash && diskHash === diskPluginHash);
+      if (diskHash !== rec.contentHash && !isStalePluginVersion) {
         // 检测到用户手改了正文或标题：以用户手改版本为准，标记 userEdited = true，绝不覆盖！
         rec.title = diskTitle || rec.title;
         rec.content = diskContent;
@@ -1006,29 +1284,108 @@ function reconcileUserEditsFromPersistentBook(space, persistedBook) {
 }
 
 /**
- * 同步校验当前空间内所有条目与实时聊天楼层的完整性（删楼 / 编辑 / Swipe / 换分支即时撤销隔离，V37）
- * - 即使世界书停用写入尚未落盘，也会立即在本地将受影响纪要标为 source_invalidated 并移除区间覆盖，确保下一次发送 0 注入！
+ * 同步校验当前空间内所有纪要与实体卡与实时聊天楼层的完整性（删楼 / 编辑 / Swipe / 换分支即时撤销隔离与快照回退，V37 / V47）
+ * - 纪要来源失效 -> 立即标记 source_invalidated 并移除区间覆盖
+ * - 实体卡仅由失效批次首次创建 -> 立即标记 source_invalidated 并隔离（保护 user_disabled 不被覆盖）
+ * - 实体卡由更早有效批次创建、仅被失效批次增量更新 -> 立即回退至最近有效快照（严格保护 user_disabled 不复活、手改版本不静默覆盖）
  *
  * @param {MemorySpaceState} space
  * @param {any} ctx
- * @returns {{ invalidatedIds: string[]; changed: boolean }}
+ * @returns {{ invalidatedIds: string[]; rolledBackIds: string[]; changed: boolean }}
  */
 export function reconcileSpaceSourceIntegritySync(space, ctx = getHostContext()) {
-  if (!space) return { invalidatedIds: [], changed: false };
+  if (!space) return { invalidatedIds: [], rolledBackIds: [], changed: false };
+  if (!Array.isArray(space.entities)) space.entities = [];
   const liveFloors = getVisibleChatFloors(ctx);
   /** @type {string[]} */
   const invalidatedIds = [];
+  /** @type {string[]} */
+  const rolledBackIds = [];
+  /** @type {Set<string>} */
+  const invalidatedBatchIds = new Set();
   let changed = false;
 
   for (const rec of space.entries) {
+    if (rec.status === 'source_invalidated' || rec.disableReason === 'source_invalidated') {
+      invalidatedBatchIds.add(rec.batchId);
+      continue;
+    }
     if (rec.status !== 'confirmed') continue;
-    if (rec.disableReason === 'source_invalidated') continue;
     const check = verifyBatchSourceIntegrity(rec, liveFloors);
     if (!check.valid) {
-      rec.disableReason = 'source_invalidated';
+      rec.disableReason = rec.disableReason === 'user_disabled' ? 'user_disabled' : 'source_invalidated';
       rec.status = 'source_invalidated';
       rec.updatedAt = new Date().toISOString();
       invalidatedIds.push(rec.entryId);
+      invalidatedBatchIds.add(rec.batchId);
+      changed = true;
+    }
+  }
+
+  // 实体卡快照链联动隔离与回退 (§2.3.3 & V47)
+  for (const ent of space.entities) {
+    if (ent.status !== 'confirmed') continue;
+    const snaps = Array.isArray(ent.snapshots) ? ent.snapshots : [];
+    if (snaps.length === 0) continue;
+
+    /** @type {MemoryEntitySnapshot[]} */
+    const validSnaps = [];
+    /** @type {MemoryEntitySnapshot[]} */
+    const invalidSnaps = [];
+    for (const snap of snaps) {
+      const batchKnownInvalid = invalidatedBatchIds.has(snap.batchId);
+      const sCheck = batchKnownInvalid
+        ? { valid: false }
+        : verifyBatchSourceIntegrity(snap, liveFloors);
+      if (sCheck.valid) {
+        validSnaps.push(snap);
+      } else {
+        invalidSnaps.push(snap);
+      }
+    }
+
+    if (invalidSnaps.length === 0) continue;
+
+    if (validSnaps.length === 0) {
+      // 仅由失效批次首次创建：立即隔离，不复活 user_disabled
+      ent.status = 'source_invalidated';
+      if (ent.disableReason !== 'user_disabled') {
+        ent.disableReason = 'source_invalidated';
+      }
+      ent.snapshots = [];
+      ent.updatedAt = new Date().toISOString();
+      invalidatedIds.push(ent.entryId);
+      changed = true;
+    } else {
+      // 由更早有效批次创建、被失效批次增量更新：回退至最近有效历史快照！
+      const rollbackSnap = validSnaps[validSnaps.length - 1];
+      const latestInvalidSnap = invalidSnaps[invalidSnaps.length - 1];
+      const hasIndependentPostBatchManualEdit =
+        ent.userEdited &&
+        ent.contentHash !== latestInvalidSnap.contentHash &&
+        ent.contentHash !== rollbackSnap.contentHash;
+
+      ent.snapshots = validSnaps;
+      ent.lastBatchId = rollbackSnap.batchId;
+      ent.lastEndFloor = rollbackSnap.endFloor;
+      ent.revision = rollbackSnap.revision;
+      if (!hasIndependentPostBatchManualEdit) {
+        ent.title = rollbackSnap.title;
+        ent.content = rollbackSnap.content;
+        ent.tags = [...(rollbackSnap.tags || [])];
+        ent.name = rollbackSnap.name;
+        ent.aliases = [...(rollbackSnap.aliases || [])];
+        if (rollbackSnap.sourceOrigin) ent.sourceOrigin = rollbackSnap.sourceOrigin;
+        if (rollbackSnap.questStatus) ent.questStatus = rollbackSnap.questStatus;
+        if (rollbackSnap.evidenceLevel) ent.evidenceLevel = rollbackSnap.evidenceLevel;
+        ent.fields = rollbackSnap.fields ? JSON.parse(JSON.stringify(rollbackSnap.fields)) : {};
+        ent.contentHash = rollbackSnap.contentHash;
+        ent.lastPluginContentHash = rollbackSnap.contentHash;
+        ent.userEdited = Boolean(rollbackSnap.userEdited);
+      }
+      // 严守 user_disabled 绝不因回退而复活！
+      ent.updatedAt = new Date().toISOString();
+      rolledBackIds.push(ent.entryId);
       changed = true;
     }
   }
@@ -1040,6 +1397,10 @@ export function reconcileSpaceSourceIntegritySync(space, ctx = getHostContext())
       space.pendingBatch.status = 'source_invalidated';
       space.pendingBatch.updatedAt = new Date().toISOString();
       invalidatedIds.push(space.pendingBatch.entryId);
+      for (const bEnt of space.pendingBatch.batchEntities || []) {
+        bEnt.disableReason = 'source_invalidated';
+        invalidatedIds.push(bEnt.entryId);
+      }
       changed = true;
     }
   }
@@ -1047,35 +1408,52 @@ export function reconcileSpaceSourceIntegritySync(space, ctx = getHostContext())
   if (changed) {
     recomputeSpaceRangesAndWatermark(space);
   }
-  return { invalidatedIds, changed };
+  return { invalidatedIds, rolledBackIds, changed };
 }
 
 /**
- * 后台尽最大努力把本地已撤销/停用的条目在世界书中标为 disable: true（即使失败也不影响本地即时隔离）
+ * 后台尽最大努力把本地已撤销/停用/回退的条目同步到世界书（即使失败也不影响本地即时隔离与回退）
  * @param {MemorySpaceState} space
  * @param {string[]} targetEntryIds
  * @param {any} ctx
+ * @param {string[]} [rolledBackIds]
  */
-async function bestEffortSyncDisabledToBook(space, targetEntryIds, ctx) {
-  if (!targetEntryIds || targetEntryIds.length === 0 || !space.bookName) return;
+async function bestEffortSyncDisabledToBook(space, targetEntryIds, ctx, rolledBackIds = []) {
+  const hasDisabled = Array.isArray(targetEntryIds) && targetEntryIds.length > 0;
+  const hasRolledBack = Array.isArray(rolledBackIds) && rolledBackIds.length > 0;
+  if ((!hasDisabled && !hasRolledBack) || !space.bookName) return;
   try {
     const probe = await readHostLorebookPersistent(space.bookName, { ctx });
     if (!probe.ok || !probe.found || !probe.data) return;
     const meta = parseMemoryBookMeta(probe.data);
     if (!meta || meta.spaceId !== space.spaceId) return;
 
-    const idSet = new Set(targetEntryIds);
+    const disableIdSet = new Set(targetEntryIds || []);
+    const rollbackIdSet = new Set(rolledBackIds || []);
     let dirty = false;
     const nextBook = JSON.parse(JSON.stringify(probe.data));
-    for (const rec of space.entries) {
-      if (!idSet.has(rec.entryId) || rec.noNewFacts) continue;
-      const diskEntry = nextBook.entries[String(rec.uid)];
-      if (diskEntry && typeof diskEntry === 'object' && diskEntry.disable !== true) {
-        diskEntry.disable = true;
-        diskEntry.constant = false;
-        if (diskEntry.extensions?.st_sr_mem) {
-          diskEntry.extensions.st_sr_mem.disableReason = rec.disableReason;
+    /** @type {Array<MemorySummaryRecord | MemoryEntityRecord>} */
+    const allRecs = [...(space.entries || []), ...(space.entities || [])];
+
+    for (const rec of allRecs) {
+      if (/** @type {any} */ (rec).noNewFacts) continue;
+      if (disableIdSet.has(rec.entryId)) {
+        const diskEntry = nextBook.entries[String(rec.uid)];
+        if (diskEntry && typeof diskEntry === 'object' && diskEntry.disable !== true) {
+          diskEntry.disable = true;
+          diskEntry.constant = false;
+          if (diskEntry.extensions?.st_sr_mem) {
+            diskEntry.extensions.st_sr_mem.disableReason = rec.disableReason;
+          }
+          dirty = true;
         }
+      } else if (rollbackIdSet.has(rec.entryId)) {
+        upsertMemoryRecordIntoWorldbookEntries(
+          nextBook.entries,
+          space.spaceId,
+          rec,
+          /** @type {any} */ (rec).lastBatchId || /** @type {any} */ (rec).batchId || '',
+        );
         dirty = true;
       }
     }
@@ -1083,15 +1461,15 @@ async function bestEffortSyncDisabledToBook(space, targetEntryIds, ctx) {
       await saveHostLorebookSafe(space.bookName, nextBook, { ctx });
     }
   } catch {
-    // 即使写入失败，本地 source_invalidated / user_disabled 已经生效并阻止旧事实进入请求
+    // 即使写入失败，本地 source_invalidated / user_disabled / 快照回退已生效并阻止旧事实进入请求
   }
 }
 
 /**
- * 响应聊天楼层删改/Swipe/切聊事件：立即复核并撤销受影响的已确认纪要 (V37)
+ * 响应聊天楼层删改/Swipe/切聊事件：立即复核并撤销/回退受影响的已确认纪要与实体卡 (V37 / V47)
  * @param {any} [ctx]
  * @param {string} [_reason]
- * @returns {Promise<{ invalidatedCount: number }>}
+ * @returns {Promise<{ invalidatedCount: number; rolledBackCount: number }>}
  */
 export async function handleLiveChatMutationForMemory(ctx = getHostContext(), _reason = 'chat_mutated') {
   const cfg = getConfig(() => ctx);
@@ -1099,16 +1477,16 @@ export async function handleLiveChatMutationForMemory(ctx = getHostContext(), _r
     cfg?.memoryConfig?.knownSpaceBooks &&
     Object.keys(cfg.memoryConfig.knownSpaceBooks).length > 0;
   if (!cfg?.memoryConfig?.enabled && !hasKnownBooks && memorySpaceCache.size === 0) {
-    return { invalidatedCount: 0 };
+    return { invalidatedCount: 0, rolledBackCount: 0 };
   }
   const space = await getOrLoadCurrentMemorySpace(ctx);
-  if (!space) return { invalidatedCount: 0 };
-  const { invalidatedIds, changed } = reconcileSpaceSourceIntegritySync(space, ctx);
+  if (!space) return { invalidatedCount: 0, rolledBackCount: 0 };
+  const { invalidatedIds, rolledBackIds, changed } = reconcileSpaceSourceIntegritySync(space, ctx);
   if (changed) {
     await persistSpaceState(space, { bumpVersion: true });
-    void bestEffortSyncDisabledToBook(space, invalidatedIds, ctx);
+    void bestEffortSyncDisabledToBook(space, invalidatedIds, ctx, rolledBackIds);
   }
-  return { invalidatedCount: invalidatedIds.length };
+  return { invalidatedCount: invalidatedIds.length, rolledBackCount: rolledBackIds.length };
 }
 
 /**
@@ -1124,7 +1502,7 @@ export async function handleLiveChatMutationForMemory(ctx = getHostContext(), _r
  *   signal?: AbortSignal;
  * }} params
  * @returns {Promise<(
- *   | { ok: true; proposal: MemorySummaryRecord; space: MemorySpaceState; targetRange: [number, number] }
+ *   | { ok: true; proposal: MemorySummaryRecord; characterProposals: Array<Record<string, any>>; questProposals: Array<Record<string, any>>; space: MemorySpaceState; targetRange: [number, number] }
  *   | { ok: false; reason: string; userMessage: string; errorSnippet?: string }
  * )>}
  */
@@ -1216,6 +1594,22 @@ export async function extractManualSummaryProposal(getContextFn, params) {
     });
   };
 
+  // 只读收集当前会话静态卷宗标题/关键词（仅用于判定 卷宗已有 vs 新NPC，绝不将静态人设原样塞入提示词）
+  const staticLoreItems = await collectActiveStaticLoreIndexForMemory(ctx, cfg);
+  const activeCharName =
+    (typeof ctx?.characters?.[ctx?.characterId]?.name === 'string' && ctx.characters[ctx.characterId].name.trim()) ||
+    (typeof ctx?.name2 === 'string' && ctx.name2.trim()) ||
+    '';
+
+  const existingEntities = (space.entities || []).filter((e) => e && e.status === 'confirmed');
+  const existingHintLines = existingEntities.slice(0, 30).map((e) => {
+    if (e.kind === 'character') {
+      const aliasStr = e.aliases?.length ? `（别名：${e.aliases.join('/')}）` : '';
+      return `- [${e.entityId}] 人物：${e.name}${aliasStr} | 来源：${e.sourceOrigin === 'lorebook' ? '卷宗已有' : '新NPC'}`;
+    }
+    return `- [${e.entityId}] 任务：${e.name} | 状态：${getQuestStatusLabel(e.questStatus || 'active')} | 证据：${getQuestEvidenceLabel(e.evidenceLevel || 'plan')}`;
+  });
+
   const { snapshot: sourceFloorsSnapshot, fingerprint: sourceFingerprint } =
     computeFloorRangeSourceFingerprint(visibleFloors, startFloor, endFloor);
 
@@ -1225,13 +1619,19 @@ export async function extractManualSummaryProposal(getContextFn, params) {
   const seqNum = space.nextSeq || 1;
   const anchorPrefix = `纪要 #${seqNum} · ${startFloor}–${endFloor}层`;
 
-  const userPayload = [
+  const userPayloadParts = [
     `【目标整理区间】：第 ${startFloor} 楼至第 ${endFloor} 楼（共 ${selectedFloors.length} 条可见消息）。`,
     `【建议标题锚点】：${anchorPrefix}`,
+  ];
+  if (existingHintLines.length > 0) {
+    userPayloadParts.push('', '【已有前尘实体清单（若再次出场或进度变化，请复用对应 entity_id 增量更新）】：', ...existingHintLines);
+  }
+  userPayloadParts.push(
     '',
     '【已完成可见对话正文（已净化，仅依据以下内容提炼）】：',
     dialogueLines.join('\n\n'),
-  ].join('\n');
+  );
+  const userPayload = userPayloadParts.join('\n');
 
   const controller = new AbortController();
   const externalSignal = params.signal;
@@ -1260,6 +1660,7 @@ export async function extractManualSummaryProposal(getContextFn, params) {
       candidateIds: [],
       signal: controller.signal,
       deadlineMs,
+      maxOutputTokens: Math.max(1400, Number(cfg.api?.maxOutputTokens) || 1400),
       parseResponse: extractMemorySummaryPayload,
       ctx,
       getLiveCtx: () => (typeof getContextFn === 'function' ? getContextFn() : getHostContext()),
@@ -1336,6 +1737,38 @@ export async function extractManualSummaryProposal(getContextFn, params) {
       ]),
     ).slice(0, 8);
 
+    // 联动处理角色动态卡提案与任务/约定卡提案（出场校验、原话本地证据校验、卷宗已有防转抄、entityId 去重）
+    /** @type {Array<Record<string, any>>} */
+    const characterProposals = [];
+    const seenCharEntityIds = new Set();
+    for (const rawChar of Array.isArray(data.characters) ? data.characters : []) {
+      const builtChar = buildCharacterProposal(rawChar, {
+        existingEntities,
+        selectedFloors,
+        staticLoreItems,
+        activeCharName,
+        startFloor,
+        endFloor,
+      });
+      if (!builtChar || seenCharEntityIds.has(builtChar.entityId)) continue;
+      seenCharEntityIds.add(builtChar.entityId);
+      characterProposals.push(builtChar);
+    }
+
+    /** @type {Array<Record<string, any>>} */
+    const questProposals = [];
+    const seenQuestEntityIds = new Set();
+    for (const rawQuest of Array.isArray(data.quests) ? data.quests : []) {
+      const builtQuest = buildQuestProposal(rawQuest, {
+        existingEntities,
+        startFloor,
+        endFloor,
+      });
+      if (!builtQuest || seenQuestEntityIds.has(builtQuest.entityId)) continue;
+      seenQuestEntityIds.add(builtQuest.entityId);
+      questProposals.push(builtQuest);
+    }
+
     const now = new Date().toISOString();
     const rand = Math.random().toString(36).slice(2, 8);
     const batchId = `mb_${Date.now()}_${rand}`;
@@ -1363,11 +1796,12 @@ export async function extractManualSummaryProposal(getContextFn, params) {
       userEdited: false,
       manualConflict: false,
       noNewFacts: false,
+      entityProposals: [...characterProposals, ...questProposals],
       createdAt: now,
       updatedAt: now,
     };
 
-    return { ok: true, proposal, space, targetRange };
+    return { ok: true, proposal, characterProposals, questProposals, space, targetRange };
   } finally {
     if (externalSignal) {
       externalSignal.removeEventListener('abort', onExternalAbort);
@@ -1376,16 +1810,157 @@ export async function extractManualSummaryProposal(getContextFn, params) {
 }
 
 /**
- * 最小安全提交协议（§2.2.1 & V33 / V34 / V36）：
- * 1) 先把带稳定 batchId 的待核对提案落本机持久存储
+ * 将已通过独立持久化核验或对账的多卡片批次正式提交至本地 space 状态（同步追加实体快照链）
+ * @param {MemorySpaceState} space
+ * @param {MemorySummaryRecord} pending
+ * @param {ReturnType<typeof verifyBatchInPersistentBook> | null} verifyInfo
+ */
+function applyConfirmedBatchToSpace(space, pending, verifyInfo = null) {
+  if (!Array.isArray(space.entities)) space.entities = [];
+  const now = new Date().toISOString();
+
+  // 1. 提交区间纪要
+  pending.status = 'confirmed';
+  if (verifyInfo?.persistedDisabled) {
+    pending.disableReason = 'user_disabled';
+  }
+  const summaryToStore = { ...pending };
+  delete summaryToStore.entityProposals;
+  delete summaryToStore.batchEntities;
+
+  const existingSumIdx = space.entries.findIndex((e) => e.entryId === pending.entryId);
+  if (existingSumIdx >= 0) {
+    space.entries[existingSumIdx] = summaryToStore;
+  } else {
+    space.entries.push(summaryToStore);
+  }
+
+  let maxUid = Math.max(space.nextUid - 1, pending.uid || 0);
+  /** @type {MemoryEntityRecord[]} */
+  const committedEntities = [];
+
+  // 2. 提交同批次全部实体卡并追加快照链（供后续来源楼层变动时联动回退/隔离，V47）
+  const batchEntities = Array.isArray(pending.batchEntities) ? pending.batchEntities : [];
+  for (const bEnt of batchEntities) {
+    const eCheck = verifyInfo?.entityChecks?.[bEnt.entryId];
+    let finalTitle = bEnt.title;
+    let finalContent = bEnt.content;
+    let finalHash = bEnt.contentHash;
+    let finalUserEdited = Boolean(bEnt.userEdited);
+    let finalManualConflict = Boolean(bEnt.manualConflict);
+    let finalDisableReason = /** @type {MemoryDisableReason} */ (bEnt.disableReason || '');
+
+    if (eCheck?.manualConflict && eCheck.persistedContent) {
+      finalTitle = eCheck.persistedTitle || finalTitle;
+      finalContent = eCheck.persistedContent;
+      finalHash = computeSummaryContentHash(finalTitle, finalContent);
+      finalUserEdited = true;
+      finalManualConflict = true;
+    }
+    if (eCheck?.persistedDisabled) {
+      finalDisableReason = 'user_disabled';
+    }
+
+    const existingIdx = space.entities.findIndex(
+      (e) => e.entityId === bEnt.entityId || e.entryId === bEnt.entryId,
+    );
+    const prev = existingIdx >= 0 ? space.entities[existingIdx] : null;
+    if (prev && prev.disableReason === 'user_disabled') {
+      // 严守：用户已手动停用的实体卡绝不复活！
+      finalDisableReason = 'user_disabled';
+    }
+
+    /** @type {MemoryEntitySnapshot} */
+    const snap = {
+      batchId: pending.batchId,
+      startFloor: pending.startFloor,
+      endFloor: pending.endFloor,
+      sourceFingerprint: pending.sourceFingerprint,
+      sourceFloorsSnapshot: JSON.parse(JSON.stringify(pending.sourceFloorsSnapshot || [])),
+      revision: bEnt.revision || 1,
+      title: finalTitle,
+      content: finalContent,
+      tags: [...(bEnt.tags || [])],
+      name: bEnt.name,
+      aliases: [...(bEnt.aliases || [])],
+      ...(bEnt.sourceOrigin ? { sourceOrigin: bEnt.sourceOrigin } : {}),
+      ...(bEnt.questStatus ? { questStatus: bEnt.questStatus } : {}),
+      ...(bEnt.evidenceLevel ? { evidenceLevel: bEnt.evidenceLevel } : {}),
+      fields: bEnt.fields ? JSON.parse(JSON.stringify(bEnt.fields)) : {},
+      contentHash: finalHash,
+      userEdited: finalUserEdited,
+      savedAt: now,
+    };
+
+    const prevSnaps = Array.isArray(prev?.snapshots)
+      ? prev.snapshots.filter((s) => s.batchId !== pending.batchId)
+      : [];
+    const nextSnaps = [...prevSnaps, snap].slice(-12);
+
+    /** @type {MemoryEntityRecord} */
+    const record = {
+      entryId: prev?.entryId || bEnt.entryId,
+      entityId: bEnt.entityId,
+      kind: bEnt.kind,
+      uid: prev?.uid || bEnt.uid,
+      title: finalTitle,
+      content: finalContent,
+      tags: [...(bEnt.tags || [])],
+      name: bEnt.name,
+      aliases: [...(bEnt.aliases || [])],
+      ...(bEnt.sourceOrigin ? { sourceOrigin: bEnt.sourceOrigin } : {}),
+      ...(bEnt.questStatus ? { questStatus: bEnt.questStatus } : {}),
+      ...(bEnt.evidenceLevel ? { evidenceLevel: bEnt.evidenceLevel } : {}),
+      fields: bEnt.fields ? JSON.parse(JSON.stringify(bEnt.fields)) : {},
+      hasUnverifiedQuotes: Boolean(bEnt.hasUnverifiedQuotes),
+      createdBatchId: prev?.createdBatchId || pending.batchId,
+      lastBatchId: pending.batchId,
+      lastEndFloor: Math.max(prev?.lastEndFloor || 0, pending.endFloor),
+      revision: bEnt.revision || (prev ? (prev.revision || 1) + 1 : 1),
+      contentHash: finalHash,
+      lastPluginContentHash: finalHash,
+      status: 'confirmed',
+      disableReason: finalDisableReason,
+      userEdited: finalUserEdited,
+      manualConflict: finalManualConflict,
+      snapshots: nextSnaps,
+      createdAt: prev?.createdAt || now,
+      updatedAt: now,
+    };
+
+    if (existingIdx >= 0) {
+      space.entities[existingIdx] = record;
+    } else {
+      space.entities.push(record);
+    }
+    maxUid = Math.max(maxUid, record.uid);
+    committedEntities.push(record);
+  }
+
+  space.nextUid = Math.max(space.nextUid || 1, maxUid + 1);
+  space.nextSeq = Math.max(space.nextSeq || 1, (space.nextSeq || 1) + 1);
+  space.pendingBatch = null;
+  recomputeSpaceRangesAndWatermark(space);
+  return committedEntities;
+}
+
+/**
+ * 最小安全提交协议（§2.2.1 & §2.3.2 & V33 / V34 / V36 / V46）：
+ * 1) 先把带稳定 batchId 的多卡片待核对提案（纪要 + 选中人物/任务卡）落本机持久存储
  * 2) 按 spaceId 串行排队 + 前台优先（前台生成中自动延后未提交写入）
  * 3) 写入前复核身份、来源指纹与独立持久化书（保护手改版本 & 避让未知同名书）
- * 4) 调用安全写入 saveHostLorebookSafe（不踩踏 ST 另书延迟保存计时器）
- * 5) 必须经独立持久化视图 readHostLorebookPersistent 核验 spaceId / batchId / contentHash 真实落盘后，才推进区间水位与开放召回
+ * 4) 调用安全写入 saveHostLorebookSafe 一次性原子化写入本批次全部条目（不踩踏 ST 另书延迟保存计时器）
+ * 5) 必须经独立持久化视图 readHostLorebookPersistent 核验全批次 spaceId / batchId / contentHash 真实落盘后，才推进区间水位与开放召回
  *
  * @param {() => any} getContextFn
  * @param {MemorySummaryRecord} proposalInput
- * @param {{ editedTitle?: string; editedContent?: string; isRetrySync?: boolean; signal?: AbortSignal }} [options]
+ * @param {{
+ *   editedTitle?: string;
+ *   editedContent?: string;
+ *   entitySelections?: Array<{ entityId: string; selected: boolean; editedTitle?: string; editedContent?: string }>;
+ *   isRetrySync?: boolean;
+ *   signal?: AbortSignal;
+ * }} [options]
  * @returns {Promise<{
  *   ok: boolean;
  *   status: 'confirmed' | 'sync_failed' | 'deferred_foreground_busy' | 'manual_conflict_preserved' | 'source_invalidated' | 'error';
@@ -1394,6 +1969,7 @@ export async function extractManualSummaryProposal(getContextFn, params) {
  *   reconciledWithoutWrite?: boolean;
  *   space?: MemorySpaceState | null;
  *   entry?: MemorySummaryRecord | null;
+ *   committedEntities?: MemoryEntityRecord[];
  * }>}
  */
 export async function commitMemorySummaryProposal(getContextFn, proposalInput, options = {}) {
@@ -1415,6 +1991,7 @@ export async function commitMemorySummaryProposal(getContextFn, proposalInput, o
       userMessage: space.bindingConflictReason || '记忆空间归属待确认，已暂停写入。',
     };
   }
+  if (!Array.isArray(space.entities)) space.entities = [];
 
   // 合并用户在预览文本框中的手工修改（手改优先）
   const cleanTitle = sanitizeDiagnosticText(
@@ -1445,6 +2022,98 @@ export async function commitMemorySummaryProposal(getContextFn, proposalInput, o
     (typeof options.editedTitle === 'string' && options.editedTitle.trim() !== proposalInput.title.trim());
 
   const nextHash = computeSummaryContentHash(cleanTitle, cleanContent);
+
+  // 准备同批次勾选的实体卡列表（复用重试时的原 batchEntities 或根据预览勾选构造）
+  /** @type {Array<Record<string, any>>} */
+  let preparedBatchEntities = [];
+  if (options.isRetrySync && Array.isArray(proposalInput.batchEntities)) {
+    preparedBatchEntities = proposalInput.batchEntities;
+  } else {
+    const rawProposals = Array.isArray(proposalInput.entityProposals)
+      ? proposalInput.entityProposals
+      : [];
+    const selMap = new Map();
+    if (Array.isArray(options.entitySelections)) {
+      for (const s of options.entitySelections) {
+        if (s && s.entityId) selMap.set(s.entityId, s);
+      }
+    }
+    let nextAllocUid = Math.max(space.nextUid || 1, (proposalInput.uid || 0) + 1);
+    for (const ep of rawProposals) {
+      if (!ep || !ep.entityId) continue;
+      const selOverride = selMap.get(ep.entityId);
+      const isSelected = selOverride ? Boolean(selOverride.selected) : ep.selected !== false;
+      if (!isSelected) continue;
+
+      const existingEnt = space.entities.find((e) => e.entityId === ep.entityId) || null;
+      const preserveManualLocked =
+        Boolean(existingEnt?.userEdited) &&
+        !(
+          typeof selOverride?.editedContent === 'string' &&
+          selOverride.editedContent.trim() !== String(existingEnt?.content || '').trim()
+        );
+
+      const entTitleRaw = preserveManualLocked
+        ? existingEnt.title
+        : typeof selOverride?.editedTitle === 'string' && selOverride.editedTitle.trim()
+          ? selOverride.editedTitle.trim()
+          : ep.title;
+      const entContentRaw = preserveManualLocked
+        ? existingEnt.content
+        : typeof selOverride?.editedContent === 'string'
+          ? selOverride.editedContent
+          : ep.content;
+
+      const entTitle = sanitizeDiagnosticText(entTitleRaw || ep.title, {
+        maxChars: 120,
+        preserveNewlines: false,
+      });
+      const entContent = sanitizeDiagnosticText(entContentRaw || '', {
+        maxChars: 3000,
+        preserveNewlines: true,
+      });
+      if (!entContent.trim()) continue;
+
+      const entUserEdited =
+        Boolean(existingEnt?.userEdited) ||
+        Boolean(ep.userEdited) ||
+        (typeof selOverride?.editedContent === 'string' &&
+          selOverride.editedContent.trim() !== String(ep.content || '').trim()) ||
+        (typeof selOverride?.editedTitle === 'string' &&
+          selOverride.editedTitle.trim() !== String(ep.title || '').trim());
+
+      const entUid = existingEnt?.uid || nextAllocUid++;
+      const entEntryId =
+        existingEnt?.entryId ||
+        `me_${ep.kind === 'quest' ? 'q' : 'c'}_${space.spaceShortCode}_${ep.entityId.slice(-6)}`;
+      const entHash = computeSummaryContentHash(entTitle, entContent);
+
+      preparedBatchEntities.push({
+        entryId: entEntryId,
+        entityId: ep.entityId,
+        kind: ep.kind,
+        uid: entUid,
+        title: entTitle,
+        content: entContent,
+        tags: Array.isArray(ep.tags) ? [...ep.tags] : [],
+        name: ep.name,
+        aliases: Array.isArray(ep.aliases) ? [...ep.aliases] : [],
+        ...(ep.sourceOrigin ? { sourceOrigin: ep.sourceOrigin } : {}),
+        ...(ep.questStatus ? { questStatus: ep.questStatus } : {}),
+        ...(ep.evidenceLevel ? { evidenceLevel: ep.evidenceLevel } : {}),
+        fields: ep.fields ? JSON.parse(JSON.stringify(ep.fields)) : {},
+        hasUnverifiedQuotes: Boolean(ep.hasUnverifiedQuotes && !entUserEdited),
+        revision: existingEnt ? (existingEnt.revision || 1) + 1 : 1,
+        contentHash: entHash,
+        lastPluginContentHash: entHash,
+        prevPersistedHash: existingEnt?.contentHash || '',
+        disableReason: existingEnt?.disableReason === 'user_disabled' ? 'user_disabled' : '',
+        userEdited: entUserEdited,
+        manualConflict: false,
+      });
+    }
+  }
+
   /** @type {MemorySummaryRecord} */
   const pending = {
     ...proposalInput,
@@ -1453,6 +2122,7 @@ export async function commitMemorySummaryProposal(getContextFn, proposalInput, o
     contentHash: nextHash,
     lastPluginContentHash: nextHash,
     userEdited: editedByUser,
+    batchEntities: preparedBatchEntities,
     status: 'pending_commit',
     updatedAt: new Date().toISOString(),
   };
@@ -1475,7 +2145,7 @@ export async function commitMemorySummaryProposal(getContextFn, proposalInput, o
     };
   }
 
-  // 步骤 2：先将待核对提案落本机持久存储（防止写书中断丢失草稿）
+  // 步骤 2：先将多卡片待核对提案落本机持久存储（防止写书中断丢失草稿）
   space.pendingBatch = pending;
   await persistSpaceState(space, { bumpVersion: false });
 
@@ -1528,17 +2198,9 @@ export async function commitMemorySummaryProposal(getContextFn, proposalInput, o
       };
     }
 
-    // 零新增核查批次：无需写入空词条到世界书，直接推进已确认区间与连续水位 (§2.2.2 & V35)
-    if (pending.noNewFacts) {
-      pending.status = 'confirmed';
-      const existingIdx = space.entries.findIndex((e) => e.entryId === pending.entryId);
-      if (existingIdx >= 0) {
-        space.entries[existingIdx] = pending;
-      } else {
-        space.entries.push(pending);
-      }
-      space.pendingBatch = null;
-      recomputeSpaceRangesAndWatermark(space);
+    // 零新增核查批次：仅在无实体卡时直接推进水位
+    if (pending.noNewFacts && preparedBatchEntities.length === 0) {
+      const committedEntities = applyConfirmedBatchToSpace(space, pending, null);
       await persistSpaceState(space);
       return {
         ok: true,
@@ -1548,6 +2210,7 @@ export async function commitMemorySummaryProposal(getContextFn, proposalInput, o
         reconciledWithoutWrite: true,
         space,
         entry: pending,
+        committedEntities,
       };
     }
 
@@ -1571,67 +2234,50 @@ export async function commitMemorySummaryProposal(getContextFn, proposalInput, o
     runtimeKnownMemoryBooks.add(targetBookName);
     registerKnownMemorySpaceBook(getContextFn, targetBookName, space.spaceId);
 
-    // 对账当前独立持久化视图（TT 切聊补写对账 & 人工手改冲突保护！V34 / V36）
+    // 对账当前独立持久化视图（TT 切聊补写对账 & 人工手改冲突保护！V34 / V36 / V46）
     const existingPersistent = alloc.existingPersistentData;
     if (existingPersistent) {
       reconcileUserEditsFromPersistentBook(space, existingPersistent);
       const preCheck = verifyBatchInPersistentBook(existingPersistent, space.spaceId, pending);
       if (preCheck.manualConflict) {
-        // 发现人工手改版本：保留人工版本，绝不覆盖！
-        pending.title = preCheck.persistedTitle;
-        pending.content = preCheck.persistedContent;
-        pending.contentHash = computeSummaryContentHash(pending.title, pending.content);
-        pending.userEdited = true;
-        pending.manualConflict = true;
-        pending.status = 'confirmed';
-        if (preCheck.persistedDisabled) {
-          pending.disableReason = 'user_disabled';
+        if (preCheck.persistedContent && preCheck.persistedContent !== pending.content) {
+          pending.title = preCheck.persistedTitle || pending.title;
+          pending.content = preCheck.persistedContent;
+          pending.contentHash = computeSummaryContentHash(pending.title, pending.content);
+          pending.userEdited = true;
+          pending.manualConflict = true;
         }
-        const idx = space.entries.findIndex((e) => e.entryId === pending.entryId);
-        if (idx >= 0) space.entries[idx] = pending;
-        else space.entries.push(pending);
-        space.nextUid = Math.max(space.nextUid, pending.uid + 1);
-        space.nextSeq = Math.max(space.nextSeq, (space.nextSeq || 1) + 1);
-        space.pendingBatch = null;
-        recomputeSpaceRangesAndWatermark(space);
+        const committedEntities = applyConfirmedBatchToSpace(space, pending, preCheck);
         await persistSpaceState(space);
         return {
           ok: true,
           status: 'manual_conflict_preserved',
           reason: 'manual_edit_preserved',
-          userMessage: '对账发现您已在世界书中手工修改了该条纪要，已保留人工版本并完成登记（未覆盖手改内容）。',
+          userMessage: '对账发现您已在世界书中手工修改了本批次条目，已保留人工版本并完成登记（未覆盖手改内容）。',
           reconciledWithoutWrite: true,
           space,
           entry: pending,
+          committedEntities,
         };
       }
       if (preCheck.verified) {
-        // 宿主（如 TT 切聊自动补写）已将本批次真实落盘 -> 直接补登记，0 重复写入！
-        pending.status = 'confirmed';
-        if (preCheck.persistedDisabled) {
-          pending.disableReason = 'user_disabled';
-        }
-        const idx = space.entries.findIndex((e) => e.entryId === pending.entryId);
-        if (idx >= 0) space.entries[idx] = pending;
-        else space.entries.push(pending);
-        space.nextUid = Math.max(space.nextUid, pending.uid + 1);
-        space.nextSeq = Math.max(space.nextSeq, (space.nextSeq || 1) + 1);
-        space.pendingBatch = null;
-        recomputeSpaceRangesAndWatermark(space);
+        // 宿主（如 TT 切聊自动补写）已将本批次（含全部实体卡）真实落盘 -> 直接补登记，0 重复写入！
+        const committedEntities = applyConfirmedBatchToSpace(space, pending, preCheck);
         await persistSpaceState(space);
         return {
           ok: true,
           status: 'confirmed',
           reason: 'reconciled_already_persisted',
-          userMessage: `对账确认该批次已由宿主持久化至「${targetBookName}」，已直接补登记（0 重复写入、0 额外 AI 调用）。`,
+          userMessage: `对账确认该批次（1 条纪要${committedEntities.length > 0 ? ` + ${committedEntities.length} 张实体卡` : ''}）已由宿主持久化至「${targetBookName}」，已直接补登记（0 重复写入、0 额外 AI 调用）。`,
           reconciledWithoutWrite: true,
           space,
           entry: pending,
+          committedEntities,
         };
       }
     }
 
-    // 确认缺失 -> 构造全员绿灯世界书数据并执行安全写入（防 ST 另书延迟保存踩踏）
+    // 确认缺失 -> 构造全员绿灯多卡片世界书数据并一次性安全写入（防 ST 另书延迟保存踩踏）
     const nextBookData = buildMemoryWorldbookPayload(space, existingPersistent, pending);
     const saveRes = await saveHostLorebookSafe(targetBookName, nextBookData, {
       ctx: liveCtx,
@@ -1653,7 +2299,7 @@ export async function commitMemorySummaryProposal(getContextFn, proposalInput, o
       };
     }
 
-    // 步骤 5：独立持久化视图真实核验（防 HTTP 500 假成功 / 缓存脏读！V33）
+    // 步骤 5：独立持久化视图真实核验（防 HTTP 500 假成功 / 缓存脏读！V33 / V46）
     const verifyRead = await readHostLorebookPersistent(targetBookName, {
       ctx: liveCtx,
       signal: options.signal,
@@ -1681,40 +2327,31 @@ export async function commitMemorySummaryProposal(getContextFn, proposalInput, o
         ok: false,
         status: 'sync_failed',
         reason: `persistent_verify_mismatch:${postCheck.reason}`,
-        userMessage: '独立持久化核验未匹配本次批次与版本，进度未推进、未开放召回。请点击「仅重试同步」。',
+        userMessage: '独立持久化核验未匹配本次批次与全部卡片版本，进度未推进、未开放召回。请点击「仅重试同步」。',
         space,
         entry: pending,
       };
     }
 
-    // 真实核验通过 -> 正式确认、推进非连续区间与连续水位、开放联合召回！
-    pending.status = 'confirmed';
-    const existingIdx = space.entries.findIndex((e) => e.entryId === pending.entryId);
-    if (existingIdx >= 0) {
-      space.entries[existingIdx] = pending;
-    } else {
-      space.entries.push(pending);
-    }
-    space.nextUid = Math.max(space.nextUid, pending.uid + 1);
-    space.nextSeq = Math.max(space.nextSeq, (space.nextSeq || 1) + 1);
-    space.pendingBatch = null;
-    recomputeSpaceRangesAndWatermark(space);
+    // 真实核验通过 -> 正式确认全批次、推进非连续区间与连续水位、开放联合召回！
+    const committedEntities = applyConfirmedBatchToSpace(space, pending, postCheck);
     await persistSpaceState(space);
 
     return {
       ok: true,
       status: 'confirmed',
       reason: 'persisted_and_verified',
-      userMessage: `纪要已安全落盘并经独立核验（「${targetBookName}」，连续水位：第 ${space.lastSummarizedFloor} 楼）。`,
+      userMessage: `已安全落盘并经独立核验（1 条纪要${committedEntities.length > 0 ? ` + ${committedEntities.length} 张实体卡` : ''}，「${targetBookName}」，连续水位：第 ${space.lastSummarizedFloor} 楼）。`,
       reconciledWithoutWrite: false,
       space,
       entry: pending,
+      committedEntities,
     };
   });
 }
 
 /**
- * 「仅重试同步」待核对提案（严格 0 辅助 AI 调用，先对账独立持久化视图再决定补登记/重写/保留人工冲突，V33 & V34）
+ * 「仅重试同步」待核对提案（严格 0 辅助 AI 调用，先对账独立持久化视图再决定补登记/重写/保留人工冲突，V33 / V34 / V46）
  * - 若原对话楼层在待核对期间已变动，即使宿主迟到补写成功，也保持隔离绝不激活或推进水位！
  *
  * @param {() => any} getContextFn
@@ -1744,11 +2381,15 @@ export async function retrySyncPendingMemoryBatch(getContextFn, options = {}) {
     const existingIdx = space.entries.findIndex((e) => e.entryId === pending.entryId);
     if (existingIdx >= 0) space.entries[existingIdx] = pending;
     else space.entries.push(pending);
+    const disableIds = [pending.entryId];
+    for (const bEnt of pending.batchEntities || []) {
+      disableIds.push(bEnt.entryId);
+    }
     space.pendingBatch = null;
     recomputeSpaceRangesAndWatermark(space);
     await persistSpaceState(space);
     // 尽最大努力把可能迟到补写到世界书的条目置为 disable: true
-    await bestEffortSyncDisabledToBook(space, [pending.entryId], ctx);
+    await bestEffortSyncDisabledToBook(space, disableIds, ctx);
     return {
       ok: false,
       status: /** @type {const} */ ('source_invalidated'),
@@ -1780,7 +2421,7 @@ export async function discardPendingMemoryBatch(getContextFn) {
 }
 
 /**
- * 用户手动停用或重新启用单条已确认纪要（独立记录 user_disabled，绝不被重载或回退复活，V36）
+ * 用户手动停用或重新启用单条已确认纪要或实体卡（独立记录 user_disabled，绝不被重载或回退复活，V36 / V44）
  * @param {() => any} getContextFn
  * @param {string} entryId
  * @param {boolean} disabled
@@ -1790,7 +2431,12 @@ export async function setMemoryEntryUserDisabled(getContextFn, entryId, disabled
   const ctx = typeof getContextFn === 'function' ? getContextFn() : getHostContext();
   const space = await getOrLoadCurrentMemorySpace(ctx);
   if (!space) return { ok: false, reason: 'space_unavailable', space: null };
-  const target = space.entries.find((e) => e.entryId === entryId);
+  if (!Array.isArray(space.entities)) space.entities = [];
+
+  /** @type {MemorySummaryRecord | MemoryEntityRecord | undefined} */
+  const target =
+    space.entries.find((e) => e.entryId === entryId) ||
+    space.entities.find((e) => e.entryId === entryId || e.entityId === entryId);
   if (!target) return { ok: false, reason: 'entry_not_found', space };
   if (target.disableReason === 'source_invalidated' && !disabled) {
     return { ok: false, reason: 'cannot_enable_invalidated_entry', space };
@@ -1803,7 +2449,7 @@ export async function setMemoryEntryUserDisabled(getContextFn, entryId, disabled
   await persistSpaceState(space, { bumpVersion: true });
 
   // 尽最大努力同步 disable 状态到专属世界书
-  if (!target.noNewFacts && space.bookName) {
+  if (!/** @type {any} */ (target).noNewFacts && space.bookName) {
     try {
       const probe = await readHostLorebookPersistent(space.bookName, { ctx });
       if (probe.ok && probe.found && probe.data) {
@@ -1821,13 +2467,13 @@ export async function setMemoryEntryUserDisabled(getContextFn, entryId, disabled
 }
 
 /**
- * 为前台检索管线加载当前会话有效的前尘记忆条目（供 dataSources.js 调用，§2.4 & V32/V36/V37/V38）
- * - 自动执行来源楼层即时撤销复核（即使世界书停用尚未落盘，失效纪要绝不进入候选）
+ * 为前台检索管线加载当前会话有效的前尘记忆条目（纪要 + 角色动态卡 + 任务与约定卡，§2.4 & V32/V36/V37/V38/V48）
+ * - 自动执行来源楼层即时撤销与实体快照回退复核（即使世界书停用尚未落盘，失效事实绝不进入候选）
  * - 自动核查专属记忆书是否被用户手动原生绑定到宿主（冲突时暂停插件重复注入）
  * - 自动同步世界书中的人工手改与人工禁用（手改优先、user_disabled 绝不复活）
  * - 按 recentWindowFloors 拆分：
- *   - recentDirectEntries：endFloor <= currentFloor - recentWindowFloors 的最近 <= maxRecentSummaries 条（直发并移出辅助目录防重）
- *   - onDemandEntries：跨界纪要与更早历史纪要（打标 source: 'memory' 进入辅助精排）
+ *   - recentDirectEntries：endFloor <= currentFloor - recentWindowFloors 的最近 <= 3 条纪要（直发并移出辅助目录防重）
+ *   - onDemandEntries：跨界/更早历史纪要 + 全部有效角色动态卡 + 进行中/已归档任务卡（全链路保留 source: 'memory' 与 memoryKind）
  *
  * @param {any} ctx
  * @param {Record<string, any>} config
@@ -1865,6 +2511,7 @@ export async function loadActiveMemoryForRetrieval(ctx, config, options = {}) {
   if (!space) {
     return emptyRes;
   }
+  if (!Array.isArray(space.entities)) space.entities = [];
 
   // 1. 检测用户是否将专属记忆书手动原生绑定给了宿主（冲突时暂停插件重复注入，V32）
   const hostBindings = options.hostBindings || inspectHostWorldbookBindingsSync(ctx);
@@ -1884,13 +2531,17 @@ export async function loadActiveMemoryForRetrieval(ctx, config, options = {}) {
     };
   }
 
-  // 2. 撤销优先：立即按实时可见楼层校验来源完整性（删楼/编辑/Swipe/换分支即时隔离！V37）
-  const { invalidatedIds, changed: integrityChanged } = reconcileSpaceSourceIntegritySync(space, ctx);
+  // 2. 撤销与回退优先：立即按实时可见楼层校验来源完整性（删楼/编辑/Swipe/换分支即时隔离或快照回退！V37 / V47）
+  const { invalidatedIds, rolledBackIds, changed: integrityChanged } =
+    reconcileSpaceSourceIntegritySync(space, ctx);
 
   // 3. 同步对账独立持久化书中的手改与人工禁用状态（若书已存在且持久化可读）
   let diskChanged = false;
   let diskBook = null;
-  if (space.bookName && space.entries.some((e) => e.status === 'confirmed' && !e.noNewFacts)) {
+  const hasAnyConfirmed =
+    space.entries.some((e) => e.status === 'confirmed' && !e.noNewFacts) ||
+    space.entities.some((e) => e.status === 'confirmed');
+  if (space.bookName && hasAnyConfirmed) {
     try {
       const probe = await readHostLorebookPersistent(space.bookName, {
         ctx,
@@ -1907,12 +2558,12 @@ export async function loadActiveMemoryForRetrieval(ctx, config, options = {}) {
 
   if (integrityChanged || diskChanged) {
     await persistSpaceState(space, { bumpVersion: false });
-    if (invalidatedIds.length > 0) {
-      void bestEffortSyncDisabledToBook(space, invalidatedIds, ctx);
+    if (invalidatedIds.length > 0 || rolledBackIds.length > 0) {
+      void bestEffortSyncDisabledToBook(space, invalidatedIds, ctx, rolledBackIds);
     }
   }
 
-  // 4. 仅收集已独立核验确认（status === 'confirmed'）、非空且未被停用/撤销的纪要条目
+  // 4. 仅收集已独立核验确认（status === 'confirmed'）、非空且未被停用/撤销的纪要与实体卡
   const activeRecords = space.entries
     .filter(
       (rec) =>
@@ -1924,7 +2575,28 @@ export async function loadActiveMemoryForRetrieval(ctx, config, options = {}) {
     )
     .sort((a, b) => (a.endFloor !== b.endFloor ? a.endFloor - b.endFloor : a.startFloor - b.startFloor));
 
-  if (activeRecords.length === 0) {
+  const activeEntities = space.entities
+    .filter(
+      (ent) =>
+        ent.status === 'confirmed' &&
+        !ent.disableReason &&
+        typeof ent.content === 'string' &&
+        ent.content.trim().length > 0,
+    )
+    .sort((a, b) => {
+      // 目录排布优先级：进行中任务 > 近期角色 > 归档任务
+      const rankOf = (/** @type {MemoryEntityRecord} */ x) =>
+        x.kind === 'quest' && x.questStatus === 'active'
+          ? 3
+          : x.kind === 'character'
+            ? 2
+            : 1;
+      const diff = rankOf(b) - rankOf(a);
+      if (diff !== 0) return diff;
+      return (b.lastEndFloor || 0) - (a.lastEndFloor || 0);
+    });
+
+  if (activeRecords.length === 0 && activeEntities.length === 0) {
     return {
       spaceId: space.spaceId,
       bookName: space.bookName,
@@ -1936,20 +2608,20 @@ export async function loadActiveMemoryForRetrieval(ctx, config, options = {}) {
     };
   }
 
-  // 5. 近期衔接分流 (§2.4.2 & V38)：
-  //    - 仅取 endFloor <= currentFloor - recentWindowFloors 的最近 <= maxRecentSummaries 条直发并移出辅助目录
-  //    - 跨越窗口边界的纪要（startFloor <= cutoff < endFloor）以及更早历史纪要全部进入按需候选目录
+  // 5. 近期衔接分流 (§2.4.2 & V38 / V48)：
+  //    - 仅取 endFloor <= currentFloor - recentWindowFloors 的最近 <= 3 条纪要直发并移出辅助目录
+  //    - 跨越窗口边界的纪要、更早历史纪要以及全部有效角色卡/任务卡进入按需候选目录
   const liveFloors = getVisibleChatFloors(ctx);
   const currentFloor = liveFloors.length;
   const recentWindowFloors = Math.max(0, Number(config.memoryConfig?.recentWindowFloors ?? 10));
-  const maxRecent = Math.max(0, Number(config.memoryConfig?.maxRecentSummaries ?? 3));
+  const maxRecent = Math.min(3, Math.max(0, Number(config.memoryConfig?.maxRecentSummaries ?? 3)));
   const windowCutoff = currentFloor - recentWindowFloors;
 
   const eligibleForRecent = activeRecords.filter((rec) => rec.endFloor <= windowCutoff);
   const recentPicked =
     maxRecent > 0 ? eligibleForRecent.slice(Math.max(0, eligibleForRecent.length - maxRecent)) : [];
   const recentIdSet = new Set(recentPicked.map((r) => r.entryId));
-  const onDemandPicked = activeRecords.filter((rec) => !recentIdSet.has(rec.entryId));
+  const onDemandSummaries = activeRecords.filter((rec) => !recentIdSet.has(rec.entryId));
 
   const previewChars = Math.max(20, Number(options.previewChars) || 80);
 
@@ -1957,7 +2629,7 @@ export async function loadActiveMemoryForRetrieval(ctx, config, options = {}) {
    * @param {MemorySummaryRecord} rec
    * @param {'recent_continuity' | 'on_demand'} memoryMode
    */
-  const toStandardMemoryEntry = (rec, memoryMode) => {
+  const toStandardSummaryEntry = (rec, memoryMode) => {
     const cleanContent = rec.content.trim();
     const compactPreview = Array.from(cleanContent.replace(/\s+/g, ' '))
       .slice(0, previewChars)
@@ -1986,12 +2658,51 @@ export async function loadActiveMemoryForRetrieval(ctx, config, options = {}) {
     });
   };
 
+  /**
+   * @param {MemoryEntityRecord} ent
+   */
+  const toStandardEntityEntry = (ent) => {
+    const cleanContent = ent.content.trim();
+    const compactPreview = Array.from(cleanContent.replace(/\s+/g, ' '))
+      .slice(0, previewChars)
+      .join('');
+    const baseTags = Array.isArray(ent.tags) ? [...ent.tags] : [];
+    return Object.freeze({
+      sourceKey: `mem:${space.spaceId}:${ent.entryId}`,
+      version: `${ent.revision}_${ent.contentHash}`,
+      title: ent.title,
+      content: cleanContent,
+      tags: Object.freeze(baseTags),
+      source: /** @type {const} */ ('memory'),
+      scope: /** @type {const} */ ('chat'),
+      bookName: space.bookName,
+      primaryKey: '',
+      nativeTriggerEligible: false,
+      nativeTriggerBlockReason: 'memory_direct_only',
+      preview: compactPreview,
+      meta: Object.freeze({
+        floorRange: /** @type {[number, number]} */ ([ent.lastEndFloor || 0, ent.lastEndFloor || 0]),
+        lastEndFloor: ent.lastEndFloor || 0,
+        memoryKind: ent.kind,
+        memoryMode: /** @type {const} */ ('on_demand'),
+        entityId: ent.entityId,
+        ...(ent.kind === 'character' && ent.sourceOrigin ? { sourceOrigin: ent.sourceOrigin } : {}),
+        ...(ent.kind === 'quest' && ent.questStatus ? { questStatus: ent.questStatus } : {}),
+        ...(ent.kind === 'quest' && ent.evidenceLevel ? { evidenceLevel: ent.evidenceLevel } : {}),
+        spaceId: space.spaceId,
+        entryId: ent.entryId,
+        batchId: ent.lastBatchId,
+      }),
+    });
+  };
+
   const recentDirectEntries = Object.freeze(
-    recentPicked.map((r) => toStandardMemoryEntry(r, 'recent_continuity')),
+    recentPicked.map((r) => toStandardSummaryEntry(r, 'recent_continuity')),
   );
-  const onDemandEntries = Object.freeze(
-    onDemandPicked.map((r) => toStandardMemoryEntry(r, 'on_demand')),
-  );
+  const onDemandEntries = Object.freeze([
+    ...onDemandSummaries.map((r) => toStandardSummaryEntry(r, 'on_demand')),
+    ...activeEntities.map((e) => toStandardEntityEntry(e)),
+  ]);
 
   const memorySpaceSig = hashStringFNV1a(
     JSON.stringify({
@@ -1999,7 +2710,10 @@ export async function loadActiveMemoryForRetrieval(ctx, config, options = {}) {
       currentFloor,
       windowCutoff,
       recent: recentPicked.map((r) => `${r.entryId}@${r.contentHash}`),
-      onDemand: onDemandPicked.map((r) => `${r.entryId}@${r.contentHash}`),
+      onDemand: onDemandSummaries.map((r) => `${r.entryId}@${r.contentHash}`),
+      entities: activeEntities.map(
+        (e) => `${e.entryId}@${e.contentHash}:${e.questStatus || ''}:${e.disableReason || ''}`,
+      ),
     }),
   );
 
@@ -2038,10 +2752,10 @@ export async function inspectCurrentMemorySpaceForUI(ctx = getHostContext()) {
 
   const space = await getOrLoadCurrentMemorySpace(ctx);
   if (space) {
-    const { changed, invalidatedIds } = reconcileSpaceSourceIntegritySync(space, ctx);
+    const { changed, invalidatedIds, rolledBackIds } = reconcileSpaceSourceIntegritySync(space, ctx);
     if (changed) {
       await persistSpaceState(space, { bumpVersion: false });
-      void bestEffortSyncDisabledToBook(space, invalidatedIds, ctx);
+      void bestEffortSyncDisabledToBook(space, invalidatedIds, ctx, rolledBackIds);
     }
   }
 

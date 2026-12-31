@@ -1,7 +1,7 @@
 <div id="st_smart_retriever_settings" class="st-sr-root">
   <div class="inline-drawer">
     <div class="inline-drawer-toggle inline-drawer-header">
-      <b>ST-SmartRetriever 智能设定检索 (v2.0.0-alpha.2)</b>
+      <b>ST-SmartRetriever 智能设定检索 (v2.0.0-alpha.3)</b>
       <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
     </div>
 
@@ -490,6 +490,18 @@
                 placeholder="提炼结果将显示在此处，确认前可自由编辑..."
               ></textarea>
             </div>
+            <details id="st_sr_mem_draft_chars_details" class="st-sr-mem-proposal-details" hidden>
+              <summary id="st_sr_mem_draft_chars_summary" class="st-sr-ic-snippet-summary">
+                角色动态卡提案（0）
+              </summary>
+              <div id="st_sr_mem_draft_chars_list" class="st-sr-mem-proposal-list"></div>
+            </details>
+            <details id="st_sr_mem_draft_quests_details" class="st-sr-mem-proposal-details" hidden>
+              <summary id="st_sr_mem_draft_quests_summary" class="st-sr-ic-snippet-summary">
+                任务与约定卡提案（0）
+              </summary>
+              <div id="st_sr_mem_draft_quests_list" class="st-sr-mem-proposal-list"></div>
+            </details>
             <div class="st-sr-mem-actions">
               <button id="st_sr_mem_commit_btn" type="button" class="menu_button st-sr-btn">
                 确认落盘
@@ -503,11 +515,17 @@
             </div>
           </div>
 
-          <!-- 已确认纪要列表（支持手动停用/启用，手改与失效状态一目了然） -->
+          <!-- 已落盘前尘卡片浏览区（支持按 全部|纪要|人物|任务 筛选与单条停用/启用） -->
           <div class="st-sr-field">
-            <label>本会话前尘纪要列表</label>
+            <label>已落盘前尘卡片</label>
+            <div id="st_sr_mem_filter_bar" class="st-sr-mem-filter-bar" role="group" aria-label="前尘卡片类型筛选">
+              <button id="st_sr_mem_filter_all" type="button" class="menu_button st-sr-chip st-sr-mem-filter-btn is-active" data-mem-filter="all">全部</button>
+              <button id="st_sr_mem_filter_summary" type="button" class="menu_button st-sr-chip st-sr-mem-filter-btn" data-mem-filter="summary">纪要</button>
+              <button id="st_sr_mem_filter_character" type="button" class="menu_button st-sr-chip st-sr-mem-filter-btn" data-mem-filter="character">人物</button>
+              <button id="st_sr_mem_filter_quest" type="button" class="menu_button st-sr-chip st-sr-mem-filter-btn" data-mem-filter="quest">任务</button>
+            </div>
             <div id="st_sr_mem_entries_list" class="st-sr-mem-entries-list">
-              <div class="st-sr-hint">（尚无已确认纪要）</div>
+              <div class="st-sr-hint">（尚无已落盘前尘卡片）</div>
             </div>
           </div>
         </div>
