@@ -58,6 +58,16 @@
 
 ---
 
+## 阶段七：v2.0.3 插件独立记忆书库与超时优化（`wip/codex-v2`，未合并 `main`）
+- [x] **P0 插件独立托管记忆书库（彻底替代宿主世界书写入）**：`storage.js` 新增独立 IndexedDB 记忆书库（`ST_SmartRetriever_memory_books_v1.memory_books`），写入后立即回读核验；`memoryManager.js` 移除宿主世界书探测/写入与书名冲突阻塞，原生世界书列表与候选加载双处排除旧残留 `SR-Mem-*`；`dataSources.js` 直接召回插件独立记忆书（`source: 'memory'`）。
+- [x] **左侧导航新增「记忆书库」模块**：`settings.html` / `style.css` / `index.js` 新增 `data-panel="memory_books"` 与实时总数徽章；支持角色筛选、关键词搜索、单书展开（类型筛选、手改标记 `userEdited`、切换 `user_disabled`、删除单卡、面板内二次确认整本删除，0 `window.confirm`）、单本标准 Worldbook JSON（含 `st_sr_meta`）与全量 JSON 包导出、无损导入恢复（兼容 Android DocumentsUI，0 密钥泄露）。
+- [x] **落盘就地反馈与可观测性**：按钮组正下方 `#st_sr_mem_commit_feedback` 就地展示状态；顶部浮条播报「记忆落盘中…」→「记忆落盘成功/失败」；`#st_sr_dbg_logs` 追加脱敏耗时日志。
+- [x] **前尘提炼超时分层、自动分批与手动可取消**：`manual` 提炼 300s 防假死兜底、不自动重试，按钮切换为可点击「取消提炼」（`AbortController` 立即中止并提示「已取消提炼」）；`after_reply` 单次 60s 最多尝试 1 次，自动整理按 `autoMemoryBatchMaxFloors`（默认 6，可配 4–8）分批推进；Prompt 精简短句。
+- [x] **门禁 M01–M07 离线验收**：`verify-v203-node.mjs`、`verify-v203-browser.mjs`、`verify-v203-timeouts.mjs`、`verify-node.mjs`、`verify-all-browser.mjs`、`verify-v202.mjs` 及静态审计全绿。
+- [-] **既有外部回归套件**：原 `79/79` 专项与 `152/155` 历史套件脚本仍不在本工作区，未复跑。
+
+---
+
 ## 阶段四：`v2.1` 长线容量扩展（按需启动）
 
 > 当前缺少真实长档容量瓶颈记录。先收集长档的候选规模、提示消耗、漏召回和耗时，再判断需要哪种扩展。本轮未引入额外模型或运行时依赖。

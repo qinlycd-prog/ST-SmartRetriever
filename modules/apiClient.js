@@ -1779,6 +1779,7 @@ async function executeSingleChannelProtocolAttempt(profile, payload, signal) {
  *   pinnedFollowMainRouteSig?: string;
  *   disableFailover?: boolean;
  *   perAttemptTimeoutMs?: number;
+ *   maxRetriesOverride?: number;
  *   structuredExtraction?: boolean;
  *   beforeNetworkSend?: (target: { providerId: string; isBackup: boolean }) => boolean;
  * }} params
@@ -1821,7 +1822,12 @@ async function executeWithFailoverAndRetry(config, params) {
     0,
     Math.min(
       3,
-      Number(effectiveConfig.advanced?.maxRetries ?? effectiveConfig.api?.maxRetries ?? DEFAULT_MAX_RETRIES),
+      Number(
+        params.maxRetriesOverride ??
+          effectiveConfig.advanced?.maxRetries ??
+          effectiveConfig.api?.maxRetries ??
+          DEFAULT_MAX_RETRIES,
+      ),
     ),
   );
 
@@ -2151,6 +2157,7 @@ async function executeWithFailoverAndRetry(config, params) {
  *   deadlineMs: number;
  *   maxOutputTokens?: number;
  *   perAttemptTimeoutMs?: number;
+ *   maxRetries?: number;
  *   structuredExtraction?: boolean;
  *   parseResponse?: (rawText: string) => { ok: true; data: any } | { ok: false; reason: string };
  *   ctx?: any;
@@ -2199,6 +2206,7 @@ export async function requestAuxiliarySelection(config, params) {
     deadlineMs: params.deadlineMs,
     maxOutputTokens: params.maxOutputTokens,
     perAttemptTimeoutMs: params.perAttemptTimeoutMs,
+    maxRetriesOverride: params.maxRetries,
     structuredExtraction: Boolean(params.structuredExtraction),
     parseResponse: params.parseResponse,
     ctx: params.ctx,

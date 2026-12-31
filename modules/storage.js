@@ -15,6 +15,9 @@ const IDB_MEMORY_STORE_NAME = 'memory_spaces';
 const IDB_SCHEMA_VERSION = 2;
 const IDB_V2_PREFIX = 'ST_SmartRetriever_v2_';
 const IDB_LEGACY_PREFIX = 'ST_SmartRetriever_';
+const MEMORY_BOOK_DB_NAME = 'ST_SmartRetriever_memory_books_v1';
+const IDB_MEMORY_BOOK_STORE_NAME = 'memory_books';
+const MEMORY_BOOK_DB_VERSION = 1;
 
 let dataVersion = 1;
 
@@ -23,6 +26,9 @@ const serialDocQueues = new Map();
 
 /** @type {Map<string, Map<string, Record<string, any>>>} 仅当 TT store 与 IndexedDB 均不可用（如纯 Node 离线测试）时使用的按账户内存回退存储 */
 const memoryFallbackStoreByAccount = new Map();
+
+/** @type {Map<string, Record<string, any>>} 插件独立记忆书库在无 IndexedDB 环境的离线回退表（按 spaceId 隔离） */
+const memoryBookFallbackStore = new Map();
 
 /** @type {Set<(event: { dataVersion: number; reason: string; sourceKeyPrefix?: string }) => void>} */
 const invalidationListeners = new Set();
@@ -572,4 +578,195 @@ export function clearMemoryFallbackStore(accountHandle) {
   } else {
     memoryFallbackStoreByAccount.clear();
   }
+}
+
+/**
+ * 打开插件独立托管「记忆书库」IndexedDB（全局独立数据库，记录按 spaceId 唯一隔离）
+ * @returns {Promise<IDBDatabase>}
+ */
+function openMemoryBookIndexedDB() {
+  return new Promise((resolve, reject) => {
+    if (typeof indexedDB === 'undefined') {
+      reject(new Error('IndexedDB unavailable'));
+      return;
+    }
+    let req;
+    try {
+      req = indexedDB.open(MEMORY_BOOK_DB_NAME, MEMORY_BOOK_DB_VERSION);
+    } catch (err) {
+      reject(err);
+      return;
+    }
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      if (!db.objectStoreNames.contains(IDB_MEMORY_BOOK_STORE_NAME)) {
+        db.createObjectStore(IDB_MEMORY_BOOK_STORE_NAME, { keyPath: 'spaceId' });
+      }
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error || new Error('Failed to open memory_books IndexedDB'));
+    req.onblocked = () => reject(new Error('memory_books IndexedDB open blocked'));
+  });
+}
+
+/**
+ * 深拷贝记忆书记录，避免异步 IDB 结构化克隆与运行缓存共享引用
+ * @param {any} value
+ * @returns {any}
+ */
+function cloneMemoryBookJson(value) {
+  return value == null ? value : JSON.parse(JSON.stringify(value));
+}
+
+/**
+ * 按 spaceId 独立读取插件托管记忆书（IndexedDB；无 IDB 的离线测试环境回退到内存 Map）
+ * @param {string} spaceId
+ * @returns {Promise<Record<string, any> | null>}
+ */
+export async function loadMemoryBookRecord(spaceId) {
+  const cleanId = String(spaceId || '').trim();
+  if (!cleanId) return null;
+  if (typeof indexedDB === 'undefined') {
+    const hit = memoryBookFallbackStore.get(cleanId);
+    return hit ? cloneMemoryBookJson(hit) : null;
+  }
+  const db = await openMemoryBookIndexedDB();
+  try {
+    return await new Promise((resolve, reject) => {
+      const tx = db.transaction(IDB_MEMORY_BOOK_STORE_NAME, 'readonly');
+      const req = tx.objectStore(IDB_MEMORY_BOOK_STORE_NAME).get(cleanId);
+      req.onsuccess = () => resolve(req.result ? cloneMemoryBookJson(req.result) : null);
+      req.onerror = () => reject(req.error || new Error('memory_books get failed'));
+    });
+  } finally {
+    db.close();
+  }
+}
+
+/**
+ * 列出插件托管的全部记忆书（按最近更新时间倒序；不触碰任何宿主世界书）
+ * @returns {Promise<Array<Record<string, any>>>}
+ */
+export async function listMemoryBookRecords() {
+  let list = [];
+  if (typeof indexedDB === 'undefined') {
+    list = Array.from(memoryBookFallbackStore.values()).map((v) => cloneMemoryBookJson(v));
+  } else {
+    const db = await openMemoryBookIndexedDB();
+    try {
+      list = await new Promise((resolve, reject) => {
+        const tx = db.transaction(IDB_MEMORY_BOOK_STORE_NAME, 'readonly');
+        const req = tx.objectStore(IDB_MEMORY_BOOK_STORE_NAME).getAll();
+        req.onsuccess = () => resolve(Array.isArray(req.result) ? req.result.map(cloneMemoryBookJson) : []);
+        req.onerror = () => reject(req.error || new Error('memory_books getAll failed'));
+      });
+    } finally {
+      db.close();
+    }
+  }
+  return list.sort((a, b) => String(b?.updatedAt || '').localeCompare(String(a?.updatedAt || '')));
+}
+
+/**
+ * 按 spaceId 写入插件独立记忆书库并在 IndexedDB 写入后立即回读核验（v2.0.3 P0）
+ * - 回读必须匹配本次唯一 writeToken / spaceId / updatedAt，防止假成功或旧数据回读；
+ * - 任何异常会抛出，由上层保留 pendingBatch 草稿供「仅重试同步」。
+ * @param {string} spaceId
+ * @param {Record<string, any>} bookRecord
+ * @param {{ bumpVersion?: boolean }} [options]
+ * @returns {Promise<Record<string, any>>}
+ */
+export function saveMemoryBookRecord(spaceId, bookRecord, options = {}) {
+  const cleanId = String(spaceId || '').trim();
+  if (!cleanId) return Promise.reject(new Error('invalid_memory_book_space_id'));
+  return runSerialDocTask(`membook:${cleanId}`, async () => {
+    if (!bookRecord || typeof bookRecord !== 'object') {
+      throw new Error('invalid_memory_book_record');
+    }
+    if (String(bookRecord.spaceId || '') !== cleanId) {
+      throw new Error('memory_book_space_id_mismatch');
+    }
+    const writeToken = `mbw_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+    const payload = {
+      ...cloneMemoryBookJson(bookRecord),
+      spaceId: cleanId,
+      _memoryBookWriteToken: writeToken,
+      savedAt: new Date().toISOString(),
+    };
+
+    if (typeof indexedDB === 'undefined') {
+      memoryBookFallbackStore.set(cleanId, cloneMemoryBookJson(payload));
+    } else {
+      const db = await openMemoryBookIndexedDB();
+      try {
+        await new Promise((resolve, reject) => {
+          const tx = db.transaction(IDB_MEMORY_BOOK_STORE_NAME, 'readwrite');
+          tx.objectStore(IDB_MEMORY_BOOK_STORE_NAME).put(payload);
+          tx.oncomplete = () => resolve(undefined);
+          tx.onerror = () => reject(tx.error || new Error('memory_books put failed'));
+          tx.onabort = () => reject(tx.error || new Error('memory_books put aborted'));
+        });
+      } finally {
+        db.close();
+      }
+    }
+
+    // 立即独立回读核验（毫秒级，不接受仅凭写入事务结束就判成功）
+    const verified = await loadMemoryBookRecord(cleanId);
+    if (
+      !verified ||
+      verified.spaceId !== cleanId ||
+      verified._memoryBookWriteToken !== writeToken ||
+      verified.updatedAt !== payload.updatedAt ||
+      String(verified.bookName || '') !== String(payload.bookName || '')
+    ) {
+      throw new Error('memory_book_readback_verify_failed');
+    }
+    if (options.bumpVersion !== false) {
+      bumpDataVersion('memory_book_saved', `memorybook:${cleanId}:`);
+    }
+    return cloneMemoryBookJson(verified);
+  });
+}
+
+/**
+ * 删除整本插件托管记忆书并立即回读核验已删除（绝不调用宿主世界书删除）
+ * @param {string} spaceId
+ * @param {{ bumpVersion?: boolean }} [options]
+ * @returns {Promise<boolean>}
+ */
+export function deleteMemoryBookRecord(spaceId, options = {}) {
+  const cleanId = String(spaceId || '').trim();
+  if (!cleanId) return Promise.resolve(false);
+  return runSerialDocTask(`membook:${cleanId}`, async () => {
+    if (typeof indexedDB === 'undefined') {
+      memoryBookFallbackStore.delete(cleanId);
+    } else {
+      const db = await openMemoryBookIndexedDB();
+      try {
+        await new Promise((resolve, reject) => {
+          const tx = db.transaction(IDB_MEMORY_BOOK_STORE_NAME, 'readwrite');
+          tx.objectStore(IDB_MEMORY_BOOK_STORE_NAME).delete(cleanId);
+          tx.oncomplete = () => resolve(undefined);
+          tx.onerror = () => reject(tx.error || new Error('memory_books delete failed'));
+          tx.onabort = () => reject(tx.error || new Error('memory_books delete aborted'));
+        });
+      } finally {
+        db.close();
+      }
+    }
+    const after = await loadMemoryBookRecord(cleanId);
+    if (after) throw new Error('memory_book_delete_verify_failed');
+    if (options.bumpVersion !== false) {
+      bumpDataVersion('memory_book_deleted', `memorybook:${cleanId}:`);
+    }
+    return true;
+  });
+}
+
+/**
+ * 清理无 IndexedDB 环境的记忆书离线回退表（仅测试隔离）
+ */
+export function clearMemoryBookFallbackStore() {
+  memoryBookFallbackStore.clear();
 }

@@ -1,10 +1,18 @@
-# ST-SmartRetriever (v2.0.2)
+# ST-SmartRetriever (v2.0.3)
 
 轻量、零构建、严防串台的 **TauriTavern / SillyTavern** 智能设定检索与动态记忆前端扩展（纯原生 ES Module JS + HTML + CSS）。
 
-在主模型生成回复前，通过独立的**辅助模型接口（Auxiliary API）**（或**跟随酒馆主 API 的同源显式主通道**）对近期干净对话上下文与双层知识库（静态「卷宗」外挂世界书/独立 Markdown 文档 + 动态「前尘」会话专属绿灯记忆书）进行轻量目录路由或全文筛选，并按默认 `cache_first` 策略以 `IN_CHAT @ Depth 1 (scan = false)` 注入主提示词末尾，最大化保留主模型前缀缓存（Prompt Cache）并精准召回长线设定与剧情记忆。
+在主模型生成回复前，通过独立的**辅助模型接口（Auxiliary API）**（或**跟随酒馆主 API 的同源显式主通道**）对近期干净对话上下文与双层知识库（静态「卷宗」外挂世界书/独立 Markdown 文档 + 动态「前尘」插件独立托管记忆书）进行轻量目录路由或全文筛选，并按默认 `cache_first` 策略以 `IN_CHAT @ Depth 1 (scan = false)` 注入主提示词末尾，最大化保留主模型前缀缓存（Prompt Cache）并精准召回长线设定与剧情记忆。
 
 ---
+
+## v2.0.3  插件独立记忆书库与超时优化
+
+- **彻底独立托管记忆书库**：前尘纪要/人物/任务/势力/状态锚点统一写入插件独立 `IndexedDB` 记忆书库（`ST_SmartRetriever_memory_books_v1.memory_books`，按 `spaceId` 唯一隔离），写入后立即独立回读核验；`memoryManager.js` 不再调用 `createNewWorldInfo` / `saveWorldInfo` / `saveHostLorebookSafe` / `readHostLorebookPersistent`，移除宿主书名探测与 `无法为当前会话分配无冲突的专属记忆世界书名` 阻塞。原生世界书列表与候选加载仍双处排除旧残留 `SR-Mem-*`。
+- **左侧「记忆书库」模块**：紧邻「前尘·记忆」新增可收缩导航模块与实时总数徽章；支持全部角色/具体角色筛选、关键词搜索，查看书名/角色/当前对话/四类计数/更新时间；支持展开单书按类型筛选、手改单卡标题正文（`userEdited: true` 防覆盖）、切换 `user_disabled`、删除单卡与面板内二次确认整本删除（零 `window.confirm`）。支持单本标准 SillyTavern Worldbook `.json`（根扩展字段 `st_sr_meta` 保留无损原书）、全量单 JSON 包导出，以及恢复到原 `spaceId` 或当前会话的导入校验（Android DocumentsUI 兼容，0 API Key/私钥）。
+- **落盘可观测**：确认落盘/仅重试同步/放弃草稿按钮组正下方就地展示落盘结果；顶部浮条播报「记忆落盘中…」→「记忆落盘成功/失败」；`#st_sr_dbg_logs` 追加脱敏耗时日志。
+- **前尘超时分层与自动分批**：手动提炼仅保留 `300000ms` 防假死兜底、不自动重试；进行中按钮切换为可点击的「取消提炼」，`AbortController` 立即中止并提示「已取消提炼」。`after_reply` 单次 60s 且最多尝试 1 次；自动整理单批默认 6 楼（`autoMemoryBatchMaxFloors` 可配 4–8），12 楼积压顺序分两批推进。`before_send` 仍 7s；高频 `liveState` manual/after_reply 维持 30s/45s。结构化前尘提炼默认 `thinkingBudget:0`（尊重显式配置，400 自动剥离重试一次），Prompt 要求纪要与卡片字段均为 1–3 句/短句。
+- **硬边界不变**：`3,000 tok` 动态总预算、蓝灯独立拆账、前尘 `3+3+4≤10`、四级降级、多跳回退、`user_disabled` 不复活；零构建、0 `console.*`、0 `generateQuietPrompt`。
 
 ## v2.0.2  思考模型截断与超时精准热修
 

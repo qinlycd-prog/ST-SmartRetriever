@@ -2580,3 +2580,126 @@
     transform: rotate(360deg);
   }
 }
+
+/* ==================== v2.0.3 插件独立记忆书库 / 就地落盘反馈 ==================== */
+.st-sr-mem-commit-feedback {
+  min-height: 1.2em;
+  margin-top: 6px;
+}
+
+.st-sr-ml-book-list,
+.st-sr-ml-entry-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  margin-top: 8px;
+}
+
+.st-sr-ml-book-item {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  width: 100%;
+  min-width: 0;
+  margin: 0;
+  padding: 9px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--SmartThemeBorderColor, rgba(148, 163, 184, 0.24));
+  background: var(--SmartThemeBlurTintColor, rgba(15, 23, 42, 0.55));
+  color: var(--SmartThemeBodyColor, #e5e9ef);
+  text-align: left;
+  white-space: normal;
+  cursor: pointer;
+  box-sizing: border-box;
+}
+
+.st-sr-ml-book-item.is-selected {
+  border-color: var(--SmartThemeQuoteColor, rgba(146, 215, 202, 0.7));
+  background: color-mix(in srgb, var(--SmartThemeQuoteColor, #92d7ca) 12%, transparent);
+}
+
+.st-sr-ml-book-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+}
+
+.st-sr-ml-book-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 700;
+  font-size: 0.86em;
+}
+
+.st-sr-ml-book-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  font-size: 0.76em;
+  line-height: 1.45;
+  opacity: 0.9;
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+
+.st-sr-ml-detail {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 10px;
+  padding: 10px;
+  border-radius: 8px;
+  border: 1px solid var(--SmartThemeBorderColor, rgba(148, 163, 184, 0.28));
+  background: rgba(0, 0, 0, 0.22);
+  min-width: 0;
+}
+
+.st-sr-ml-detail[hidden] {
+  display: none !important;
+}
+
+.st-sr-ml-entry-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 9px;
+  border-radius: 7px;
+  border: 1px solid var(--SmartThemeBorderColor, rgba(148, 163, 184, 0.2));
+  background: rgba(255, 255, 255, 0.03);
+  min-width: 0;
+  box-sizing: border-box;
+}
+
+.st-sr-ml-entry-title-input,
+.st-sr-ml-entry-content-input {
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+  margin: 0;
+  font-size: 0.82em;
+}
+
+.st-sr-ml-entry-content-input {
+  resize: vertical;
+  min-height: 64px;
+  line-height: 1.45;
+}
+
+.st-sr-ml-entry-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+  min-width: 0;
+}
+
+.st-sr-ml-toolbar {
+  margin: 8px 0;
+  flex-wrap: wrap;
+}

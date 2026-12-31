@@ -1,7 +1,7 @@
 <div id="st_smart_retriever_settings" class="st-sr-root">
   <div class="inline-drawer">
     <div class="inline-drawer-toggle inline-drawer-header">
-      <b>ST-SmartRetriever 智能设定检索 (v2.0.2)</b>
+ <b>ST-SmartRetriever 智能设定检索 (v2.0.3)</b>
       <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
     </div>
 
@@ -11,7 +11,7 @@
         <div class="st-sr-entry-head">
           <div class="st-sr-entry-brand">
             <span class="st-sr-entry-title">ST-SmartRetriever</span>
-            <span id="st_sr_drawer_version_badge" class="st-sr-badge st-sr-badge-accent">v2.0.2</span>
+ <span id="st_sr_drawer_version_badge" class="st-sr-badge st-sr-badge-accent">v2.0.3</span>
           </div>
           <label class="checkbox_label st-sr-entry-switch" for="st_sr_enabled" title="启用/暂停 ST-SmartRetriever 生成前检索">
             <input id="st_sr_enabled" type="checkbox" />
@@ -78,7 +78,7 @@
           </svg>
         </button>
         <span class="st-sr-ws-brand-title">ST-SmartRetriever</span>
-        <span id="st_sr_ws_version_badge" class="st-sr-badge st-sr-badge-accent">v2.0.2</span>
+ <span id="st_sr_ws_version_badge" class="st-sr-badge st-sr-badge-accent">v2.0.3</span>
       </div>
 
       <div class="st-sr-ws-topbar-right">
@@ -187,6 +187,26 @@
             </span>
             <span class="st-sr-ws-nav-label">前尘·记忆</span>
             <span id="st_sr_ws_badge_memory" class="st-sr-ws-nav-badge">0</span>
+          </button>
+
+          <button
+            id="st_sr_ws_nav_memory_books"
+            type="button"
+            class="st-sr-ws-nav-item"
+            role="tab"
+            aria-selected="false"
+            data-nav-target="memory_books"
+            title="记忆书库"
+          >
+            <span class="st-sr-ws-nav-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"></path>
+                <path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"></path>
+                <line x1="8" y1="7" x2="16" y2="7"></line>
+              </svg>
+            </span>
+            <span class="st-sr-ws-nav-label">记忆书库</span>
+            <span id="st_sr_ws_badge_memory_books" class="st-sr-ws-nav-badge">0</span>
           </button>
 
           <button
@@ -673,6 +693,7 @@
                       放弃草稿
                     </button>
                   </div>
+                  <div id="st_sr_mem_commit_feedback" class="st-sr-hint st-sr-mem-commit-feedback" aria-live="polite"></div>
                 </div>
               </div>
 
@@ -758,6 +779,10 @@
                       <label for="st_sr_mem_auto_min_chars">最低累计字数阈值（默认 600）</label>
                       <input id="st_sr_mem_auto_min_chars" type="number" class="text_pole" min="100" max="5000" step="50" value="600" />
                     </div>
+                    <div class="st-sr-field">
+                      <label for="st_sr_mem_auto_batch_floors">自动整理单批最多楼层（4–8，默认 6）</label>
+                      <input id="st_sr_mem_auto_batch_floors" type="number" class="text_pole" min="4" max="8" step="1" value="6" />
+                    </div>
                   </div>
                   <label class="checkbox_label st-sr-check-row" for="st_sr_mem_enable_factions">
                     <input id="st_sr_mem_enable_factions" type="checkbox" />
@@ -765,6 +790,77 @@
                   </label>
                 </div>
               </div>
+            </div>
+          </section>
+        </section>
+
+        <!-- ==================== 模块 4B：记忆书库（插件独立 IndexedDB 托管） ==================== -->
+        <section class="st-sr-ws-panel" data-panel="memory_books" role="tabpanel" aria-label="记忆书库" hidden>
+          <div class="st-sr-ws-panel-head">
+            <h3 class="st-sr-ws-panel-title">记忆书库</h3>
+            <span id="st_sr_ml_total_badge" class="st-sr-badge">0 本</span>
+          </div>
+
+          <section class="st-sr-section">
+            <div class="st-sr-debug-subtitle">插件独立托管记忆书库（IndexedDB · 酒馆原生世界书界面不可见 · 零宿主世界书误触）</div>
+            <div id="st_sr_ml_status" class="st-sr-hint" aria-live="polite"></div>
+
+            <div class="st-sr-grid-2">
+              <div class="st-sr-field">
+                <label for="st_sr_ml_search">关键词搜索</label>
+                <input id="st_sr_ml_search" type="search" class="text_pole" placeholder="搜索书名 / 角色名 / spaceId..." autocomplete="off" />
+              </div>
+              <div class="st-sr-field">
+                <label for="st_sr_ml_role_filter">按角色筛选</label>
+                <select id="st_sr_ml_role_filter" class="text_pole">
+                  <option value="all">全部角色</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="st-sr-action-row st-sr-ml-toolbar">
+              <button id="st_sr_ml_export_all_btn" type="button" class="menu_button st-sr-chip">导出全部记忆书备份</button>
+              <label class="menu_button st-sr-chip st-sr-file-btn" for="st_sr_ml_import_input">导入记忆书 JSON</label>
+              <input id="st_sr_ml_import_input" type="file" class="st-sr-sr-only" multiple />
+            </div>
+
+            <div class="st-sr-field">
+              <label for="st_sr_ml_import_target">导入恢复目标</label>
+              <select id="st_sr_ml_import_target" class="text_pole">
+                <option value="original">恢复到原 spaceId</option>
+                <option value="current">恢复到当前会话</option>
+              </select>
+            </div>
+
+            <div id="st_sr_ml_book_list" class="st-sr-ml-book-list" role="list" aria-label="全部托管记忆书">
+              <div class="st-sr-hint">（尚无托管记忆书，可在前尘·记忆确认落盘后查看）</div>
+            </div>
+
+            <div id="st_sr_ml_book_detail" class="st-sr-ml-detail" hidden>
+              <div class="st-sr-label-bar">
+                <div id="st_sr_ml_detail_title" class="st-sr-debug-subtitle">记忆书详情</div>
+                <button id="st_sr_ml_detail_close_btn" type="button" class="menu_button st-sr-chip">关闭详情</button>
+              </div>
+              <div id="st_sr_ml_detail_meta" class="st-sr-hint"></div>
+              <div class="st-sr-action-row">
+                <button id="st_sr_ml_export_one_btn" type="button" class="menu_button st-sr-chip">导出本书 JSON</button>
+                <button id="st_sr_ml_delete_book_btn" type="button" class="menu_button st-sr-chip">删除整本记忆书</button>
+              </div>
+              <div id="st_sr_ml_delete_confirm" class="st-sr-warning" hidden>
+                <div id="st_sr_ml_delete_confirm_text"></div>
+                <div class="st-sr-action-row">
+                  <button id="st_sr_ml_delete_confirm_btn" type="button" class="menu_button st-sr-chip">确认删除</button>
+                  <button id="st_sr_ml_delete_cancel_btn" type="button" class="menu_button st-sr-chip">取消</button>
+                </div>
+              </div>
+              <div id="st_sr_ml_entry_filters" class="st-sr-mem-filter-bar" role="group" aria-label="记忆书卡片类型筛选">
+                <button id="st_sr_ml_filter_all" type="button" class="menu_button st-sr-chip is-active" data-ml-entry-filter="all">全部</button>
+                <button id="st_sr_ml_filter_summary" type="button" class="menu_button st-sr-chip" data-ml-entry-filter="summary">纪要</button>
+                <button id="st_sr_ml_filter_character" type="button" class="menu_button st-sr-chip" data-ml-entry-filter="character">人物</button>
+                <button id="st_sr_ml_filter_quest" type="button" class="menu_button st-sr-chip" data-ml-entry-filter="quest">任务</button>
+                <button id="st_sr_ml_filter_faction" type="button" class="menu_button st-sr-chip" data-ml-entry-filter="faction">势力</button>
+              </div>
+              <div id="st_sr_ml_entry_list" class="st-sr-ml-entry-list"></div>
             </div>
           </section>
         </section>

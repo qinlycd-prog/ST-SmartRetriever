@@ -74,14 +74,22 @@ import {
 import {
   commitMemorySummaryProposal,
   confirmCurrentMemorySpaceBinding,
+  deleteManagedMemoryBook,
+  deleteManagedMemoryBookEntry,
   discardPendingMemoryBatch,
+  exportAllMemoryBooksJson,
+  exportMemoryBookJson,
   extractManualSummaryProposal,
   formatConfirmedRangesLabel,
+  importMemoryBooksFromJson,
   inspectCurrentMemorySpaceForUI,
   isDedicatedMemoryBook,
+  listManagedMemoryBooks,
   retrySyncPendingMemoryBatch,
+  setManagedMemoryBookEntryDisabled,
   setMemoryEntryUserDisabled,
   subscribeMemoryState,
+  updateManagedMemoryBookEntry,
 } from './modules/memoryManager.js';
 import {
   loadLiveStateForSpace,
@@ -102,10 +110,12 @@ import {
   subscribeCooldownState,
 } from './modules/failover.js';
 import {
+  appendSanitizedTimelineLogSync,
   bindFlowLifecycleHandlers,
   clearAllInlineCardSnapshots,
   clearMemoryDebugPreview,
   dismissLiveStatusToast,
+  emitLiveStatusToast,
   executeGenerateInterceptor,
   getDebugStateSnapshot,
   getLiveStatusToastState,
@@ -166,12 +176,13 @@ const WORKSPACE_PANEL_IDS = Object.freeze([
   'lorebook',
   'documents',
   'memory',
+  'memory_books',
   'retrieval',
   'api_debug',
 ]);
 const WORKSPACE_SIDEBAR_PREF_KEY = 'st_sr_ws_sidebar_collapsed';
 let workspaceOpen = false;
-/** @type {'overview' | 'lorebook' | 'documents' | 'memory' | 'retrieval' | 'api_debug'} */
+/** @type {'overview' | 'lorebook' | 'documents' | 'memory' | 'memory_books' | 'retrieval' | 'api_debug'} */
 let activeWorkspacePanel = 'overview';
 /** @type {'extract' | 'cards' | 'livestate'} */
 let activeMemorySubTab = 'extract';
@@ -2778,6 +2789,7 @@ function syncFormFromConfig() {
   setCheck('st_sr_mem_auto_mode_after', autoMode === 'after_reply');
   setVal('st_sr_mem_auto_every_n', cfg.memoryConfig?.autoSummarizeEveryNTurns ?? 6);
   setVal('st_sr_mem_auto_min_chars', cfg.memoryConfig?.autoSummarizeMinChars ?? 600);
+  setVal('st_sr_mem_auto_batch_floors', cfg.memoryConfig?.autoMemoryBatchMaxFloors ?? 6);
   setCheck('st_sr_mem_enable_factions', Boolean(cfg.memoryConfig?.enableFactionCards));
 
   setCheck('st_sr_mock_enabled', cfg.stage1Mock?.enabled);
@@ -4431,6 +4443,17 @@ function bindPanelControls() {
   );
 
   bindValue(
+    'st_sr_mem_auto_batch_floors',
+    (d, _ch, v) => {
+      if (!d.memoryConfig || typeof d.memoryConfig !== 'object') {
+        d.memoryConfig = {};
+      }
+      d.memoryConfig.autoMemoryBatchMaxFloors = Math.max(4, Math.min(8, Math.floor(Number(v) || 6)));
+    },
+    { bumpVersion: true, reason: 'auto_memory_batch_floors_changed' },
+  );
+
+  bindValue(
     'st_sr_mem_enable_factions',
     (d, ch) => {
       if (!d.memoryConfig || typeof d.memoryConfig !== 'object') {
@@ -4442,6 +4465,7 @@ function bindPanelControls() {
   );
 
   bindMemoryManagementControls();
+  bindMemoryBookLibraryControls();
   bindRedactedConfigTransferControls();
   bindWorkspaceShellControls();
 }
@@ -4452,6 +4476,18 @@ let activeMemoryDraft = null;
 let activeMemoryFilter = 'all';
 let memoryOpInProgress = false;
 let memoryRenderGen = 0;
+/** @type {AbortController | null} */
+let memoryExtractAbortController = null;
+let memoryExtractToken = 0;
+/** @type {Array<Record<string, any>>} */
+let managedMemoryBooksCache = [];
+let selectedMemoryBookSpaceId = '';
+/** @type {'all' | 'summary' | 'character' | 'quest' | 'faction'} */
+let memoryBookEntryFilter = 'all';
+let memoryBookRoleFilter = 'all';
+let memoryBookSearchQuery = '';
+let memoryBookDeleteConfirmSpaceId = '';
+let memoryBooksRenderGen = 0;
 
 /**
  * 展示或隐藏「前尘记忆管理」区块的脱敏异常片段折叠详情（默认折叠，最多 500 字）
@@ -5140,6 +5176,7 @@ function syncWorkspaceSummaryAndBadges(dbgOverride) {
   setText('st_sr_ws_badge_lorebook', String(loreBookCount));
   setText('st_sr_ws_badge_documents', String(activeDocCount));
   setText('st_sr_ws_badge_memory', String(validMemoryCount));
+  setText('st_sr_ws_badge_memory_books', String(managedMemoryBooksCache.length));
   setText('st_sr_mem_subtab_cards', `已落盘 (${totalMemoryCards})`);
 
   // 更新抽屉极简入口卡实时统计
@@ -5199,6 +5236,426 @@ function syncWorkspaceSummaryAndBadges(dbgOverride) {
       ? `第 #${dbg.seq} 轮 · ${STATUS_LABEL_MAP[dbg.status] || dbg.status}（${dbg.elapsedMs ?? dbg.latencyMs ?? 0} ms）`
       : '尚无检索记录，发送消息后自动更新拆账。',
   );
+}
+
+/**
+ * 格式化记忆书更新时间（本地可读文本，失败回退原值）
+ * @param {string} iso
+ * @returns {string}
+ */
+function formatMemoryBookTime(iso) {
+  if (!iso) return '-';
+  const t = new Date(iso);
+  return Number.isNaN(t.getTime()) ? String(iso) : t.toLocaleString();
+}
+
+/**
+ * 触发浏览器下载 JSON 备份文件（保留 Android DocumentsUI 兼容）
+ * @param {string} json
+ * @param {string} filename
+ */
+function downloadMemoryBooksJsonFile(json, filename) {
+  const blob = new Blob([json], { type: 'application/json;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+/**
+ * 渲染左侧「记忆书库」管理模块（跨角色/跨对话列表 + 单卡编辑/停用/删除 + 整本删除确认 + JSON 导入导出）
+ */
+async function renderMemoryBooksUI() {
+  if (!mountedPanelRoot) return;
+  const gen = ++memoryBooksRenderGen;
+  const statusEl = queryPanelEl('st_sr_ml_status');
+  const listEl = queryPanelEl('st_sr_ml_book_list');
+  const detailEl = queryPanelEl('st_sr_ml_book_detail');
+  const roleSelect = /** @type {HTMLSelectElement | null} */ (queryPanelEl('st_sr_ml_role_filter'));
+  const searchEl = /** @type {HTMLInputElement | null} */ (queryPanelEl('st_sr_ml_search'));
+  const setStatus = (/** @type {string} */ msg) => {
+    if (statusEl) statusEl.textContent = msg;
+  };
+  const setText = (/** @type {string} */ id, /** @type {string} */ text) => {
+    const el = queryPanelEl(id);
+    if (el) el.textContent = text;
+  };
+  if (searchEl && searchEl.value !== memoryBookSearchQuery) {
+    searchEl.value = memoryBookSearchQuery;
+  }
+  if (!listEl) return;
+  let books = [];
+  try {
+    books = await listManagedMemoryBooks();
+  } catch {
+    setStatus('读取插件独立记忆书库失败，请稍后重试。');
+    return;
+  }
+  if (gen !== memoryBooksRenderGen) return;
+  managedMemoryBooksCache = books;
+  setText('st_sr_ws_badge_memory_books', String(books.length));
+  setText('st_sr_ml_total_badge', `${books.length} 本`);
+
+  // 角色筛选项（全部角色 / 具体角色）
+  if (roleSelect) {
+    const roleMap = new Map();
+    for (const book of books) {
+      const key = String(book.charScopeKey || book.charDisplayShort || 'unknown');
+      if (!roleMap.has(key)) {
+        roleMap.set(key, String(book.charDisplayShort || book.charScopeKey || '未知角色'));
+      }
+    }
+    if (memoryBookRoleFilter !== 'all' && !roleMap.has(memoryBookRoleFilter)) {
+      memoryBookRoleFilter = 'all';
+    }
+    roleSelect.replaceChildren();
+    const allOpt = document.createElement('option');
+    allOpt.value = 'all';
+    allOpt.textContent = '全部角色';
+    roleSelect.appendChild(allOpt);
+    for (const [key, label] of roleMap.entries()) {
+      const opt = document.createElement('option');
+      opt.value = key;
+      opt.textContent = label;
+      roleSelect.appendChild(opt);
+    }
+    roleSelect.value = memoryBookRoleFilter;
+  }
+
+  const q = memoryBookSearchQuery.trim().toLowerCase();
+  const filteredBooks = books.filter((book) => {
+    if (memoryBookRoleFilter !== 'all') {
+      const key = String(book.charScopeKey || book.charDisplayShort || 'unknown');
+      if (key !== memoryBookRoleFilter) return false;
+    }
+    if (!q) return true;
+    return (
+      String(book.bookName || '').toLowerCase().includes(q) ||
+      String(book.charDisplayShort || book.charScopeKey || '').toLowerCase().includes(q) ||
+      String(book.spaceId || '').toLowerCase().includes(q) ||
+      String(book.fullChatId || '').toLowerCase().includes(q)
+    );
+  });
+  if (
+    selectedMemoryBookSpaceId &&
+    !books.some((b) => b.spaceId === selectedMemoryBookSpaceId)
+  ) {
+    selectedMemoryBookSpaceId = '';
+  }
+  if (
+    selectedMemoryBookSpaceId &&
+    !filteredBooks.some((b) => b.spaceId === selectedMemoryBookSpaceId)
+  ) {
+    selectedMemoryBookSpaceId = '';
+  }
+  const currentSpaceId =
+    latestMemoryUiInfo?.space?.spaceId ||
+    getActiveMemorySpaceId(getHostContext()) ||
+    '';
+
+  listEl.replaceChildren();
+  if (filteredBooks.length === 0) {
+    const hint = document.createElement('div');
+    hint.className = 'st-sr-hint';
+    hint.textContent = books.length === 0 ? '（尚无托管记忆书，可在前尘·记忆确认落盘后查看）' : '（当前筛选条件下无匹配记忆书）';
+    listEl.appendChild(hint);
+  } else {
+    for (const book of filteredBooks) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = book.spaceId === selectedMemoryBookSpaceId ? 'st-sr-ml-book-item is-selected' : 'st-sr-ml-book-item';
+      btn.setAttribute('role', 'listitem');
+      btn.dataset.mlBookSpaceId = book.spaceId;
+
+      const head = document.createElement('div');
+      head.className = 'st-sr-ml-book-head';
+      const nameEl = document.createElement('span');
+      nameEl.className = 'st-sr-ml-book-name';
+      nameEl.textContent = book.bookName;
+      head.appendChild(nameEl);
+      if (book.spaceId === currentSpaceId) {
+        const cur = document.createElement('span');
+        cur.className = 'st-sr-badge st-sr-badge-accent';
+        cur.textContent = '当前对话';
+        head.appendChild(cur);
+      }
+      const meta = document.createElement('div');
+      meta.className = 'st-sr-ml-book-meta';
+      const counts = book.counts || {};
+      meta.textContent = `角色：${book.charDisplayShort || book.charScopeKey || '未知'} · 纪要 ${counts.summary || 0} · 人物 ${counts.character || 0} · 任务 ${counts.quest || 0} · 势力 ${counts.faction || 0} · 更新：${formatMemoryBookTime(book.updatedAt)} · ${book.spaceId}`;
+      btn.append(head, meta);
+      btn.addEventListener('click', () => {
+        selectedMemoryBookSpaceId = book.spaceId;
+        memoryBookEntryFilter = 'all';
+        memoryBookDeleteConfirmSpaceId = '';
+        void renderMemoryBooksUI();
+      });
+      listEl.appendChild(btn);
+    }
+  }
+
+  if (!detailEl) return;
+  const selectedBook = books.find((b) => b.spaceId === selectedMemoryBookSpaceId);
+  if (!selectedBook) {
+    detailEl.hidden = true;
+    return;
+  }
+  detailEl.hidden = false;
+  const detailTitle = queryPanelEl('st_sr_ml_detail_title');
+  if (detailTitle) detailTitle.textContent = `记忆书详情：${selectedBook.bookName}`;
+  const detailMeta = queryPanelEl('st_sr_ml_detail_meta');
+  if (detailMeta) {
+    detailMeta.textContent = `角色：${selectedBook.charDisplayShort || selectedBook.charScopeKey || '未知'} · ${selectedBook.spaceId} · 更新：${formatMemoryBookTime(selectedBook.updatedAt)}`;
+  }
+  const confirmBox = queryPanelEl('st_sr_ml_delete_confirm');
+  const confirmText = queryPanelEl('st_sr_ml_delete_confirm_text');
+  if (confirmBox) {
+    confirmBox.hidden = memoryBookDeleteConfirmSpaceId !== selectedBook.spaceId;
+  }
+  if (confirmText) {
+    confirmText.textContent = `确定删除「${selectedBook.bookName}」整本记忆书吗？该操作只删除插件独立 IndexedDB 记忆书，不可撤销。`;
+  }
+
+  const filterButtons = queryPanelAll('[data-ml-entry-filter]');
+  for (const b of filterButtons) {
+    const el = /** @type {HTMLElement} */ (b);
+    el.classList.toggle('is-active', el.dataset.mlEntryFilter === memoryBookEntryFilter);
+  }
+
+  const entryList = queryPanelEl('st_sr_ml_entry_list');
+  if (!entryList) return;
+  entryList.replaceChildren();
+  const entries = (selectedBook.entries || [])
+    .filter((e) => e && !e.noNewFacts)
+    .map((e) => ({ ...e, _mlKind: 'summary' }));
+  const entities = (selectedBook.entities || []).map((e) => ({ ...e, _mlKind: e.kind || 'character' }));
+  let allCards = [...entries, ...entities];
+  if (memoryBookEntryFilter !== 'all') {
+    allCards = allCards.filter((c) => c._mlKind === memoryBookEntryFilter);
+  }
+  if (allCards.length === 0) {
+    const hint = document.createElement('div');
+    hint.className = 'st-sr-hint';
+    hint.textContent = '（该筛选条件下暂无卡片）';
+    entryList.appendChild(hint);
+    return;
+  }
+  for (const card of allCards) {
+    const itemEl = document.createElement('div');
+    itemEl.className = 'st-sr-ml-entry-card';
+    const head = document.createElement('div');
+    head.className = 'st-sr-ml-book-head';
+    const kindEl = document.createElement('span');
+    kindEl.className = 'st-sr-mem-badge';
+    kindEl.textContent =
+      card._mlKind === 'summary'
+        ? '纪要'
+        : card._mlKind === 'character'
+          ? '人物'
+          : card._mlKind === 'quest'
+            ? '任务'
+            : '势力';
+    head.appendChild(kindEl);
+    const flags = document.createElement('span');
+    flags.className = 'st-sr-ml-book-meta';
+    flags.textContent = `${card.disableReason ? '已停用' : ''}${card.disableReason && card.userEdited ? ' · ' : ''}${card.userEdited ? '已手改' : ''}`;
+    head.appendChild(flags);
+    const titleInput = document.createElement('input');
+    titleInput.type = 'text';
+    titleInput.className = 'text_pole st-sr-ml-entry-title-input';
+    titleInput.value = String(card.title || '');
+    titleInput.setAttribute('aria-label', '卡片标题');
+    const contentInput = document.createElement('textarea');
+    contentInput.className = 'text_pole st-sr-ml-entry-content-input';
+    contentInput.rows = 3;
+    contentInput.value = String(card.content || '');
+    contentInput.setAttribute('aria-label', '卡片正文');
+    const actions = document.createElement('div');
+    actions.className = 'st-sr-ml-entry-actions';
+    const feedback = document.createElement('span');
+    feedback.className = 'st-sr-hint';
+    const saveBtn = document.createElement('button');
+    saveBtn.type = 'button';
+    saveBtn.className = 'menu_button st-sr-chip';
+    saveBtn.textContent = '保存修改';
+    saveBtn.addEventListener('click', async () => {
+      saveBtn.disabled = true;
+      const res = await updateManagedMemoryBookEntry(selectedBook.spaceId, card.entryId, {
+        title: titleInput.value,
+        content: contentInput.value,
+      });
+      if (!res.ok) {
+        feedback.textContent = res.userMessage || '保存失败';
+        saveBtn.disabled = false;
+        return;
+      }
+      feedback.textContent = '已保存（已标记手改保护）';
+      await renderMemoryBooksUI();
+    });
+    const toggleBtn = document.createElement('button');
+    toggleBtn.type = 'button';
+    toggleBtn.className = 'menu_button st-sr-chip';
+    toggleBtn.textContent = card.disableReason ? '恢复' : '停用';
+    toggleBtn.addEventListener('click', async () => {
+      toggleBtn.disabled = true;
+      const res = await setManagedMemoryBookEntryDisabled(
+        selectedBook.spaceId,
+        card.entryId,
+        !card.disableReason,
+      );
+      if (!res.ok) {
+        feedback.textContent = res.userMessage || '操作失败';
+        toggleBtn.disabled = false;
+        return;
+      }
+      await renderMemoryBooksUI();
+    });
+    const deleteBtn = document.createElement('button');
+    deleteBtn.type = 'button';
+    deleteBtn.className = 'menu_button st-sr-chip';
+    deleteBtn.textContent = '删除卡片';
+    deleteBtn.addEventListener('click', async () => {
+      deleteBtn.disabled = true;
+      const res = await deleteManagedMemoryBookEntry(selectedBook.spaceId, card.entryId);
+      if (!res.ok) {
+        feedback.textContent = res.userMessage || '删除失败';
+        deleteBtn.disabled = false;
+        return;
+      }
+      await renderMemoryBooksUI();
+    });
+    actions.append(saveBtn, toggleBtn, deleteBtn, feedback);
+    itemEl.append(head, titleInput, contentInput, actions);
+    entryList.appendChild(itemEl);
+  }
+}
+
+/**
+ * 绑定「记忆书库」模块的搜索、筛选、详情关闭、整本删除二次确认与 JSON 导入导出事件
+ */
+function bindMemoryBookLibraryControls() {
+  const searchEl = /** @type {HTMLInputElement | null} */ (queryPanelEl('st_sr_ml_search'));
+  if (searchEl) {
+    searchEl.addEventListener('input', () => {
+      memoryBookSearchQuery = searchEl.value || '';
+      void renderMemoryBooksUI();
+    });
+  }
+  const roleSelect = /** @type {HTMLSelectElement | null} */ (queryPanelEl('st_sr_ml_role_filter'));
+  if (roleSelect) {
+    roleSelect.addEventListener('change', () => {
+      memoryBookRoleFilter = roleSelect.value || 'all';
+      void renderMemoryBooksUI();
+    });
+  }
+  const detailCloseBtn = queryPanelEl('st_sr_ml_detail_close_btn');
+  if (detailCloseBtn) {
+    detailCloseBtn.addEventListener('click', () => {
+      selectedMemoryBookSpaceId = '';
+      memoryBookDeleteConfirmSpaceId = '';
+      void renderMemoryBooksUI();
+    });
+  }
+  const filters = queryPanelAll('[data-ml-entry-filter]');
+  for (const filterBtn of filters) {
+    filterBtn.addEventListener('click', () => {
+      const v = /** @type {HTMLElement} */ (filterBtn).dataset.mlEntryFilter;
+      if (v === 'all' || v === 'summary' || v === 'character' || v === 'quest' || v === 'faction') {
+        memoryBookEntryFilter = v;
+        void renderMemoryBooksUI();
+      }
+    });
+  }
+  const exportOneBtn = queryPanelEl('st_sr_ml_export_one_btn');
+  if (exportOneBtn) {
+    exportOneBtn.addEventListener('click', async () => {
+      if (!selectedMemoryBookSpaceId) return;
+      const res = await exportMemoryBookJson(selectedMemoryBookSpaceId);
+      if (!res.ok || !res.json) {
+        const statusEl = queryPanelEl('st_sr_ml_status');
+        if (statusEl) statusEl.textContent = res.userMessage || '导出失败。';
+        return;
+      }
+      downloadMemoryBooksJsonFile(res.json, res.filename || 'memory-book.json');
+      const statusEl = queryPanelEl('st_sr_ml_status');
+      if (statusEl) statusEl.textContent = `已导出记忆书 ${res.filename}（标准世界书 JSON，含 st_sr_meta，不含任何 API Key / 私钥）。`;
+    });
+  }
+  const exportAllBtn = queryPanelEl('st_sr_ml_export_all_btn');
+  if (exportAllBtn) {
+    exportAllBtn.addEventListener('click', async () => {
+      const res = await exportAllMemoryBooksJson();
+      downloadMemoryBooksJsonFile(res.json, res.filename);
+      const statusEl = queryPanelEl('st_sr_ml_status');
+      if (statusEl) statusEl.textContent = `已导出全部 ${res.count} 本记忆书备份（不含任何 API Key / 私钥）。`;
+    });
+  }
+  const deleteBookBtn = queryPanelEl('st_sr_ml_delete_book_btn');
+  if (deleteBookBtn) {
+    deleteBookBtn.addEventListener('click', () => {
+      if (!selectedMemoryBookSpaceId) return;
+      memoryBookDeleteConfirmSpaceId = selectedMemoryBookSpaceId;
+      void renderMemoryBooksUI();
+    });
+  }
+  const deleteCancelBtn = queryPanelEl('st_sr_ml_delete_cancel_btn');
+  if (deleteCancelBtn) {
+    deleteCancelBtn.addEventListener('click', () => {
+      memoryBookDeleteConfirmSpaceId = '';
+      void renderMemoryBooksUI();
+    });
+  }
+  const deleteConfirmBtn = queryPanelEl('st_sr_ml_delete_confirm_btn');
+  if (deleteConfirmBtn) {
+    deleteConfirmBtn.addEventListener('click', async () => {
+      const targetId = memoryBookDeleteConfirmSpaceId || selectedMemoryBookSpaceId;
+      if (!targetId) return;
+      const res = await deleteManagedMemoryBook(targetId);
+      const statusEl = queryPanelEl('st_sr_ml_status');
+      if (res.ok) {
+        memoryBookDeleteConfirmSpaceId = '';
+        selectedMemoryBookSpaceId = '';
+        if (statusEl) statusEl.textContent = `已删除记忆书 ${res.bookName || targetId}。`;
+        await renderMemoryBooksUI();
+      } else if (statusEl) {
+        statusEl.textContent = res.userMessage || '删除失败。';
+      }
+    });
+  }
+  const importInput = /** @type {HTMLInputElement | null} */ (queryPanelEl('st_sr_ml_import_input'));
+  if (importInput) {
+    importInput.addEventListener('change', async () => {
+      const statusEl = queryPanelEl('st_sr_ml_status');
+      const targetSel = /** @type {HTMLSelectElement | null} */ (queryPanelEl('st_sr_ml_import_target'));
+      const target = targetSel?.value === 'current' ? 'current' : 'original';
+      const files = importInput.files ? Array.from(importInput.files) : [];
+      if (files.length === 0) return;
+      let importedCount = 0;
+      const errors = [];
+      for (const file of files) {
+        try {
+          const raw = await file.text();
+          const res = await importMemoryBooksFromJson(raw, { target, ctx: getHostContext() });
+          if (res.ok) importedCount += res.count || 0;
+          else errors.push(res.userMessage || res.reason || '导入失败');
+        } catch {
+          errors.push('读取备份文件失败');
+        }
+      }
+      importInput.value = '';
+      if (statusEl) {
+        statusEl.textContent =
+          importedCount > 0
+            ? `已导入恢复 ${importedCount} 本记忆书${errors.length > 0 ? `；另有 ${errors.length} 个失败` : ''}。`
+            : errors[0] || '导入失败：未识别记忆书备份。';
+      }
+      await renderMemoryBooksUI();
+    });
+  }
 }
 
 /**
@@ -5293,6 +5750,9 @@ function setWorkspacePanel(panelId) {
   if (isMobileWorkspaceViewport() && mobileSidebarOpen) {
     mobileSidebarOpen = false;
     applySidebarLayoutState();
+  }
+  if (panelId === 'memory_books') {
+    void renderMemoryBooksUI();
   }
 }
 
@@ -5706,11 +6166,15 @@ function bindMemoryManagementControls() {
   const confirmBindBtn = /** @type {HTMLButtonElement | null} */ (queryPanelEl('st_sr_mem_confirm_bind_btn'));
   const filterBar = queryPanelEl('st_sr_mem_filter_bar');
   const feedbackEl = queryPanelEl('st_sr_mem_feedback');
+  const commitFeedbackEl = queryPanelEl('st_sr_mem_commit_feedback');
   const draftTitleInput = /** @type {HTMLInputElement | null} */ (queryPanelEl('st_sr_mem_draft_title'));
   const draftContentArea = /** @type {HTMLTextAreaElement | null} */ (queryPanelEl('st_sr_mem_draft_content'));
 
   const setFeedback = (/** @type {string} */ msg) => {
     if (feedbackEl) feedbackEl.textContent = msg;
+  };
+  const setCommitFeedback = (/** @type {string} */ msg) => {
+    if (commitFeedbackEl) commitFeedbackEl.textContent = msg;
   };
 
   if (filterBar) {
@@ -5753,11 +6217,50 @@ function bindMemoryManagementControls() {
 
   if (extractBtn) {
     extractBtn.addEventListener('click', async () => {
+      if (memoryOpInProgress && memoryExtractAbortController) {
+        // 提炼进行中：按钮切换为「取消提炼」，立即中止在途 AbortController 并恢复可点
+        memoryExtractToken += 1;
+        try {
+          memoryExtractAbortController.abort(new DOMException('Manual extraction cancelled', 'AbortError'));
+        } catch {
+          // ignore
+        }
+        memoryExtractAbortController = null;
+        memoryOpInProgress = false;
+        extractBtn.disabled = false;
+        extractBtn.textContent = '提炼纪要';
+        setFeedback('已取消提炼。');
+        setCommitFeedback('');
+        emitLiveStatusToast({
+          kind: 'memory',
+          phase: 'success',
+          text: '已取消提炼',
+          reason: 'manual_extract_cancelled',
+        });
+        appendSanitizedTimelineLogSync({
+          status: 'skipped',
+          reason: 'manual_memory_extract_cancelled',
+          latencyMs: 0,
+        });
+        return;
+      }
       if (memoryOpInProgress) return;
       memoryOpInProgress = true;
-      extractBtn.disabled = true;
+      memoryExtractToken += 1;
+      const myToken = memoryExtractToken;
+      const extractAbort = new AbortController();
+      memoryExtractAbortController = extractAbort;
+      extractBtn.disabled = false;
+      extractBtn.textContent = '取消提炼';
+      setCommitFeedback('');
       setMemoryErrorSnippetUI('');
       setFeedback('正在调用辅助模型联合提炼所选区间纪要与实体档案（仅取材授权可见对话）...');
+      emitLiveStatusToast({
+        kind: 'memory',
+        phase: 'running',
+        text: '前尘记忆整理中…',
+        reason: 'manual_extract_start',
+      });
       try {
         const sFloor = Number(startInput?.value) || 1;
         const eFloor = Number(endInput?.value) || sFloor;
@@ -5766,12 +6269,25 @@ function bindMemoryManagementControls() {
           endFloor: eFloor,
           onlyFillGaps: true,
           triggerSource: 'manual',
+          signal: extractAbort.signal,
         });
+        if (myToken !== memoryExtractToken) return;
         if (!res.ok || !res.proposal || !String(res.proposal.content || '').trim()) {
           activeMemoryDraft = null;
           setFeedback(
             res?.userMessage || '纪要提炼失败：解析后纪要正文为空，已拒绝生成空草稿。',
           );
+          emitLiveStatusToast({
+            kind: 'memory',
+            phase: 'error',
+            text: res?.userMessage || '前尘记忆整理失败',
+            reason: res?.reason || 'manual_extract_failed',
+          });
+          appendSanitizedTimelineLogSync({
+            status: res?.reason === 'aborted' ? 'skipped' : 'error',
+            reason: `manual_memory_extract_failed (${res?.reason || 'unknown'})`,
+            latencyMs: 0,
+          });
           setMemoryErrorSnippetUI(res?.errorSnippet || '');
           await renderMemoryManagementUI({ preserveInputs: true });
           return;
@@ -5787,10 +6303,20 @@ function bindMemoryManagementControls() {
         setFeedback(
           `已提炼 ${res.targetRange[0]}–${res.targetRange[1]} 层纪要草稿${extraSuffix}，可在下方勾选手改后点击「确认落盘」。`,
         );
+        emitLiveStatusToast({
+          kind: 'memory',
+          phase: 'success',
+          text: '记忆提炼完成',
+          reason: 'manual_extract_done',
+        });
         await renderMemoryManagementUI({ preserveInputs: true, forceFillDraft: true });
       } finally {
-        memoryOpInProgress = false;
-        extractBtn.disabled = false;
+        if (myToken === memoryExtractToken) {
+          memoryOpInProgress = false;
+          memoryExtractAbortController = null;
+          extractBtn.disabled = false;
+          extractBtn.textContent = '提炼纪要';
+        }
       }
     });
   }
@@ -5800,7 +6326,15 @@ function bindMemoryManagementControls() {
       if (memoryOpInProgress || !activeMemoryDraft) return;
       memoryOpInProgress = true;
       commitBtn.disabled = true;
-      setFeedback('正在安全落盘并执行独立持久化核验...');
+      const commitStartedAt = performance.now();
+      setFeedback('正在安全落盘至插件独立记忆书库并执行 IndexedDB 回读核验...');
+      setCommitFeedback('记忆落盘中…');
+      emitLiveStatusToast({
+        kind: 'memory',
+        phase: 'running',
+        text: '记忆落盘中…',
+        reason: 'memory_commit_start',
+      });
       try {
         const entitySelections = Array.isArray(activeMemoryDraft.entityProposals)
           ? activeMemoryDraft.entityProposals.map((ep) => ({
@@ -5817,6 +6351,18 @@ function bindMemoryManagementControls() {
           entitySelections,
         });
         setFeedback(res.userMessage);
+        setCommitFeedback(res.ok ? `落盘成功：${res.userMessage}` : `落盘失败：${res.userMessage}`);
+        emitLiveStatusToast({
+          kind: 'memory',
+          phase: res.ok ? 'success' : 'error',
+          text: res.ok ? '记忆落盘成功' : '记忆落盘失败',
+          reason: res.reason || (res.ok ? 'confirmed' : 'failed'),
+        });
+        appendSanitizedTimelineLogSync({
+          status: res.ok ? 'ok' : res.status === 'deferred_foreground_busy' ? 'skipped' : 'error',
+          reason: `memory_commit_${res.ok ? 'ok' : 'failed'} (${res.reason || res.status || 'unknown'})`,
+          latencyMs: Math.round(performance.now() - commitStartedAt),
+        });
         if (res.ok) {
           activeMemoryDraft = null;
           setMemoryErrorSnippetUI('');
@@ -5825,6 +6371,7 @@ function bindMemoryManagementControls() {
           await renderLorebookChecklistUI({ forceHostRefresh: false });
         }
         await renderMemoryManagementUI();
+        void renderMemoryBooksUI();
       } finally {
         memoryOpInProgress = false;
         commitBtn.disabled = false;
@@ -5837,10 +6384,30 @@ function bindMemoryManagementControls() {
       if (memoryOpInProgress) return;
       memoryOpInProgress = true;
       retryBtn.disabled = true;
-      setFeedback('正在执行仅重试同步（0 额外辅助 AI 调用，先对账独立持久化视图）...');
+      const retryStartedAt = performance.now();
+      setFeedback('正在将待核对草稿写入插件独立记忆书库并执行 IndexedDB 回读核验（0 额外辅助 AI 调用）...');
+      setCommitFeedback('记忆落盘中…');
+      emitLiveStatusToast({
+        kind: 'memory',
+        phase: 'running',
+        text: '记忆落盘中…',
+        reason: 'memory_retry_start',
+      });
       try {
         const res = await retrySyncPendingMemoryBatch(getHostContext);
         setFeedback(res.userMessage);
+        setCommitFeedback(res.ok ? `落盘成功：${res.userMessage}` : `落盘失败：${res.userMessage}`);
+        emitLiveStatusToast({
+          kind: 'memory',
+          phase: res.ok ? 'success' : 'error',
+          text: res.ok ? '记忆落盘成功' : '记忆落盘失败',
+          reason: res.reason || (res.ok ? 'confirmed' : 'failed'),
+        });
+        appendSanitizedTimelineLogSync({
+          status: res.ok ? 'ok' : 'error',
+          reason: `memory_retry_${res.ok ? 'ok' : 'failed'} (${res.reason || res.status || 'unknown'})`,
+          latencyMs: Math.round(performance.now() - retryStartedAt),
+        });
         if (res.ok) {
           activeMemoryDraft = null;
           setMemoryErrorSnippetUI('');
@@ -5849,6 +6416,7 @@ function bindMemoryManagementControls() {
           await renderLorebookChecklistUI({ forceHostRefresh: false });
         }
         await renderMemoryManagementUI();
+        void renderMemoryBooksUI();
       } finally {
         memoryOpInProgress = false;
         retryBtn.disabled = false;
@@ -5862,6 +6430,7 @@ function bindMemoryManagementControls() {
       setMemoryErrorSnippetUI('');
       await discardPendingMemoryBatch(getHostContext);
       setFeedback('已放弃待核对草稿。');
+      setCommitFeedback('已放弃待核对草稿。');
       await renderMemoryManagementUI({ preserveInputs: true });
     });
   }
@@ -5924,11 +6493,13 @@ async function mountSettingsPanelIfPossible() {
     bindPanelControls();
     await renderLorebookChecklistUI({ forceHostRefresh: false });
     await renderMemoryManagementUI();
+    void renderMemoryBooksUI();
     syncWorkspaceSummaryAndBadges();
     subscribeDebugState(renderSanitizedDebugPanel);
     subscribeCooldownState(renderFailoverPanelUI);
     subscribeMemoryState(() => {
       void renderMemoryManagementUI({ preserveInputs: true });
+      void renderMemoryBooksUI();
     });
     subscribeLiveState(() => {
       void renderLiveStatePreviewUI();

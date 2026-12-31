@@ -3209,9 +3209,7 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
     const memoryBookName = sourceRes.memoryBookName ?? '';
     const memoryBudgetCap = Number(configSnapshot.memoryConfig?.memoryBudgetCap) || 1500;
     const lorebookBudgetCap = Number(configSnapshot.memoryConfig?.lorebookBudgetCap) || 2500;
-    if (memoryBookName && !dependentBooks.has(memoryBookName)) {
-      /** @type {Set<string>} */ (dependentBooks).add(memoryBookName);
-    }
+    void memoryBookName;
 
     const skippedRestrictedCount = sourceRes.skippedRestrictedCount ?? 0;
     const activeDocCount = sourceRes.activeDocCount ?? 0;

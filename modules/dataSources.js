@@ -2455,10 +2455,8 @@ export async function loadCandidateEntries(config, turnMeta, options) {
     }),
   );
 
-  const allDependentBooks =
-    memoryBookName && !selectedBooks.includes(memoryBookName)
-      ? [...selectedBooks, memoryBookName]
-      : [...selectedBooks];
+  // v2.0.3：前尘记忆书来自插件独立 IndexedDB，不再是宿主世界书依赖项。
+  const allDependentBooks = [...selectedBooks];
 
   return {
     ok: true,

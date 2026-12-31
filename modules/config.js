@@ -839,6 +839,7 @@ export function createDefaultConfig() {
       afterReplyDebounceMs: 3500,
       autoSummarizeEveryNTurns: 6,
       autoSummarizeMinChars: 600,
+      autoMemoryBatchMaxFloors: 6,
       enableFactionCards: false,
       knownSpaceBooks: {},
     },
@@ -1621,6 +1622,12 @@ export function migrateAndNormalizeConfig(raw) {
         100,
         5000,
         defaults.memoryConfig.autoSummarizeMinChars,
+      ),
+      autoMemoryBatchMaxFloors: clampInt(
+        memRaw.autoMemoryBatchMaxFloors ?? memRaw.autoMemoryBatchSize,
+        4,
+        8,
+        defaults.memoryConfig.autoMemoryBatchMaxFloors,
       ),
       enableFactionCards: Boolean(memRaw.enableFactionCards),
       knownSpaceBooks: (() => {

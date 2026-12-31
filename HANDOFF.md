@@ -2,10 +2,31 @@
 
 ## 当前断点
 
-- **分支**：`wip/codex-v2`（基于 `60a182b` / `v2.0.1` 继续 `v2.0.2` 热修）；按任务书仅提交本分支，**严禁合并至 `main`**，等待用户手机端 TauriTavern 实机复测并授权。
-- **本轮版本**：`2.0.2`（`manifest.json`、`settings.html`、`README.md` 已同步）。
-- **状态**：`v2.0.2` 思考模型截断与超时热修已编码完成并通过仓库外 Node 验证与既有 v2.0.1 Node/Chromium 回归；v2.0.1 的 P0 真机热修与四项 P1 UI 升级仍保留。
+- **分支**：`wip/codex-v2`（基于 `7c99cdd` / `v2.0.2` 继续 `v2.0.3`）；按任务书仅提交本分支，**严禁合并至 `main`**，等待用户手机端 TauriTavern 实机复测并授权。
+- **本轮版本**：`2.0.3`（`manifest.json`、`settings.html`、`README.md`、`TASKS.md`、`HANDOFF.md`、`PLAN.md` 已同步）。
+- **状态**：`v2.0.3` 插件独立记忆书库、左侧「记忆书库」模块与前尘超时分层/自动分批/手动可取消已编码完成，并通过 Node、Headless Chromium（320/360/1280×800）与真实超时门禁 M01–M07。
 - **尚未完成**：原有仓库外 `79/79` 专项与 `152/155` 历史回归套件脚本未落在本工作区，未能复跑；TauriTavern / SillyTavern 真实宿主实机复测仍待用户执行。未影响本轮硬上限：`3,000 tok` 动态总预算、蓝灯独立拆账、前尘 `3+3+4≤10`、零构建栈。
+
+## 本轮改动（v2.0.3）
+
+| 文件 | 实现与边界 |
+| --- | --- |
+| `modules/storage.js` | 新增插件独立托管记忆书库 IndexedDB（`ST_SmartRetriever_memory_books_v1.memory_books`，按 `spaceId` 隔离，无 IDB 环境内存回退）：`loadMemoryBookRecord`、`listMemoryBookRecords`、`saveMemoryBookRecord`（写入后立即独立回读核验 `writeToken`/`updatedAt`/`bookName`）、`deleteMemoryBookRecord`。 |
+| `modules/memoryManager.js` | 彻底移除宿主世界书探测与写入（不再调用 `createNewWorldInfo`/`saveWorldInfo`/`saveHostLorebookSafe`/`readHostLorebookPersistent` 及 `resolveSafeMemoryBookName`）；迁移旧 `space_` 记录至独立记忆书库；新增 `listManagedMemoryBooks`、`updateManagedMemoryBookEntry`、`setManagedMemoryBookEntryDisabled`、`deleteManagedMemoryBookEntry`、`deleteManagedMemoryBook`、`exportMemoryBookJson`（标准 ST Worldbook + `st_sr_meta`）、`exportAllMemoryBooksJson`、`importMemoryBooksFromJson`（支持恢复到原 `spaceId` 或当前会话）。`extractManualSummaryProposal` 按触发来源分层超时（`before_send` 7s、`after_reply` 60s 不重试、`manual` 300s 不重试）；`maybeRunAutoMemoryConsolidation` 按 `autoMemoryBatchMaxFloors`（4–8，默认 6）顺序分批推进；精简 Prompt 为短句输出。 |
+| `modules/apiClient.js` | `executeWithFailoverAndRetry` 与 `requestAuxiliarySelection` 新增 `maxRetriesOverride` / `maxRetries` 透传，供前尘 `after_reply`/`manual` 禁止自动重试。 |
+| `modules/config.js` | `memoryConfig` 新增 `autoMemoryBatchMaxFloors`（4–8，默认 6）。 |
+| `modules/dataSources.js` / `modules/flowController.js` | 前尘记忆书不再加入宿主世界书依赖列表；保持 `source: 'memory'` 与原有预算/多跳/锚点硬约束。 |
+| `settings.html`、`style.css`、`index.js` | 左侧导航新增 `data-panel="memory_books"`「记忆书库」与实时徽章；实现角色筛选、关键词搜索、单书展开（类型筛选、手改 `userEdited`、切换 `user_disabled`、删单卡、面板内二次确认整本删除，0 `window.confirm`）、单本/全量导出与导入；「确认落盘/仅重试同步/放弃草稿」按钮组正下方 `#st_sr_mem_commit_feedback` 就地反馈 + 顶部浮条 + `#st_sr_dbg_logs` 脱敏日志；手动提炼进行中切换为可点击「取消提炼」（`AbortController` 立即中止）。 |
+| `manifest.json`、`settings.html`、`README.md`、`TASKS.md`、`HANDOFF.md`、`PLAN.md` | 版本升至 `2.0.3`。 |
+
+## 本轮验证（v2.0.3，脚本位于仓库外 `%TEMP%/sr-v201-tests/`）
+
+| 门禁 | 结果 | 实测覆盖 |
+| --- | ---: | --- |
+| `verify-v203-node.mjs` | PASS | M01 独立书库落盘/回读核验/重载召回（0 次宿主世界书写入）；M02 同角色两对话独立 `spaceId`/书名；M03 书库手改 `userEdited`、切换 `user_disabled`、删卡/删书、单本/全量导出无密钥与无损导入；M04 12 楼积压自动按 6 楼分 2 批推进与手动 `AbortController` 立即取消。 |
+| `verify-v203-browser.mjs` | PASS | Headless Chrome 实测 M01–M06：UI 提炼与落盘（按钮组正下方就地反馈、顶部浮条、脱敏日志、0 宿主写入）、手动「取消提炼」立即中止并恢复按钮、记忆书库筛选/搜索/手改/停用/面板内二次确认删书（0 `window.confirm`）/导入恢复、`320/360/1280 × 800` 零横向溢出、重载持久化、0 页面/控制台错误。 |
+| `verify-v203-timeouts.mjs` | PASS | 真实延迟：manual 46s 慢响应（`46008ms`）单次成功；`after_reply` 在 `maxRetries=2` 下 60s（`60006ms`）仅尝试 1 次即超时返回。 |
+| 既有回归 `verify-node.mjs` / `verify-all-browser.mjs` / `verify-v202.mjs` | PASS | H01–H06、thinkingConfig 与 400 回退、MAX_TOKENS 文案、320/360/1280 布局全绿。 |
 
 ## 本轮改动（v2.0.2）
 
