@@ -121,8 +121,33 @@ export async function stSmartRetrieverInterceptor(chat, contextSize, abort, type
 
 /** @type {HTMLElement | null} */
 let mountedPanelRoot = null;
+/** @type {HTMLElement | null} */
+let mountedWorkspaceRoot = null;
 let mountInProgress = false;
 let runtimeUiSubscriptionsBound = false;
+
+/** 全屏工作台运行时状态（隐藏保活，绝不销毁未落盘草稿） */
+const WORKSPACE_PANEL_IDS = Object.freeze([
+  'overview',
+  'lorebook',
+  'documents',
+  'memory',
+  'retrieval',
+  'api_debug',
+]);
+const WORKSPACE_SIDEBAR_PREF_KEY = 'st_sr_ws_sidebar_collapsed';
+let workspaceOpen = false;
+/** @type {'overview' | 'lorebook' | 'documents' | 'memory' | 'retrieval' | 'api_debug'} */
+let activeWorkspacePanel = 'overview';
+/** @type {'extract' | 'cards'} */
+let activeMemorySubTab = 'extract';
+let desktopSidebarCollapsed = false;
+let mobileSidebarOpen = false;
+/** @type {{ htmlOverflow: string; bodyOverflow: string } | null} */
+let savedUnderlyingScrollOverflow = null;
+let workspaceGlobalListenersBound = false;
+/** @type {Awaited<ReturnType<typeof inspectCurrentMemorySpaceForUI>> | null} */
+let latestMemoryUiInfo = null;
 
 /** 会话 UI 世代号：切聊/切角色递增，阻止过期异步回调回填已清空界面 (P1-05) */
 let uiSessionGeneration = 1;
@@ -154,14 +179,38 @@ const STATUS_LABEL_MAP = Object.freeze({
 });
 
 /**
- * 在已挂载的面板根节点内按 ID 查找元素
+ * 在已挂载的抽屉入口与顶层全屏工作台节点内按 ID 查找元素
  * @template {HTMLElement} T
  * @param {string} id
  * @returns {T | null}
  */
 function queryPanelEl(id) {
-  if (!mountedPanelRoot) return null;
-  return /** @type {T | null} */ (mountedPanelRoot.querySelector(`#${id}`));
+  if (mountedPanelRoot) {
+    const inDrawer = mountedPanelRoot.querySelector(`#${id}`);
+    if (inDrawer) return /** @type {T} */ (inDrawer);
+  }
+  if (mountedWorkspaceRoot) {
+    const inWs = mountedWorkspaceRoot.querySelector(`#${id}`);
+    if (inWs) return /** @type {T} */ (inWs);
+  }
+  return null;
+}
+
+/**
+ * 在抽屉入口与顶层全屏工作台节点内按选择器查找全部元素
+ * @param {string} selector
+ * @returns {Element[]}
+ */
+function queryPanelAll(selector) {
+  /** @type {Element[]} */
+  const out = [];
+  if (mountedPanelRoot) {
+    out.push(...Array.from(mountedPanelRoot.querySelectorAll(selector)));
+  }
+  if (mountedWorkspaceRoot) {
+    out.push(...Array.from(mountedWorkspaceRoot.querySelectorAll(selector)));
+  }
+  return out;
 }
 
 /**
@@ -1635,6 +1684,7 @@ async function renderLorebookChecklistUI(opts = {}) {
   }
 
   await refreshOverlapWarningUI(hostBindings);
+  syncWorkspaceSummaryAndBadges();
 }
 
 /**
@@ -2013,6 +2063,7 @@ function renderMarkdownDocsListUI() {
   }
 
   syncImportScopeSelectorUI();
+  syncWorkspaceSummaryAndBadges();
 }
 
 /**
@@ -2041,6 +2092,7 @@ function syncFormFromConfig() {
   };
 
   setCheck('st_sr_enabled', cfg.enabled);
+  setCheck('st_sr_ws_enabled_toggle', cfg.enabled);
   setCheck('st_sr_reuse_on_swipe', cfg.reuseOnSwipe);
   setCheck('st_sr_show_inline_card', cfg.ui?.showInlineCard !== false);
   setCheck('st_sr_show_error_toast', cfg.ui?.showErrorToast !== false);
@@ -2151,6 +2203,11 @@ function syncFormFromConfig() {
 
   setCheck('st_sr_memory_enabled', Boolean(cfg.memoryConfig?.enabled));
   setVal('st_sr_mem_recent_window', cfg.memoryConfig?.recentWindowFloors ?? 10);
+  setVal('st_sr_lorebook_budget_cap', cfg.memoryConfig?.lorebookBudgetCap ?? 2500);
+  setVal('st_sr_memory_budget_cap', cfg.memoryConfig?.memoryBudgetCap ?? 1500);
+  setVal('st_sr_mem_max_recent', cfg.memoryConfig?.maxRecentSummaries ?? 3);
+  setVal('st_sr_mem_max_ondemand', cfg.memoryConfig?.maxOnDemandSummaries ?? 3);
+  setVal('st_sr_mem_max_entities', cfg.memoryConfig?.maxOnDemandEntities ?? 4);
 
   setCheck('st_sr_mock_enabled', cfg.stage1Mock?.enabled);
   setVal('st_sr_mock_scenario', cfg.stage1Mock?.scenario || 'ok');
@@ -2168,6 +2225,7 @@ function syncFormFromConfig() {
   if (liveDbg.status === 'idle') {
     renderSanitizedDebugPanel(liveDbg);
   }
+  syncWorkspaceSummaryAndBadges();
 }
 
 /**
@@ -2394,6 +2452,7 @@ function renderSanitizedDebugPanel(state) {
       }
     }
   }
+  syncWorkspaceSummaryAndBadges(state);
 }
 
 /**
@@ -2437,13 +2496,21 @@ function bindPanelControls() {
     });
   };
 
-  // 1. 基础开关
+  // 1. 基础开关（抽屉总开关与全屏工作台顶栏总开关双向实时同步）
   bindCheckbox(
     'st_sr_enabled',
     (d, _ch, v) => {
       d.enabled = v;
     },
     { reason: 'toggle_enabled' },
+  );
+
+  bindCheckbox(
+    'st_sr_ws_enabled_toggle',
+    (d, _ch, v) => {
+      d.enabled = v;
+    },
+    { reason: 'toggle_enabled_workspace' },
   );
 
   bindCheckbox(
@@ -2852,7 +2919,7 @@ function bindPanelControls() {
     { bumpVersion: false },
   );
 
-  const presetChips = mountedPanelRoot.querySelectorAll('.st-sr-chip[data-ctx]');
+  const presetChips = queryPanelAll('.st-sr-chip[data-ctx]');
   presetChips.forEach((chip) => {
     chip.addEventListener('click', () => {
       const ctxVal = Number(/** @type {HTMLElement} */ (chip).dataset.ctx);
@@ -3508,7 +3575,70 @@ function bindPanelControls() {
     { bumpVersion: true, reason: 'memory_recent_window_changed' },
   );
 
+  bindValue(
+    'st_sr_lorebook_budget_cap',
+    (d, _ch, v) => {
+      if (!d.memoryConfig || typeof d.memoryConfig !== 'object') {
+        d.memoryConfig = {};
+      }
+      d.memoryConfig.lorebookBudgetCap = Math.max(
+        100,
+        Math.min(100000, Math.floor(Number(v) || 2500)),
+      );
+    },
+    { bumpVersion: true, reason: 'lorebook_budget_cap_changed' },
+  );
+
+  bindValue(
+    'st_sr_memory_budget_cap',
+    (d, _ch, v) => {
+      if (!d.memoryConfig || typeof d.memoryConfig !== 'object') {
+        d.memoryConfig = {};
+      }
+      d.memoryConfig.memoryBudgetCap = Math.max(
+        100,
+        Math.min(100000, Math.floor(Number(v) || 1500)),
+      );
+    },
+    { bumpVersion: true, reason: 'memory_budget_cap_changed' },
+  );
+
+  bindValue(
+    'st_sr_mem_max_recent',
+    (d, _ch, v) => {
+      if (!d.memoryConfig || typeof d.memoryConfig !== 'object') {
+        d.memoryConfig = {};
+      }
+      d.memoryConfig.maxRecentSummaries = Math.max(0, Math.min(3, Math.floor(Number(v) || 0)));
+    },
+    { bumpVersion: true, reason: 'memory_max_recent_changed' },
+  );
+
+  bindValue(
+    'st_sr_mem_max_ondemand',
+    (d, _ch, v) => {
+      if (!d.memoryConfig || typeof d.memoryConfig !== 'object') {
+        d.memoryConfig = {};
+      }
+      d.memoryConfig.maxOnDemandSummaries = Math.max(0, Math.min(3, Math.floor(Number(v) || 0)));
+    },
+    { bumpVersion: true, reason: 'memory_max_ondemand_changed' },
+  );
+
+  bindValue(
+    'st_sr_mem_max_entities',
+    (d, _ch, v) => {
+      if (!d.memoryConfig || typeof d.memoryConfig !== 'object') {
+        d.memoryConfig = {};
+      }
+      d.memoryConfig.maxOnDemandEntities = Math.max(0, Math.min(4, Math.floor(Number(v) || 0)));
+    },
+    { bumpVersion: true, reason: 'memory_max_entities_changed' },
+  );
+
   bindMemoryManagementControls();
+  bindRedactedConfigTransferControls();
+  bindWorkspaceShellControls();
 }
 
 /** @type {import('./modules/memoryManager.js').MemorySummaryRecord | null} */
@@ -3675,6 +3805,7 @@ async function renderMemoryManagementUI(opts = {}) {
 
   const info = await inspectCurrentMemorySpaceForUI(getHostContext());
   if (gen !== memoryRenderGen || !mountedPanelRoot) return;
+  latestMemoryUiInfo = info;
 
   if (!info.available || !info.space) {
     if (unavailableHint) {
@@ -3686,6 +3817,7 @@ async function renderMemoryManagementUI(opts = {}) {
       draftBox.hidden = true;
       delete draftBox.dataset.draftBatchId;
     }
+    syncWorkspaceSummaryAndBadges();
     return;
   }
 
@@ -3888,6 +4020,619 @@ async function renderMemoryManagementUI(opts = {}) {
       }
     }
   }
+  syncWorkspaceSummaryAndBadges();
+}
+
+/**
+ * 同步抽屉极简入口卡、左侧导航计数徽章与总览状态面板（蓝灯/卷宗绿灯/前尘严格可加拆账）
+ * @param {ReturnType<import('./modules/flowController.js').getDebugStateSnapshot>} [dbgOverride]
+ */
+function syncWorkspaceSummaryAndBadges(dbgOverride) {
+  if (!mountedPanelRoot && !mountedWorkspaceRoot) return;
+  const ctx = getHostContext();
+  const cfg = getConfig(getHostContext);
+  const scopeCtx = getActiveDocumentScopeContext(ctx);
+  const dbg = dbgOverride || getDebugStateSnapshot();
+
+  // 1. 生效世界书计数（排除专属记忆书）
+  const resolvedBooks = resolveEffectiveWorldbooks(cfg, scopeCtx);
+  const effectiveBooks = (resolvedBooks.effectiveBooks || []).filter(
+    (name) => !isDedicatedMemoryBook(name, cfg),
+  );
+  const loreBookCount = effectiveBooks.length;
+
+  // 2. 生效文档计数（匹配当前作用域且启用）
+  const rawDocs = Array.isArray(cfg.dataSources?.markdownDocsMeta)
+    ? cfg.dataSources.markdownDocsMeta
+    : [];
+  let activeDocCount = 0;
+  for (const item of rawDocs) {
+    const doc = normalizeMarkdownDocMeta(item);
+    if (doc && doc.enabled && isDocScopeMatchingCurrentSession(doc, scopeCtx)) {
+      activeDocCount += 1;
+    }
+  }
+
+  // 3. 前尘有效记忆卡计数与分类统计
+  const memSpace = latestMemoryUiInfo?.available ? latestMemoryUiInfo.space : null;
+  const summaryCards = (memSpace?.entries || []).filter((e) => e && !e.noNewFacts);
+  const entityCards = Array.isArray(memSpace?.entities) ? memSpace.entities : [];
+  const totalMemoryCards = summaryCards.length + entityCards.length;
+  const validSummaryCount = summaryCards.filter((e) => !e.disableReason).length;
+  const validCharCount = entityCards.filter((e) => e.kind === 'character' && !e.disableReason).length;
+  const validQuestCount = entityCards.filter((e) => e.kind === 'quest' && !e.disableReason).length;
+  const validMemoryCount = validSummaryCount + validCharCount + validQuestCount;
+
+  // 4. 上轮 Token 严格可加拆账：蓝灯直通 + 卷宗绿灯 + 前尘记忆 = 总计
+  const blueTok = Math.max(0, Number(dbg.constantTokens) || 0);
+  const dynTok =
+    typeof dbg.dynamicTokens === 'number'
+      ? Math.max(0, dbg.dynamicTokens)
+      : Math.max(0, (Number(dbg.estimatedTokens) || 0) - blueTok);
+  const memTok = Math.min(dynTok, Math.max(0, Number(dbg.memoryTokens) || 0));
+  const loreGreenTok = Math.max(0, dynTok - memTok);
+  const totalTok = blueTok + loreGreenTok + memTok;
+
+  const setText = (/** @type {string} */ id, /** @type {string} */ text) => {
+    const el = queryPanelEl(id);
+    if (el) el.textContent = text;
+  };
+
+  // 更新左侧导航实时计数徽章与前尘子 Tab 计数
+  setText('st_sr_ws_badge_lorebook', String(loreBookCount));
+  setText('st_sr_ws_badge_documents', String(activeDocCount));
+  setText('st_sr_ws_badge_memory', String(validMemoryCount));
+  setText('st_sr_mem_subtab_cards', `已落盘卡片 (${totalMemoryCards})`);
+
+  // 更新抽屉极简入口卡实时统计
+  const charLabel = scopeCtx.isGroup
+    ? '群聊模式（仅单聊生效）'
+    : scopeCtx.charScopeKey
+      ? `角色：${scopeCtx.charScopeKey}`
+      : '未进入单聊';
+  const spaceLabel = memSpace?.spaceId ? ` · 空间：${memSpace.spaceId}` : '';
+  setText('st_sr_drawer_context_info', `${charLabel}${spaceLabel}`);
+  setText('st_sr_drawer_stat_lore', `${loreBookCount} 书 · ${activeDocCount} 篇`);
+  setText('st_sr_drawer_stat_memory', `${validMemoryCount} 条`);
+  setText('st_sr_drawer_stat_tokens', totalTok > 0 ? `~${totalTok}t` : '0 tok');
+
+  // 更新总览状态面板
+  const ovPill = queryPanelEl('st_sr_ov_status_pill');
+  if (ovPill) {
+    ovPill.textContent = STATUS_LABEL_MAP[dbg.status] || dbg.status || '待命';
+    ovPill.dataset.state = dbg.status || 'idle';
+  }
+  setText('st_sr_ov_char_name', charLabel);
+  setText('st_sr_ov_space_id', memSpace?.spaceId || '-');
+  setText('st_sr_ov_book_name', memSpace?.bookName || '-');
+  setText(
+    'st_sr_ov_confirmed_ranges',
+    memSpace ? formatConfirmedRangesLabel(memSpace.confirmedRanges) : '（尚无已确认区间）',
+  );
+  setText(
+    'st_sr_ov_watermark',
+    memSpace
+      ? `第 ${memSpace.lastSummarizedFloor} 楼 / 共 ${latestMemoryUiInfo?.totalVisibleFloors ?? 0} 可见楼层`
+      : '第 0 楼 / 共 0 可见楼层',
+  );
+  setText(
+    'st_sr_ov_mem_counts',
+    `纪要 ${validSummaryCount} · 人物 ${validCharCount} · 任务 ${validQuestCount}`,
+  );
+
+  // 更新总览 Token 拆账进度条
+  const bluePct = totalTok > 0 ? (blueTok / totalTok) * 100 : 0;
+  const lorePct = totalTok > 0 ? (loreGreenTok / totalTok) * 100 : 0;
+  const memPct = totalTok > 0 ? Math.max(0, 100 - bluePct - lorePct) : 0;
+  const barBlue = queryPanelEl('st_sr_ov_tok_bar_blue');
+  const barLore = queryPanelEl('st_sr_ov_tok_bar_lore');
+  const barMem = queryPanelEl('st_sr_ov_tok_bar_mem');
+  if (barBlue) barBlue.style.width = `${bluePct.toFixed(1)}%`;
+  if (barLore) barLore.style.width = `${lorePct.toFixed(1)}%`;
+  if (barMem) barMem.style.width = `${memPct.toFixed(1)}%`;
+
+  setText('st_sr_ov_tok_total', `合计 ${totalTok} tok`);
+  setText('st_sr_ov_tok_blue', `蓝灯直通 ${blueTok}t`);
+  setText('st_sr_ov_tok_lore', `卷宗绿灯 ${loreGreenTok}t`);
+  setText('st_sr_ov_tok_mem', `前尘记忆 ${memTok}t`);
+  setText(
+    'st_sr_ov_tok_status',
+    dbg.seq > 0
+      ? `第 #${dbg.seq} 轮 · ${STATUS_LABEL_MAP[dbg.status] || dbg.status}（${dbg.elapsedMs ?? dbg.latencyMs ?? 0} ms）`
+      : '尚无检索记录，发送消息后自动更新拆账。',
+  );
+}
+
+/**
+ * 判断当前是否处于手机端工作台视口（< 768px）
+ * @returns {boolean}
+ */
+function isMobileWorkspaceViewport() {
+  return typeof window !== 'undefined' && window.innerWidth < 768;
+}
+
+/**
+ * 读取持久化桌面端侧栏收缩偏好
+ * @returns {boolean}
+ */
+function loadDesktopSidebarCollapsedPref() {
+  try {
+    return typeof localStorage !== 'undefined' && localStorage.getItem(WORKSPACE_SIDEBAR_PREF_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 保存桌面端侧栏收缩偏好
+ * @param {boolean} collapsed
+ */
+function saveDesktopSidebarCollapsedPref(collapsed) {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(WORKSPACE_SIDEBAR_PREF_KEY, collapsed ? '1' : '0');
+    }
+  } catch {
+    // 忽略无痕模式或受限环境存储异常
+  }
+}
+
+/**
+ * 同步左侧可收缩导航栏双端状态与遮罩显隐
+ */
+function applySidebarLayoutState() {
+  const sidebar = queryPanelEl('st_sr_ws_sidebar');
+  const backdrop = queryPanelEl('st_sr_ws_backdrop');
+  const collapseLabel = queryPanelEl('st_sr_ws_sidebar_collapse_label');
+  const isMobile = isMobileWorkspaceViewport();
+  if (!isMobile && mobileSidebarOpen) {
+    mobileSidebarOpen = false;
+  }
+  if (sidebar) {
+    sidebar.dataset.desktopCollapsed = desktopSidebarCollapsed ? 'true' : 'false';
+    sidebar.dataset.mobileOpen = mobileSidebarOpen ? 'true' : 'false';
+  }
+  if (backdrop) {
+    backdrop.hidden = !(isMobile && mobileSidebarOpen);
+  }
+  if (collapseLabel) {
+    collapseLabel.textContent = isMobile
+      ? mobileSidebarOpen
+        ? '收起侧栏'
+        : '展开侧栏'
+      : desktopSidebarCollapsed
+        ? '展开侧栏'
+        : '收起侧栏';
+  }
+}
+
+/**
+ * 切换全屏工作台右侧活动模块（仅显示当前模块、右侧滚动归零、手机端自动收起浮层侧栏）
+ * @param {'overview' | 'lorebook' | 'documents' | 'memory' | 'retrieval' | 'api_debug'} panelId
+ */
+function setWorkspacePanel(panelId) {
+  if (!WORKSPACE_PANEL_IDS.includes(panelId)) return;
+  activeWorkspacePanel = panelId;
+  if (mountedWorkspaceRoot) {
+    mountedWorkspaceRoot.dataset.activePanel = panelId;
+  }
+  const panels = queryPanelAll('.st-sr-ws-panel[data-panel]');
+  for (const panel of panels) {
+    const htmlPanel = /** @type {HTMLElement} */ (panel);
+    htmlPanel.hidden = htmlPanel.dataset.panel !== panelId;
+  }
+  const navItems = queryPanelAll('.st-sr-ws-nav-item[data-nav-target]');
+  for (const item of navItems) {
+    const htmlItem = /** @type {HTMLElement} */ (item);
+    const active = htmlItem.dataset.navTarget === panelId;
+    htmlItem.classList.toggle('is-active', active);
+    htmlItem.setAttribute('aria-selected', active ? 'true' : 'false');
+  }
+  const mainEl = queryPanelEl('st_sr_ws_main');
+  if (mainEl) {
+    mainEl.scrollTop = 0;
+  }
+  if (isMobileWorkspaceViewport() && mobileSidebarOpen) {
+    mobileSidebarOpen = false;
+    applySidebarLayoutState();
+  }
+}
+
+/**
+ * 切换「前尘·记忆」模块内的二级子 Tab（手动提炼 | 已落盘卡片）
+ * @param {'extract' | 'cards'} tabId
+ */
+function setMemorySubTab(tabId) {
+  activeMemorySubTab = tabId === 'cards' ? 'cards' : 'extract';
+  const tabs = queryPanelAll('.st-sr-ws-subtab[data-mem-subtab]');
+  for (const tab of tabs) {
+    const el = /** @type {HTMLElement} */ (tab);
+    const active = el.dataset.memSubtab === activeMemorySubTab;
+    el.classList.toggle('is-active', active);
+    el.setAttribute('aria-selected', active ? 'true' : 'false');
+  }
+  const subpanels = queryPanelAll('.st-sr-ws-subpanel[data-mem-subpanel]');
+  for (const sub of subpanels) {
+    const el = /** @type {HTMLElement} */ (sub);
+    el.hidden = el.dataset.memSubpanel !== activeMemorySubTab;
+  }
+}
+
+/**
+ * 打开顶层全屏工作台并锁定底层页面滚动（隐藏保活，保留未落盘草稿）
+ * @param {'overview' | 'lorebook' | 'documents' | 'memory' | 'retrieval' | 'api_debug'} [targetPanel]
+ * @param {{ memorySubTab?: 'extract' | 'cards' }} [opts]
+ */
+function openWorkspace(targetPanel, opts = {}) {
+  if (!mountedWorkspaceRoot || typeof document === 'undefined') return;
+  if (!workspaceOpen) {
+    savedUnderlyingScrollOverflow = {
+      htmlOverflow: document.documentElement.style.overflow,
+      bodyOverflow: document.body ? document.body.style.overflow : '',
+    };
+    document.documentElement.style.overflow = 'hidden';
+    if (document.body) {
+      document.body.style.overflow = 'hidden';
+    }
+  }
+  workspaceOpen = true;
+  mobileSidebarOpen = false;
+  mountedWorkspaceRoot.hidden = false;
+  mountedWorkspaceRoot.dataset.open = 'true';
+  applySidebarLayoutState();
+  setWorkspacePanel(targetPanel || activeWorkspacePanel || 'overview');
+  if (opts.memorySubTab) {
+    setMemorySubTab(opts.memorySubTab);
+  }
+  syncWorkspaceSummaryAndBadges();
+}
+
+/**
+ * 关闭顶层全屏工作台（仅切换显隐不销毁 DOM，严格恢复底层滚动）
+ */
+function closeWorkspace() {
+  if (!mountedWorkspaceRoot || typeof document === 'undefined') return;
+  workspaceOpen = false;
+  mobileSidebarOpen = false;
+  mountedWorkspaceRoot.hidden = true;
+  mountedWorkspaceRoot.dataset.open = 'false';
+  applySidebarLayoutState();
+  if (savedUnderlyingScrollOverflow) {
+    document.documentElement.style.overflow = savedUnderlyingScrollOverflow.htmlOverflow;
+    if (document.body) {
+      document.body.style.overflow = savedUnderlyingScrollOverflow.bodyOverflow;
+    }
+    savedUnderlyingScrollOverflow = null;
+  }
+}
+
+/**
+ * 绑定全屏工作台开关、左侧可收缩导航栏、总览快捷跳转与前尘二级子 Tab 事件
+ */
+function bindWorkspaceShellControls() {
+  desktopSidebarCollapsed = loadDesktopSidebarCollapsedPref();
+  applySidebarLayoutState();
+  setWorkspacePanel(activeWorkspacePanel);
+  setMemorySubTab(activeMemorySubTab);
+
+  const openBtn = queryPanelEl('st_sr_open_workspace_btn');
+  if (openBtn) {
+    openBtn.addEventListener('click', () => {
+      openWorkspace(activeWorkspacePanel || 'overview');
+    });
+  }
+
+  const quickMemBtn = queryPanelEl('st_sr_quick_memory_btn');
+  if (quickMemBtn) {
+    quickMemBtn.addEventListener('click', () => {
+      openWorkspace('memory', { memorySubTab: 'extract' });
+    });
+  }
+
+  const closeBtn = queryPanelEl('st_sr_ws_close_btn');
+  if (closeBtn) {
+    closeBtn.addEventListener('click', () => {
+      closeWorkspace();
+    });
+  }
+
+  const toggleSidebar = () => {
+    if (isMobileWorkspaceViewport()) {
+      mobileSidebarOpen = !mobileSidebarOpen;
+    } else {
+      desktopSidebarCollapsed = !desktopSidebarCollapsed;
+      saveDesktopSidebarCollapsedPref(desktopSidebarCollapsed);
+    }
+    applySidebarLayoutState();
+  };
+
+  const navToggleBtn = queryPanelEl('st_sr_ws_nav_toggle_btn');
+  if (navToggleBtn) {
+    navToggleBtn.addEventListener('click', toggleSidebar);
+  }
+
+  const sidebarCollapseBtn = queryPanelEl('st_sr_ws_sidebar_collapse_btn');
+  if (sidebarCollapseBtn) {
+    sidebarCollapseBtn.addEventListener('click', toggleSidebar);
+  }
+
+  const backdrop = queryPanelEl('st_sr_ws_backdrop');
+  if (backdrop) {
+    backdrop.addEventListener('click', () => {
+      if (mobileSidebarOpen) {
+        mobileSidebarOpen = false;
+        applySidebarLayoutState();
+      }
+    });
+  }
+
+  const navItems = queryPanelAll('.st-sr-ws-nav-item[data-nav-target]');
+  for (const item of navItems) {
+    item.addEventListener('click', () => {
+      const target = /** @type {any} */ (/** @type {HTMLElement} */ (item).dataset.navTarget);
+      if (WORKSPACE_PANEL_IDS.includes(target)) {
+        setWorkspacePanel(target);
+      }
+    });
+  }
+
+  // 总览快捷跳转按钮
+  const bindQuickNav = (/** @type {string} */ btnId, /** @type {'overview' | 'lorebook' | 'documents' | 'memory' | 'retrieval' | 'api_debug'} */ target) => {
+    const btn = queryPanelEl(btnId);
+    if (btn) {
+      btn.addEventListener('click', () => {
+        setWorkspacePanel(target);
+      });
+    }
+  };
+  bindQuickNav('st_sr_ov_goto_memory_btn', 'memory');
+  bindQuickNav('st_sr_ov_goto_api_btn', 'api_debug');
+  bindQuickNav('st_sr_ov_goto_lorebook_btn', 'lorebook');
+  bindQuickNav('st_sr_ov_goto_retrieval_btn', 'retrieval');
+
+  // 前尘·记忆二级子 Tab
+  const subtabs = queryPanelAll('.st-sr-ws-subtab[data-mem-subtab]');
+  for (const tab of subtabs) {
+    tab.addEventListener('click', () => {
+      const target = /** @type {HTMLElement} */ (tab).dataset.memSubtab;
+      if (target === 'extract' || target === 'cards') {
+        setMemorySubTab(target);
+      }
+    });
+  }
+
+  if (!workspaceGlobalListenersBound && typeof document !== 'undefined') {
+    workspaceGlobalListenersBound = true;
+    document.addEventListener('keydown', (ev) => {
+      if (workspaceOpen && ev.key === 'Escape') {
+        closeWorkspace();
+      }
+    });
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      window.addEventListener('resize', () => {
+        applySidebarLayoutState();
+      });
+    }
+  }
+}
+
+/**
+ * 绑定脱敏配置导入导出（零密钥/零私钥，保留 Android DocumentsUI 无 accept 兼容文件选择）
+ */
+function bindRedactedConfigTransferControls() {
+  const exportBtn = queryPanelEl('st_sr_cfg_export_btn');
+  const importInput = /** @type {HTMLInputElement | null} */ (queryPanelEl('st_sr_cfg_import_file'));
+  const statusEl = queryPanelEl('st_sr_cfg_transfer_status');
+
+  const setStatus = (/** @type {string} */ text) => {
+    if (statusEl) statusEl.textContent = text;
+  };
+
+  if (exportBtn) {
+    exportBtn.addEventListener('click', () => {
+      try {
+        const cfg = getConfig(getHostContext);
+        const safePayload = {
+          format: 'st-smart-retriever-redacted-config',
+          schemaVersion: 1,
+          exportedAt: new Date().toISOString(),
+          strategy: cfg.strategy || 'full_context_a',
+          reuseOnSwipe: Boolean(cfg.reuseOnSwipe),
+          activeProvider: cfg.activeProvider || 'deepseek',
+          ui: {
+            showInlineCard: cfg.ui?.showInlineCard !== false,
+            showErrorToast: cfg.ui?.showErrorToast !== false,
+          },
+          retrieval: {
+            retrievalInputMode: cfg.retrieval?.retrievalInputMode === 'full' ? 'full' : 'index',
+            injectionMode:
+              cfg.retrieval?.injectionMode === 'native_trigger' ? 'native_trigger' : 'cache_first',
+            enableSummary: Boolean(cfg.retrieval?.enableSummary),
+            historyFloors: Number(cfg.retrieval?.historyFloors ?? 3),
+            maxEntries: Number(cfg.retrieval?.maxEntries ?? 8),
+            mainInjectBudget: Number(cfg.retrieval?.mainInjectBudget ?? 3000),
+            injectDepth: Number(cfg.retrieval?.injectDepth ?? 1),
+            injectRole: cfg.retrieval?.injectRole === 'user' ? 'user' : 'system',
+            indexPreviewChars: Number(cfg.retrieval?.indexPreviewChars ?? 80),
+          },
+          advanced: {
+            maxOutputTokens: Number(cfg.advanced?.maxOutputTokens ?? DEFAULT_MAX_OUTPUT_TOKENS),
+            totalTimeoutMs: Number(cfg.advanced?.totalTimeoutMs ?? DEFAULT_TOTAL_TIMEOUT_MS),
+            auxContextLimit: Number(cfg.advanced?.auxContextLimit ?? 128000),
+            maxRetries: Number(cfg.advanced?.maxRetries ?? 2),
+            thinkingBudget: cfg.advanced?.thinkingBudget ?? null,
+            forceJsonMode: Boolean(cfg.advanced?.forceJsonMode),
+          },
+          memoryConfig: {
+            enabled: Boolean(cfg.memoryConfig?.enabled),
+            recentWindowFloors: Number(cfg.memoryConfig?.recentWindowFloors ?? 10),
+            lorebookBudgetCap: Number(cfg.memoryConfig?.lorebookBudgetCap ?? 2500),
+            memoryBudgetCap: Number(cfg.memoryConfig?.memoryBudgetCap ?? 1500),
+            maxRecentSummaries: Number(cfg.memoryConfig?.maxRecentSummaries ?? 3),
+            maxOnDemandSummaries: Number(cfg.memoryConfig?.maxOnDemandSummaries ?? 3),
+            maxOnDemandEntities: Number(cfg.memoryConfig?.maxOnDemandEntities ?? 4),
+          },
+        };
+        const blob = new Blob([JSON.stringify(safePayload, null, 2)], {
+          type: 'application/json;charset=utf-8',
+        });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = 'st-smart-retriever-config-redacted.json';
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+        setStatus('已导出脱敏配置文件（不含任何 API 密钥或服务账号私钥）。');
+      } catch {
+        setStatus('导出配置文件失败。');
+      }
+    });
+  }
+
+  if (importInput) {
+    importInput.addEventListener('change', async () => {
+      try {
+        const file = importInput.files?.[0];
+        if (!file) return;
+        if (file.size > 512 * 1024) {
+          setStatus('配置文件过大（超过 512 KB），已拒绝导入。');
+          return;
+        }
+        const raw = await file.text();
+        let parsed;
+        try {
+          parsed = JSON.parse(raw);
+        } catch {
+          setStatus('导入失败：不是合法的 JSON 配置文件。');
+          return;
+        }
+        if (
+          !parsed ||
+          typeof parsed !== 'object' ||
+          parsed.type === 'service_account' ||
+          typeof parsed.private_key === 'string'
+        ) {
+          setStatus('已拒绝导入：检测到服务账号凭证，请前往 Vertex AI 凭证入口导入。');
+          return;
+        }
+        if (parsed.format !== 'st-smart-retriever-redacted-config') {
+          setStatus('导入失败：仅支持本扩展导出的脱敏配置 JSON 文件。');
+          return;
+        }
+        mutateConfig(
+          getHostContext,
+          (d) => {
+            if (typeof parsed.reuseOnSwipe === 'boolean') d.reuseOnSwipe = parsed.reuseOnSwipe;
+            if (parsed.ui && typeof parsed.ui === 'object') {
+              d.ui = {
+                showInlineCard: parsed.ui.showInlineCard !== false,
+                showErrorToast: parsed.ui.showErrorToast !== false,
+              };
+            }
+            if (parsed.retrieval && typeof parsed.retrieval === 'object') {
+              if (parsed.retrieval.retrievalInputMode === 'full' || parsed.retrieval.retrievalInputMode === 'index') {
+                d.retrieval.retrievalInputMode = parsed.retrieval.retrievalInputMode;
+              }
+              if (parsed.retrieval.injectionMode === 'native_trigger' || parsed.retrieval.injectionMode === 'cache_first') {
+                d.retrieval.injectionMode = parsed.retrieval.injectionMode;
+              }
+              if (typeof parsed.retrieval.enableSummary === 'boolean') {
+                d.retrieval.enableSummary = parsed.retrieval.enableSummary;
+              }
+              if (Number.isFinite(Number(parsed.retrieval.historyFloors))) {
+                d.retrieval.historyFloors = Number(parsed.retrieval.historyFloors);
+              }
+              if (Number.isFinite(Number(parsed.retrieval.maxEntries))) {
+                d.retrieval.maxEntries = Number(parsed.retrieval.maxEntries);
+              }
+              if (Number.isFinite(Number(parsed.retrieval.mainInjectBudget))) {
+                d.retrieval.mainInjectBudget = Number(parsed.retrieval.mainInjectBudget);
+              }
+              if (Number.isFinite(Number(parsed.retrieval.injectDepth))) {
+                d.retrieval.injectDepth = Number(parsed.retrieval.injectDepth);
+              }
+              if (parsed.retrieval.injectRole === 'user' || parsed.retrieval.injectRole === 'system') {
+                d.retrieval.injectRole = parsed.retrieval.injectRole;
+              }
+              if (Number.isFinite(Number(parsed.retrieval.indexPreviewChars))) {
+                d.retrieval.indexPreviewChars = Number(parsed.retrieval.indexPreviewChars);
+              }
+            }
+            if (parsed.advanced && typeof parsed.advanced === 'object') {
+              if (Number.isFinite(Number(parsed.advanced.maxOutputTokens))) {
+                d.advanced.maxOutputTokens = Number(parsed.advanced.maxOutputTokens);
+              }
+              if (Number.isFinite(Number(parsed.advanced.totalTimeoutMs))) {
+                d.advanced.totalTimeoutMs = Number(parsed.advanced.totalTimeoutMs);
+              }
+              if (Number.isFinite(Number(parsed.advanced.auxContextLimit))) {
+                d.advanced.auxContextLimit = Number(parsed.advanced.auxContextLimit);
+              }
+              if (Number.isFinite(Number(parsed.advanced.maxRetries))) {
+                d.advanced.maxRetries = Number(parsed.advanced.maxRetries);
+              }
+              if (typeof parsed.advanced.forceJsonMode === 'boolean') {
+                d.advanced.forceJsonMode = parsed.advanced.forceJsonMode;
+              }
+            }
+            if (parsed.memoryConfig && typeof parsed.memoryConfig === 'object') {
+              if (!d.memoryConfig || typeof d.memoryConfig !== 'object') {
+                d.memoryConfig = {};
+              }
+              if (typeof parsed.memoryConfig.enabled === 'boolean') {
+                d.memoryConfig.enabled = parsed.memoryConfig.enabled;
+              }
+              if (Number.isFinite(Number(parsed.memoryConfig.recentWindowFloors))) {
+                d.memoryConfig.recentWindowFloors = Math.max(
+                  0,
+                  Math.min(100, Math.floor(Number(parsed.memoryConfig.recentWindowFloors))),
+                );
+              }
+              if (Number.isFinite(Number(parsed.memoryConfig.lorebookBudgetCap))) {
+                d.memoryConfig.lorebookBudgetCap = Math.max(
+                  100,
+                  Math.min(100000, Math.floor(Number(parsed.memoryConfig.lorebookBudgetCap))),
+                );
+              }
+              if (Number.isFinite(Number(parsed.memoryConfig.memoryBudgetCap))) {
+                d.memoryConfig.memoryBudgetCap = Math.max(
+                  100,
+                  Math.min(100000, Math.floor(Number(parsed.memoryConfig.memoryBudgetCap))),
+                );
+              }
+              if (Number.isFinite(Number(parsed.memoryConfig.maxRecentSummaries))) {
+                d.memoryConfig.maxRecentSummaries = Math.max(
+                  0,
+                  Math.min(3, Math.floor(Number(parsed.memoryConfig.maxRecentSummaries))),
+                );
+              }
+              if (Number.isFinite(Number(parsed.memoryConfig.maxOnDemandSummaries))) {
+                d.memoryConfig.maxOnDemandSummaries = Math.max(
+                  0,
+                  Math.min(3, Math.floor(Number(parsed.memoryConfig.maxOnDemandSummaries))),
+                );
+              }
+              if (Number.isFinite(Number(parsed.memoryConfig.maxOnDemandEntities))) {
+                d.memoryConfig.maxOnDemandEntities = Math.max(
+                  0,
+                  Math.min(4, Math.floor(Number(parsed.memoryConfig.maxOnDemandEntities))),
+                );
+              }
+            }
+          },
+          { reason: 'import_redacted_config' },
+        );
+        syncFormFromConfig();
+        setStatus('已导入脱敏配置并应用参数（未触碰任何已保存的 API 密钥或记忆空间）。');
+      } catch {
+        setStatus('读取配置文件时发生异常。');
+      } finally {
+        importInput.value = '';
+      }
+    });
+  }
 }
 
 /**
@@ -4063,7 +4808,7 @@ function bindMemoryManagementControls() {
 }
 
 /**
- * 加载并挂载 settings.html 至宿主扩展设置面板
+ * 加载并挂载 settings.html（抽屉极简入口卡挂入 #extensions_settings，全屏工作台挂入 document.body 顶层，具备幂等防重保护）
  */
 async function mountSettingsPanelIfPossible() {
   if (typeof document === 'undefined') return;
@@ -4086,17 +4831,33 @@ async function mountSettingsPanelIfPossible() {
     const html = await res.text();
     const wrapper = document.createElement('div');
     wrapper.innerHTML = html.trim();
-    const rootEl = /** @type {HTMLElement | null} */ (wrapper.firstElementChild);
+    const rootEl = /** @type {HTMLElement | null} */ (
+      wrapper.querySelector('#st_smart_retriever_settings') || wrapper.firstElementChild
+    );
+    const overlayEl = /** @type {HTMLElement | null} */ (
+      wrapper.querySelector('#st_sr_workspace_overlay')
+    );
     if (!rootEl) return;
 
     container.appendChild(rootEl);
     mountedPanelRoot = rootEl;
+
+    if (overlayEl && document.body) {
+      // 幂等防重：清理任何残留旧顶层工作台节点后挂载至 document.body 顶层
+      const existingOverlays = document.querySelectorAll('#st_sr_workspace_overlay');
+      for (const stale of existingOverlays) {
+        if (stale !== overlayEl) stale.remove();
+      }
+      document.body.appendChild(overlayEl);
+      mountedWorkspaceRoot = overlayEl;
+    }
 
     populateGroupedProviderSelectUI();
     syncFormFromConfig();
     bindPanelControls();
     await renderLorebookChecklistUI({ forceHostRefresh: false });
     await renderMemoryManagementUI();
+    syncWorkspaceSummaryAndBadges();
     subscribeDebugState(renderSanitizedDebugPanel);
     subscribeCooldownState(renderFailoverPanelUI);
     subscribeMemoryState(() => {
