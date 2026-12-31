@@ -210,6 +210,7 @@ const CONSTANT_LARGE_WARNING_SOFT_TOKENS = 4000;
  *   entries: ReadonlyArray<Readonly<import('./strategies/baseStrategy.js').StandardEntry>>;
  *   constantEntries?: ReadonlyArray<Readonly<import('./strategies/baseStrategy.js').StandardEntry>>;
  *   recentMemoryEntries?: ReadonlyArray<Readonly<import('./strategies/baseStrategy.js').StandardEntry>>;
+ *   liveStateBlock?: { text: string; checkedFloor: number; previewText?: string } | null;
  *   mainInjectBudget: number;
  *   lorebookBudgetCap?: number;
  *   memoryBudgetCap?: number;
@@ -488,13 +489,18 @@ export function buildRetrievedContextPrompt(params) {
     });
   }
 
-  // P1-06 & v1.6.3 §2.1：若无任何有效回表命中词条（且无蓝灯直通与近期前尘），禁止仅凭摘要注入主提示；
+  const liveStateRawText =
+    params.liveStateBlock && typeof params.liveStateBlock.text === 'string'
+      ? params.liveStateBlock.text.trim()
+      : '';
+  // 实时状态可以独立存在。没有任何有效依据时，仍禁止仅凭模型摘要注入。
   if (
     nativeTriggeredCount === 0 &&
     directStaticEntries.length === 0 &&
     preparedConstantEntries.length === 0 &&
     preparedRecentMemories.length === 0 &&
-    directOnDemandMemories.length === 0
+    directOnDemandMemories.length === 0 &&
+    !liveStateRawText
   ) {
     /** @type {SummaryStatus} */
     const emptySummaryStatus = !enableSummary
@@ -595,7 +601,7 @@ export function buildRetrievedContextPrompt(params) {
   //    - mainInjectBudget 专供动态内容（卷宗绿灯/文档 + 前尘近期衔接/按需纪要/实体卡 + 可选摘要），从 0 起算
   //    - 存在前尘记忆时按卷宗参考上限（默认 2500t）与前尘参考上限（默认 1500t）分账，合计受 mainInjectBudget 约束
   const hasAnyMemoryCandidates =
-    preparedRecentMemories.length > 0 || directOnDemandMemories.length > 0;
+    preparedRecentMemories.length > 0 || directOnDemandMemories.length > 0 || !!liveStateRawText;
   const hadDirectEntries =
     preparedConstantEntries.length > 0 ||
     dedupedStaticEntries.length > 0 ||
@@ -618,10 +624,6 @@ export function buildRetrievedContextPrompt(params) {
   const keptMemoryEntries = [];
   let droppedByBudgetCount = 0;
 
-  const liveStateRawText =
-    params.liveStateBlock && typeof params.liveStateBlock.text === 'string'
-      ? params.liveStateBlock.text.trim()
-      : '';
   let activeLiveStateText = '';
   if (liveStateRawText) {
     const lsGuard = guardClosingTagBreakout(liveStateRawText);

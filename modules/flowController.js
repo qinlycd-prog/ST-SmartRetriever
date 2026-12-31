@@ -36,6 +36,7 @@ import {
   getHostAccountHandle,
   getHostActiveBoundLorebooks,
   getHostContext,
+  getMemorySpaceIdentityContext,
   getHostPromptEnumsSync,
   getSessionIdentity,
   inspectAndExtractTurn,
@@ -63,7 +64,9 @@ import { createFullContextStrategyA } from './strategies/fullContextA.js';
 import { createFuzzySearchStrategyB } from './strategies/fuzzySearchB.js';
 import { createVectorHybridStrategyC } from './strategies/vectorHybridC.js';
 import {
+  computeDeterministicSpaceId,
   getOrLoadCurrentMemorySpace,
+  getVisibleChatFloors,
   handleLiveChatMutationForMemory,
   maybeRunAutoMemoryConsolidation,
   registerForegroundBusyChecker,
@@ -82,10 +85,38 @@ let afterReplyDebounceTimer = null;
 let afterReplyAbortController = null;
 let afterReplyOpSeq = 0;
 
+// 前台提示可在 READY 时提前消费，也可能空命中。独立保留本轮的空间和末楼指纹。
+/** @type {{ spaceId: string; floor: number; textHash: string; seq: number } | null} */
+let pendingReply = null;
+
+/** @param {any} ctx */
+function backgroundSpaceId(ctx) {
+  if (!ctx || isExtensionDisabledInHost(ctx)) return '';
+  const identity = getMemorySpaceIdentityContext(ctx);
+  if (!identity.canBind || identity.isGroup) return '';
+  const { spaceId } = computeDeterministicSpaceId(identity);
+  return identity.chatMetaSpaceId && identity.chatMetaSpaceId !== spaceId ? '' : spaceId;
+}
+
+/** @param {unknown} endedLength */
+function handleCompletedReply(endedLength) {
+  const pending = pendingReply;
+  if (!pending || pending.seq !== currentGenSeq) return;
+  const ctx = getHostContext();
+  if (backgroundSpaceId(ctx) !== pending.spaceId) return;
+  if (typeof endedLength === 'number' && endedLength !== ctx.chat?.length) return;
+  const tail = getVisibleChatFloors(ctx).at(-1);
+  if (!tail || tail.role !== 'assistant' || tail.rawIndex !== ctx.chat.length - 1 ||
+      tail.floor < pending.floor || (tail.floor === pending.floor && tail.textHash === pending.textHash)) return;
+  pendingReply = null;
+  scheduleAfterReplyDualFrequencyTasks();
+}
+
 /**
  * 立即取消尚未执行或在途的回复后异步更新任务（Swipe / 删楼 / 编辑 / 切聊 / 停止生成时必调）
  */
 export function cancelAfterReplyBackgroundTasks() {
+  pendingReply = null;
   afterReplyOpSeq += 1;
   if (afterReplyDebounceTimer !== null) {
     clearTimeout(afterReplyDebounceTimer);
@@ -106,7 +137,7 @@ export function cancelAfterReplyBackgroundTasks() {
  */
 function triggerLiveStateReconcileAsync() {
   const ctx = getHostContext();
-  if (!ctx) return;
+  if (!ctx || !getConfig(() => ctx).memoryConfig?.enabled) return;
   void (async () => {
     try {
       const space = await getOrLoadCurrentMemorySpace(ctx);
@@ -139,7 +170,8 @@ export function scheduleAfterReplyDualFrequencyTasks() {
 
   cancelAfterReplyBackgroundTasks();
   const myOpSeq = afterReplyOpSeq;
-  const scheduledSession = getSessionIdentity(ctx);
+  const scheduledSpace = backgroundSpaceId(ctx);
+  if (!scheduledSpace) return;
   const debounceMs = Math.max(2000, Math.min(15000, Number(cfg.memoryConfig?.afterReplyDebounceMs ?? 3500)));
 
   afterReplyDebounceTimer = setTimeout(() => {
@@ -147,8 +179,7 @@ export function scheduleAfterReplyDualFrequencyTasks() {
     if (myOpSeq !== afterReplyOpSeq) return;
     const liveCtx = getHostContext();
     if (!liveCtx) return;
-    const liveSession = getSessionIdentity(liveCtx);
-    if (liveSession.chatId !== scheduledSession.chatId) return;
+    if (backgroundSpaceId(liveCtx) !== scheduledSpace) return;
 
     const controller = new AbortController();
     afterReplyAbortController = controller;
@@ -158,7 +189,9 @@ export function scheduleAfterReplyDualFrequencyTasks() {
         const liveCfg = getConfig(() => liveCtx);
         if (!liveCfg.enabled || !liveCfg.memoryConfig?.enabled) return;
         const space = await getOrLoadCurrentMemorySpace(liveCtx);
-        if (!space?.spaceId || myOpSeq !== afterReplyOpSeq || controller.signal.aborted) return;
+        if (space?.spaceId !== scheduledSpace || space.bindingStatus !== 'bound' ||
+            backgroundSpaceId(getHostContext()) !== scheduledSpace ||
+            myOpSeq !== afterReplyOpSeq || controller.signal.aborted) return;
 
         const disabledIds = new Set(
           (space.entities || [])
@@ -1754,6 +1787,10 @@ function resolveStrategyForTurn(
 export function bindFlowLifecycleHandlers() {
   if (!internalSubsBound) {
     const unsubCfg = subscribeConfig((cfg, meta) => {
+      if (!cfg.enabled || !cfg.memoryConfig?.enabled || meta.revokedProviders.length ||
+          meta.failoverDisabled || meta.backupProvidersRemoved.length || meta.dataSourcesChanged) {
+        cancelAfterReplyBackgroundTasks();
+      }
       if (!cfg.enabled) {
         invalidateAllInFlightAndClearKey('extension_disabled', { clearPreview: false });
         return;
@@ -1856,6 +1893,7 @@ export function bindFlowLifecycleHandlers() {
     };
 
     const onGenerationEnded = (/** @type {any} */ endedChatLength) => {
+      handleCompletedReply(endedChatLength);
       // P1-09 (E13) & v1.6.1 §2.2 (T24)：宿主的 GENERATION_ENDED 传入聊天消息数。
       // 同时覆盖直注块与仅扫描键兜底清理，且核验会话归属与消息数，防止迟到旧事件误清新一轮待消费提示！
       if (!activeInjection) {
@@ -1878,7 +1916,6 @@ export function bindFlowLifecycleHandlers() {
         }
       }
       releaseConsumedPromptKey('generation_ended');
-      scheduleAfterReplyDualFrequencyTasks();
     };
 
     const onGenerationStopped = () => {
@@ -2103,6 +2140,16 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
       });
     }
     return;
+  }
+
+  const memory = configSnapshot.memoryConfig;
+  if (memory?.enabled && (memory.liveStateTriggerMode === 'after_reply' ||
+      memory.autoMemoryTriggerMode === 'after_reply')) {
+    const spaceId = backgroundSpaceId(ctx);
+    const tail = getVisibleChatFloors(ctx).at(-1);
+    if (spaceId && tail) {
+      pendingReply = { spaceId, floor: tail.floor, textHash: tail.textHash, seq: mySeq };
+    }
   }
 
   if (turnCheck.normalizedType === 'normal') {
@@ -3087,7 +3134,7 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
         checkLiveBindingsBeforeAuxSend,
       );
 
-      const strategyResult = await strategy.retrieve(
+      let strategyResult = await strategy.retrieve(
         turnCheck.retrievalContext,
         entries,
         Object.freeze({
@@ -3107,8 +3154,12 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
       );
 
       // 网络返回后立即检查任务是否已被切聊/停止/禁用/编辑/世界书更新/路由变更/超时废止
-      if (settled || !isExecutionGuardValid(guard)) {
-        return;
+      if (settled) return;
+      if (!isExecutionGuardValid(guard)) {
+        // 仅路由发生变化时复用失败提示，绝不接纳旧响应或向新会话发送通知。
+        if (!guard.pinnedFollowMainRouteSig ||
+            !isExecutionGuardValid({ ...guard, pinnedFollowMainRouteSig: '' })) return;
+        strategyResult = { status: 'error', reason: 'follow_main_route_changed' };
       }
 
       const diag = strategyResult.diagnostics ?? lastDiagnostics;
@@ -3270,7 +3321,8 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
     const built =
       resolvedStatus === 'empty' &&
       liveConstantEntries.length === 0 &&
-      recentMemoryEntries.length === 0
+      recentMemoryEntries.length === 0 &&
+      !liveStateBlock?.text
         ? {
             status: /** @type {'empty'} */ ('empty'),
             prompt: '',
