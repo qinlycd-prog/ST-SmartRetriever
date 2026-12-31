@@ -158,7 +158,7 @@ export async function loadLiveStateForSpace(spaceId, ctx = getHostContext(), opt
     return loaded;
   }
 
-  if (opts.anchorPayload && typeof opts.anchorPayload === 'object') {
+  if (opts.anchorPayload?.srStateAnchor === 1 && opts.anchorPayload.spaceId === cleanId) {
     const restored = restoreLiveStateRecordFromAnchorPayload(cleanId, opts.anchorPayload);
     await persistLiveStateRecord(restored, ctx);
     return restored;
@@ -183,10 +183,16 @@ export async function persistLiveStateRecord(rec, ctx = getHostContext()) {
   rec.updatedAt = new Date().toISOString();
   liveStateRuntimeCache.set(rec.spaceId, rec);
   const accountHandle = getHostAccountHandle(ctx);
-  await saveMemoryRecord(`${LIVE_STATE_RECORD_PREFIX}${rec.spaceId}`, rec, {
-    accountHandle,
-    bumpVersion: false,
-  });
+  try {
+    await saveMemoryRecord(`${LIVE_STATE_RECORD_PREFIX}${rec.spaceId}`, rec, {
+      accountHandle,
+      bumpVersion: false,
+    });
+  } catch (error) {
+    // 修改使用共享记录。失败时让下次读取回到最后一份持久快照。
+    if (liveStateRuntimeCache.get(rec.spaceId) === rec) liveStateRuntimeCache.delete(rec.spaceId);
+    throw error;
+  }
   notifyLiveStateChanged();
 }
 
@@ -223,7 +229,7 @@ export function resolveMultiHopFactValue(rec, targetId, attr, opts = {}) {
         ev &&
         ev.targetId === targetId &&
         ev.attr === attr &&
-        !ev.sourceInvalidated &&
+        !ev.sourceInvalidated && !ev.needsReverify &&
         Number(ev.floor) <= maxFloor,
     )
     .sort((a, b) => Number(a.floor) - Number(b.floor) || Number(a.seq || 0) - Number(b.seq || 0));
@@ -300,17 +306,16 @@ export function recomputeLiveStateEffectiveView(rec, opts = {}) {
       disabledEntityIds: opts.disabledEntityIds,
     });
     const ov = overrides[itemId] && typeof overrides[itemId] === 'object' ? overrides[itemId] : null;
-    const effectiveHolder = itemDisabled
-      ? '未知'
-      : hop.hasEvent
-        ? hop.value
-        : String(item.holder || '未知');
+    // 手改保留在 overrides，但不能越过停用或待重核标记。
     const holderDisabled = itemDisabled || hop.disabled;
+    const effectiveHolder = holderDisabled || hop.needsReverify
+      ? '未知'
+      : String(ov?.holder || (hop.hasEvent ? hop.value : item.holder) || '未知');
     nextItems.push({
       ...item,
       itemId,
       name: ov?.name ? String(ov.name) : String(item.name || ''),
-      holder: ov?.holder ? String(ov.holder) : effectiveHolder,
+      holder: effectiveHolder,
       status: ov?.status ? String(ov.status) : String(item.status || ''),
       lastChangedFloor: hop.hasEvent ? hop.floor : Number(item.lastChangedFloor || state.checkedFloor || 0),
       userDisabled: holderDisabled,
@@ -583,13 +588,13 @@ export async function updateLiveStateForTurn(getContextFn, spaceId, opts = {}) {
   const compactPrevState = {
     timeAndPlace: rec.currentState.timeAndPlace,
     protagonist: rec.currentState.protagonist,
-    keyItems: (rec.currentState.keyItems || []).map((it) => ({
+    keyItems: (rec.currentState.keyItems || []).filter((it) => !it.userDisabled && !it.needsReverify).map((it) => ({
       itemId: it.itemId,
       name: it.name,
       holder: it.holder,
       status: it.status,
     })),
-    activeQuests: (rec.currentState.activeQuests || []).map((q) => ({
+    activeQuests: (rec.currentState.activeQuests || []).filter((q) => !q.userDisabled).map((q) => ({
       entityId: q.entityId,
       title: q.title,
       deadline: q.deadline,
@@ -837,7 +842,7 @@ export function serializeLiveStateAnchorPayload(rec) {
  */
 export function restoreLiveStateRecordFromAnchorPayload(spaceId, anchorPayload) {
   const rec = createEmptyLiveStateRecord(spaceId);
-  if (!anchorPayload || typeof anchorPayload !== 'object') return rec;
+  if (anchorPayload?.srStateAnchor !== 1 || anchorPayload.spaceId !== spaceId) return rec;
   rec.checkedFloor = Number(anchorPayload.checkedFloor || 0);
   rec.lastReplyFingerprint = String(anchorPayload.lastReplyFingerprint || '');
   rec.disabledFactIds = Array.isArray(anchorPayload.disabledFactIds)
@@ -896,7 +901,7 @@ export function formatLiveStateForPrompt(rec, opts = {}) {
   }
 
   const visibleItems = (Array.isArray(st.keyItems) ? st.keyItems : []).filter(
-    (it) => it && it.name && !it.userDisabled && it.holder !== '未知',
+    (it) => it && it.name && !it.userDisabled && !it.needsReverify && it.holder !== '未知',
   );
   if (visibleItems.length > 0) {
     const itemStr = visibleItems

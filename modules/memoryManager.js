@@ -2786,7 +2786,7 @@ export async function loadActiveMemoryForRetrieval(ctx, config, options = {}) {
           ? probe.data
           : await readHostLorebook(space.bookName);
       const anchorPayload = extractStateAnchorPayloadFromBook(bookData);
-      if (anchorPayload) {
+      if (anchorPayload && anchorPayload.spaceId === space.spaceId && space.bindingStatus === 'bound') {
         const restored = restoreLiveStateRecordFromAnchorPayload(space.spaceId, anchorPayload);
         await saveLiveStateForSpace(restored, ctx);
       }
