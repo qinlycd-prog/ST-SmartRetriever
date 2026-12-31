@@ -1,7 +1,7 @@
 <div id="st_smart_retriever_settings" class="st-sr-root">
   <div class="inline-drawer">
     <div class="inline-drawer-toggle inline-drawer-header">
-      <b>ST-SmartRetriever 智能设定检索 (v2.0.0)</b>
+      <b>ST-SmartRetriever 智能设定检索 (v2.0.1)</b>
       <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
     </div>
 
@@ -11,7 +11,7 @@
         <div class="st-sr-entry-head">
           <div class="st-sr-entry-brand">
             <span class="st-sr-entry-title">ST-SmartRetriever</span>
-            <span id="st_sr_drawer_version_badge" class="st-sr-badge st-sr-badge-accent">v2.0.0</span>
+            <span id="st_sr_drawer_version_badge" class="st-sr-badge st-sr-badge-accent">v2.0.1</span>
           </div>
           <label class="checkbox_label st-sr-entry-switch" for="st_sr_enabled" title="启用/暂停 ST-SmartRetriever 生成前检索">
             <input id="st_sr_enabled" type="checkbox" />
@@ -78,7 +78,7 @@
           </svg>
         </button>
         <span class="st-sr-ws-brand-title">ST-SmartRetriever</span>
-        <span id="st_sr_ws_version_badge" class="st-sr-badge st-sr-badge-accent">v2.0.0</span>
+        <span id="st_sr_ws_version_badge" class="st-sr-badge st-sr-badge-accent">v2.0.1</span>
       </div>
 
       <div class="st-sr-ws-topbar-right">
@@ -360,12 +360,33 @@
               <button id="st_sr_keep_legacy_global_btn" type="button" class="menu_button st-sr-chip">确认保持全局</button>
             </div>
 
+            <div class="st-sr-field">
+              <div class="st-sr-debug-subtitle">绑定范围（主题自适应三档分段）</div>
+              <div id="st_sr_wb_scope_seg" class="st-sr-scope-seg" role="tablist" aria-label="世界书绑定范围">
+                <button id="st_sr_wb_scope_char" type="button" class="st-sr-scope-seg-btn is-active" role="tab" aria-selected="true" data-wb-scope="character">指定角色卡</button>
+                <button id="st_sr_wb_scope_chat" type="button" class="st-sr-scope-seg-btn" role="tab" aria-selected="false" data-wb-scope="chat">当前聊天</button>
+                <button id="st_sr_wb_scope_global" type="button" class="st-sr-scope-seg-btn" role="tab" aria-selected="false" data-wb-scope="global">全局生效</button>
+              </div>
+              <div id="st_sr_wb_char_picker" class="st-sr-char-picker">
+                <div class="st-sr-char-picker-bar">
+                  <input id="st_sr_wb_char_search" type="search" class="text_pole st-sr-char-search" placeholder="搜索角色卡名称..." autocomplete="off" />
+                  <button id="st_sr_wb_char_clear_btn" type="button" class="menu_button st-sr-chip">清空</button>
+                </div>
+                <div id="st_sr_wb_char_list" class="st-sr-char-check-list" role="group" aria-label="世界书指定角色卡多选列表"></div>
+              </div>
+            </div>
+
             <div id="st_sr_char_lorebook_group" class="st-sr-book-group">
-              <div id="st_sr_char_lorebook_heading" class="st-sr-debug-subtitle">当前角色专属外挂书</div>
+              <div id="st_sr_char_lorebook_heading" class="st-sr-debug-subtitle">指定角色卡专属外挂书</div>
               <div id="st_sr_char_lorebook_list" class="st-sr-book-list" role="group" aria-label="当前角色专属外挂世界书列表"></div>
             </div>
 
-            <div class="st-sr-book-group">
+            <div id="st_sr_chat_lorebook_group" class="st-sr-book-group" hidden>
+              <div id="st_sr_chat_lorebook_heading" class="st-sr-debug-subtitle">当前聊天专属外挂书</div>
+              <div id="st_sr_chat_lorebook_list" class="st-sr-book-list" role="group" aria-label="当前聊天专属外挂世界书列表"></div>
+            </div>
+
+            <div id="st_sr_global_lorebook_group" class="st-sr-book-group">
               <div id="st_sr_global_lorebook_heading" class="st-sr-debug-subtitle">全局通用外挂书</div>
               <div id="st_sr_lorebook_list" class="st-sr-book-list" role="group" aria-label="外挂检索世界书多选列表"></div>
             </div>
@@ -392,11 +413,23 @@
 
             <div class="st-sr-field">
               <label for="st_sr_md_import_scope">新导入 / 粘贴文档绑定范围（默认当前角色，防跨角色串戏）</label>
-              <select id="st_sr_md_import_scope" class="text_pole">
+              <select id="st_sr_md_import_scope" class="text_pole st-sr-sr-only" hidden>
                 <option value="character">当前角色（仅当前激活角色生效，推荐）</option>
                 <option value="chat">当前聊天（仅当前会话生效）</option>
                 <option value="global">全局（所有角色与会话生效）</option>
               </select>
+              <div id="st_sr_md_import_scope_seg" class="st-sr-scope-seg" role="tablist" aria-label="新导入文档绑定范围">
+                <button id="st_sr_md_import_scope_char" type="button" class="st-sr-scope-seg-btn is-active" role="tab" aria-selected="true" data-md-scope="character">指定角色卡</button>
+                <button id="st_sr_md_import_scope_chat" type="button" class="st-sr-scope-seg-btn" role="tab" aria-selected="false" data-md-scope="chat">当前聊天</button>
+                <button id="st_sr_md_import_scope_global" type="button" class="st-sr-scope-seg-btn" role="tab" aria-selected="false" data-md-scope="global">全局生效</button>
+              </div>
+              <div id="st_sr_md_import_char_picker" class="st-sr-char-picker">
+                <div class="st-sr-char-picker-bar">
+                  <input id="st_sr_md_import_char_search" type="search" class="text_pole st-sr-char-search" placeholder="搜索角色卡名称..." autocomplete="off" />
+                  <button id="st_sr_md_import_char_clear_btn" type="button" class="menu_button st-sr-chip">清空</button>
+                </div>
+                <div id="st_sr_md_import_char_list" class="st-sr-char-check-list" role="group" aria-label="新导入文档指定角色卡多选列表"></div>
+              </div>
               <div id="st_sr_md_scope_context_hint" class="st-sr-hint" aria-live="polite"></div>
             </div>
 
@@ -457,12 +490,24 @@
                 </div>
                 <div class="st-sr-field">
                   <label for="st_sr_md_edit_scope">作用域绑定</label>
-                  <select id="st_sr_md_edit_scope" class="text_pole">
+                  <select id="st_sr_md_edit_scope" class="text_pole st-sr-sr-only" hidden>
                     <option value="character">当前角色</option>
                     <option value="chat">当前聊天</option>
                     <option value="global">全局</option>
                   </select>
+                  <div id="st_sr_md_edit_scope_seg" class="st-sr-scope-seg" role="tablist" aria-label="编辑文档绑定范围">
+                    <button id="st_sr_md_edit_scope_char" type="button" class="st-sr-scope-seg-btn is-active" role="tab" aria-selected="true" data-md-edit-scope="character">指定角色卡</button>
+                    <button id="st_sr_md_edit_scope_chat" type="button" class="st-sr-scope-seg-btn" role="tab" aria-selected="false" data-md-edit-scope="chat">当前聊天</button>
+                    <button id="st_sr_md_edit_scope_global" type="button" class="st-sr-scope-seg-btn" role="tab" aria-selected="false" data-md-edit-scope="global">全局生效</button>
+                  </div>
                 </div>
+              </div>
+              <div id="st_sr_md_edit_char_picker" class="st-sr-char-picker" hidden>
+                <div class="st-sr-char-picker-bar">
+                  <input id="st_sr_md_edit_char_search" type="search" class="text_pole st-sr-char-search" placeholder="搜索角色卡名称..." autocomplete="off" />
+                  <button id="st_sr_md_edit_char_clear_btn" type="button" class="menu_button st-sr-chip">清空</button>
+                </div>
+                <div id="st_sr_md_edit_char_list" class="st-sr-char-check-list" role="group" aria-label="编辑文档指定角色卡多选列表"></div>
               </div>
               <div id="st_sr_md_edit_scope_hint" class="st-sr-hint"></div>
               <div class="st-sr-field">
@@ -524,7 +569,7 @@
                 </div>
               </div>
 
-              <!-- 二级子 Tab：手动提炼 | 已落盘卡片 (N) | 实时状态 & 自动 -->
+              <!-- 二级子 Tab：手动提炼 | 已落盘 (N) | 实时 & 自动 -->
               <div id="st_sr_mem_subtabs" class="st-sr-ws-subtabs" role="tablist" aria-label="前尘记忆子视图">
                 <button
                   id="st_sr_mem_subtab_extract"
@@ -544,7 +589,7 @@
                   aria-selected="false"
                   data-mem-subtab="cards"
                 >
-                  已落盘卡片 (0)
+                  已落盘 (0)
                 </button>
                 <button
                   id="st_sr_mem_subtab_livestate"
@@ -554,7 +599,7 @@
                   aria-selected="false"
                   data-mem-subtab="livestate"
                 >
-                  实时状态 & 自动
+                  实时 & 自动
                 </button>
               </div>
 
@@ -743,6 +788,10 @@
             <label class="checkbox_label st-sr-check-row" for="st_sr_show_error_toast">
               <input id="st_sr_show_error_toast" type="checkbox" />
               <span>检索失败时弹出 Toast 提示（正常成功与缓存复用绝不打扰）</span>
+            </label>
+            <label class="checkbox_label st-sr-check-row" for="st_sr_show_live_status_toast">
+              <input id="st_sr_show_live_status_toast" type="checkbox" checked />
+              <span>显示顶部实时进度浮条（实时播报状态更新、记忆整理与检索进度，非阻断不挡点击）</span>
             </label>
           </section>
 
@@ -1257,4 +1306,11 @@
       <button type="button" class="sr-sit-update" disabled>手动更新</button>
     </footer>
   </dialog>
+</div>
+
+<!-- 聊天顶部非阻断实时进度与结果浮条（挂载到 body 顶层，默认 pointer-events: none 不挡点击） -->
+<div id="st_sr_top_status_toast" class="st-sr-top-toast" role="status" aria-live="polite" data-phase="clear" hidden>
+  <span id="st_sr_top_status_spinner" class="st-sr-top-toast-spinner" aria-hidden="true"></span>
+  <span id="st_sr_top_status_text" class="st-sr-top-toast-text"></span>
+  <span id="st_sr_top_status_close" class="st-sr-top-toast-close" aria-hidden="true">×</span>
 </div>

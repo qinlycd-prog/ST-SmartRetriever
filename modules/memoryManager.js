@@ -10,7 +10,9 @@
  */
 
 import {
+  getActiveProfile,
   getConfig,
+  hasValidAuxiliaryCredentials,
   hashStringFNV1a,
   registerKnownMemorySpaceBook,
   resolveEffectiveWorldbooks,
@@ -228,6 +230,44 @@ const runtimeKnownMemoryBooks = new Set();
 
 /** @type {Set<(spaceId: string) => void>} */
 const memoryStateListeners = new Set();
+
+/**
+ * @typedef {Object} MemoryConsolidationLifecycleEvent
+ * @property {'start' | 'success' | 'skipped' | 'error'} phase
+ * @property {string} triggerSource
+ * @property {string} reason
+ * @property {[number, number]} [targetRange]
+ * @property {number} elapsedMs
+ * @property {any} [diagnostics]
+ */
+
+/** @type {Set<(ev: MemoryConsolidationLifecycleEvent) => void>} */
+const memoryConsolidationObservers = new Set();
+
+/**
+ * 注册低频前尘记忆整理生命周期观测器（供脱敏时序日志与顶部非阻断进度浮条订阅 v2.0.1 §1.2.2 & §2.3）
+ * @param {(ev: MemoryConsolidationLifecycleEvent) => void} observer
+ * @returns {() => void}
+ */
+export function registerMemoryConsolidationObserver(observer) {
+  if (typeof observer === 'function') {
+    memoryConsolidationObservers.add(observer);
+  }
+  return () => memoryConsolidationObservers.delete(observer);
+}
+
+/**
+ * @param {MemoryConsolidationLifecycleEvent} ev
+ */
+function emitMemoryConsolidationLifecycle(ev) {
+  for (const fn of memoryConsolidationObservers) {
+    try {
+      fn(ev);
+    } catch {
+      // 隔离单个观测器异常
+    }
+  }
+}
 
 /** @type {() => boolean} */
 let foregroundBusyChecker = () => false;
@@ -3017,11 +3057,20 @@ export async function inspectCurrentMemorySpaceForUI(ctx = getHostContext()) {
  * - after_reply 模式下默认跳过最新 1 轮防 Swipe 浪费；复用 saveHostLorebookSafe、前台优先延后与独立持久化核验
  *
  * @param {() => any} getContextFn
- * @param {{ signal?: AbortSignal; skipNewestTurns?: number }} [options]
+ * @param {{ signal?: AbortSignal; skipNewestTurns?: number; triggerSource?: string; isForegroundBusy?: () => boolean }} [options]
  * @returns {Promise<{ ok: boolean; triggered: boolean; reason: string; targetRange?: [number, number]; status?: string }>}
  */
 export async function maybeRunAutoMemoryConsolidation(getContextFn, options = {}) {
+  const startedAt = performance.now();
+  const triggerSource =
+    typeof options.triggerSource === 'string' && options.triggerSource ? options.triggerSource : 'auto';
   if (typeof options.isForegroundBusy === 'function' && options.isForegroundBusy()) {
+    emitMemoryConsolidationLifecycle({
+      phase: 'skipped',
+      triggerSource,
+      reason: 'deferred_foreground_busy',
+      elapsedMs: 0,
+    });
     return { ok: false, triggered: false, reason: 'deferred_foreground_busy' };
   }
   const ctx = typeof getContextFn === 'function' ? getContextFn() : getHostContext();
@@ -3035,9 +3084,21 @@ export async function maybeRunAutoMemoryConsolidation(getContextFn, options = {}
   const space = await getOrLoadCurrentMemorySpace(ctx);
   if (!space) return { ok: false, triggered: false, reason: 'space_unavailable' };
   if (space.bindingStatus === 'needs_confirm') {
+    emitMemoryConsolidationLifecycle({
+      phase: 'skipped',
+      triggerSource,
+      reason: 'binding_needs_confirm',
+      elapsedMs: performance.now() - startedAt,
+    });
     return { ok: false, triggered: false, reason: 'binding_needs_confirm' };
   }
   if (space.pendingBatch) {
+    emitMemoryConsolidationLifecycle({
+      phase: 'skipped',
+      triggerSource,
+      reason: 'pending_batch_exists',
+      elapsedMs: performance.now() - startedAt,
+    });
     return { ok: false, triggered: false, reason: 'pending_batch_exists' };
   }
 
@@ -3046,6 +3107,12 @@ export async function maybeRunAutoMemoryConsolidation(getContextFn, options = {}
   const eligibleEnd = visibleFloors.length - skipNewest;
   const startFloor = Math.max(1, (space.lastSummarizedFloor || 0) + 1);
   if (eligibleEnd < startFloor) {
+    emitMemoryConsolidationLifecycle({
+      phase: 'skipped',
+      triggerSource,
+      reason: 'no_new_eligible_floors',
+      elapsedMs: performance.now() - startedAt,
+    });
     return { ok: false, triggered: false, reason: 'no_new_eligible_floors' };
   }
 
@@ -3054,6 +3121,12 @@ export async function maybeRunAutoMemoryConsolidation(getContextFn, options = {}
 
   const candidateFloors = visibleFloors.filter((f) => f.floor >= startFloor && f.floor <= eligibleEnd);
   if (candidateFloors.length < everyNTurns) {
+    emitMemoryConsolidationLifecycle({
+      phase: 'skipped',
+      triggerSource,
+      reason: 'below_turn_threshold',
+      elapsedMs: performance.now() - startedAt,
+    });
     return { ok: false, triggered: false, reason: 'below_turn_threshold' };
   }
 
@@ -3062,10 +3135,42 @@ export async function maybeRunAutoMemoryConsolidation(getContextFn, options = {}
     totalChars += Array.from(f.text || '').length;
   }
   if (totalChars < minChars) {
+    emitMemoryConsolidationLifecycle({
+      phase: 'skipped',
+      triggerSource,
+      reason: 'below_char_threshold',
+      elapsedMs: performance.now() - startedAt,
+    });
     return { ok: false, triggered: false, reason: 'below_char_threshold' };
   }
 
+  const credCheck = hasValidAuxiliaryCredentials(cfg, ctx);
+  if (!credCheck.ready) {
+    emitMemoryConsolidationLifecycle({
+      phase: 'skipped',
+      triggerSource,
+      reason: credCheck.reason || 'missing_auxiliary_credentials',
+      elapsedMs: performance.now() - startedAt,
+      diagnostics: { provider: credCheck.provider, model: '' },
+    });
+    return {
+      ok: false,
+      triggered: false,
+      reason: credCheck.reason || 'missing_auxiliary_credentials',
+    };
+  }
+
   const endFloor = candidateFloors[candidateFloors.length - 1].floor;
+  const activeProf = getActiveProfile(cfg, space.accountScopeKey);
+  emitMemoryConsolidationLifecycle({
+    phase: 'start',
+    triggerSource,
+    reason: `automem_start (${startFloor}-${endFloor})`,
+    targetRange: [startFloor, endFloor],
+    elapsedMs: 0,
+    diagnostics: { provider: activeProf.provider, model: activeProf.model || 'auto' },
+  });
+
   const extRes = await extractManualSummaryProposal(getContextFn, {
     startFloor,
     endFloor,
@@ -3073,10 +3178,19 @@ export async function maybeRunAutoMemoryConsolidation(getContextFn, options = {}
     signal: options.signal,
   });
   if (!extRes.ok || !extRes.proposal) {
+    const reason = extRes.reason || 'auto_extract_failed';
+    emitMemoryConsolidationLifecycle({
+      phase: 'error',
+      triggerSource,
+      reason,
+      targetRange: [startFloor, endFloor],
+      elapsedMs: performance.now() - startedAt,
+      diagnostics: { provider: activeProf.provider, model: activeProf.model || 'auto' },
+    });
     return {
       ok: false,
       triggered: true,
-      reason: extRes.reason || 'auto_extract_failed',
+      reason,
       targetRange: [startFloor, endFloor],
     };
   }
@@ -3093,10 +3207,20 @@ export async function maybeRunAutoMemoryConsolidation(getContextFn, options = {}
     entitySelections,
   });
 
+  const finalReason = commitRes.reason || (commitRes.ok ? 'auto_consolidated' : 'auto_commit_failed');
+  emitMemoryConsolidationLifecycle({
+    phase: commitRes.ok ? 'success' : 'error',
+    triggerSource,
+    reason: finalReason,
+    targetRange: [startFloor, endFloor],
+    elapsedMs: performance.now() - startedAt,
+    diagnostics: { provider: activeProf.provider, model: activeProf.model || 'auto' },
+  });
+
   return {
     ok: commitRes.ok,
     triggered: true,
-    reason: commitRes.reason || (commitRes.ok ? 'auto_consolidated' : 'auto_commit_failed'),
+    reason: finalReason,
     status: commitRes.status,
     targetRange: [startFloor, endFloor],
   };

@@ -457,11 +457,16 @@ export function isMarkdownDocActiveInScope(docMeta, scopeCtx, accountScope) {
   }
   if (scope === 'character') {
     const currentChar = typeof scopeCtx?.charScopeKey === 'string' ? scopeCtx.charScopeKey.trim() : '';
-    const targetChar = typeof docMeta.charScopeKey === 'string' ? docMeta.charScopeKey.trim() : '';
-    if (!currentChar || !targetChar) {
+    if (!currentChar) {
       return false;
     }
-    return currentChar === targetChar;
+    if (Array.isArray(docMeta.charScopeKeys) && docMeta.charScopeKeys.length > 0) {
+      if (docMeta.charScopeKeys.some((/** @type {any} */ k) => typeof k === 'string' && k.trim() === currentChar)) {
+        return true;
+      }
+    }
+    const targetChar = typeof docMeta.charScopeKey === 'string' ? docMeta.charScopeKey.trim() : '';
+    return Boolean(targetChar && currentChar === targetChar);
   }
   if (scope === 'chat') {
     const currentChar = typeof scopeCtx?.charScopeKey === 'string' ? scopeCtx.charScopeKey.trim() : '';
@@ -508,12 +513,13 @@ function reconstructMarkdownFromChunks(chunks) {
  *   requestedScope?: string;
  *   explicitChatScopeKey?: string;
  *   explicitCharScopeKey?: string;
+ *   explicitCharScopeKeys?: string[];
  *   existingMeta?: Record<string, any> | null;
  *   rebindToCurrent?: boolean;
  * }} params
  * @param {ReturnType<typeof getActiveDocumentScopeContext>} activeScopeCtx
  * @returns {(
- *   | { ok: true; scope: 'chat' | 'character' | 'global'; chatScopeKey: string; charScopeKey: string }
+ *   | { ok: true; scope: 'chat' | 'character' | 'global'; chatScopeKey: string; charScopeKey: string; charScopeKeys: string[] }
  *   | { ok: false; reason: string; userMessage: string }
  * )}
  */
@@ -551,15 +557,33 @@ function resolveDocScopeBinding(params, activeScopeCtx) {
   }
 
   if (scope === 'global') {
-    return { ok: true, scope: 'global', chatScopeKey: '', charScopeKey: '' };
+    return { ok: true, scope: 'global', chatScopeKey: '', charScopeKey: '', charScopeKeys: [] };
   }
 
   if (scope === 'character') {
-    let charKey =
+    /** @type {string[]} */
+    const charKeys = [];
+    const seen = new Set();
+    const addKey = (/** @type {any} */ k) => {
+      const clean = typeof k === 'string' ? k.trim() : '';
+      if (clean && !seen.has(clean)) {
+        seen.add(clean);
+        charKeys.push(clean);
+      }
+    };
+    if (Array.isArray(params.explicitCharScopeKeys)) {
+      for (const k of params.explicitCharScopeKeys) addKey(k);
+    }
+    const explicitSingle =
       typeof params.explicitCharScopeKey === 'string' ? params.explicitCharScopeKey.trim() : '';
-    if (!charKey && !rebindToCurrent && existing?.scope === 'character') {
-      charKey = typeof existing.charScopeKey === 'string' ? existing.charScopeKey.trim() : '';
-      if (!charKey) {
+    if (explicitSingle) addKey(explicitSingle);
+
+    if (charKeys.length === 0 && !rebindToCurrent && existing?.scope === 'character') {
+      if (Array.isArray(existing.charScopeKeys)) {
+        for (const k of existing.charScopeKeys) addKey(k);
+      }
+      addKey(existing.charScopeKey);
+      if (charKeys.length === 0) {
         return {
           ok: false,
           reason: 'doc_needs_rebind',
@@ -567,17 +591,23 @@ function resolveDocScopeBinding(params, activeScopeCtx) {
         };
       }
     }
-    if (!charKey && (!existing || rebindToCurrent || reqRaw === 'character')) {
-      charKey = activeScopeCtx.charScopeKey;
+    if (charKeys.length === 0 && (!existing || rebindToCurrent || reqRaw === 'character')) {
+      addKey(activeScopeCtx.charScopeKey);
     }
-    if (!charKey) {
+    if (charKeys.length === 0) {
       return {
         ok: false,
         reason: 'scope_identity_unavailable',
-        userMessage: '当前未检测到激活角色，无法绑定到“当前角色”，请改选“全局”。',
+        userMessage: '当前未检测到激活角色，请勾选至少 1 张角色卡或改选“全局”。',
       };
     }
-    return { ok: true, scope: 'character', chatScopeKey: '', charScopeKey: charKey };
+    return {
+      ok: true,
+      scope: 'character',
+      chatScopeKey: '',
+      charScopeKey: charKeys[0],
+      charScopeKeys: charKeys,
+    };
   }
 
   // scope === 'chat'：必须同时记录 charScopeKey 与 chatScopeKey
@@ -616,7 +646,13 @@ function resolveDocScopeBinding(params, activeScopeCtx) {
       userMessage: '当前未检测到完整的角色与聊天身份，无法绑定到“当前聊天”，请先进入角色单聊或改选“全局”。',
     };
   }
-  return { ok: true, scope: 'chat', chatScopeKey: chatKey, charScopeKey: charKey };
+  return {
+    ok: true,
+    scope: 'chat',
+    chatScopeKey: chatKey,
+    charScopeKey: charKey,
+    charScopeKeys: [charKey],
+  };
 }
 
 /**
@@ -639,6 +675,7 @@ function generateSafeDocId() {
  *   scope: 'chat' | 'character' | 'global';
  *   chatScopeKey: string;
  *   charScopeKey: string;
+ *   charScopeKeys?: string[];
  *   accountScopeKey?: string;
  * }} params
  */
@@ -685,6 +722,16 @@ function prepareMarkdownDocPayload(params) {
     chatScopeKey: params.scope === 'chat' ? params.chatScopeKey : '',
     charScopeKey:
       params.scope === 'chat' || params.scope === 'character' ? params.charScopeKey : '',
+    charScopeKeys:
+      params.scope === 'character'
+        ? Array.isArray(params.charScopeKeys) && params.charScopeKeys.length > 0
+          ? [...params.charScopeKeys]
+          : params.charScopeKey
+            ? [params.charScopeKey]
+            : []
+        : params.scope === 'chat' && params.charScopeKey
+          ? [params.charScopeKey]
+          : [],
     accountScopeKey: typeof params.accountScopeKey === 'string' ? params.accountScopeKey.trim() : '',
     needsRebind: false,
   };
@@ -765,6 +812,7 @@ export async function importAndPersistMarkdownDoc(input, getContextFn) {
         requestedScope: input.scope,
         explicitChatScopeKey: input.chatScopeKey,
         explicitCharScopeKey: input.charScopeKey,
+        explicitCharScopeKeys: input.charScopeKeys,
         existingMeta: existingMeta || null,
       },
       activeScopeCtx,
@@ -789,6 +837,7 @@ export async function importAndPersistMarkdownDoc(input, getContextFn) {
       scope: scopeBinding.scope,
       chatScopeKey: scopeBinding.chatScopeKey,
       charScopeKey: scopeBinding.charScopeKey,
+      charScopeKeys: scopeBinding.charScopeKeys,
       accountScopeKey: accountScope.handle,
     });
     if (!prepared) {
@@ -1037,6 +1086,7 @@ export async function updatePersistedMarkdownDoc(docId, updates, getContextFn) {
         requestedScope: updates?.scope,
         explicitChatScopeKey: updates?.chatScopeKey,
         explicitCharScopeKey: updates?.charScopeKey,
+        explicitCharScopeKeys: updates?.charScopeKeys,
         existingMeta,
         rebindToCurrent: isExplicitRebind,
       },
@@ -1059,6 +1109,7 @@ export async function updatePersistedMarkdownDoc(docId, updates, getContextFn) {
         scope: scopeBinding.scope,
         chatScopeKey: scopeBinding.chatScopeKey,
         charScopeKey: scopeBinding.charScopeKey,
+        charScopeKeys: scopeBinding.charScopeKeys,
         accountScopeKey: nextAccountKey,
       });
       if (!prepared) {
@@ -1110,6 +1161,7 @@ export async function updatePersistedMarkdownDoc(docId, updates, getContextFn) {
       scope: scopeBinding.scope,
       chatScopeKey: scopeBinding.chatScopeKey,
       charScopeKey: scopeBinding.charScopeKey,
+      charScopeKeys: scopeBinding.charScopeKeys,
       accountScopeKey: nextAccountKey,
       needsRebind: false,
       updatedAt: new Date().toISOString(),
@@ -1158,7 +1210,7 @@ export function setMarkdownDocEnabled(docId, enabled, getContextFn) {
  * @param {string} docId
  * @param {'chat' | 'character' | 'global'} scope
  * @param {() => any} getContextFn
- * @param {{ rebindToCurrent?: boolean; chatScopeKey?: string; charScopeKey?: string }} [opts]
+ * @param {{ rebindToCurrent?: boolean; chatScopeKey?: string; charScopeKey?: string; charScopeKeys?: string[] }} [opts]
  * @returns {Promise<{ ok: true; meta: Record<string, any> } | { ok: false; reason: string; userMessage: string }>}
  */
 export function setMarkdownDocScope(docId, scope, getContextFn, opts = {}) {
@@ -1169,6 +1221,7 @@ export function setMarkdownDocScope(docId, scope, getContextFn, opts = {}) {
       rebindToCurrent: opts.rebindToCurrent !== false,
       chatScopeKey: opts.chatScopeKey,
       charScopeKey: opts.charScopeKey,
+      charScopeKeys: opts.charScopeKeys,
     },
     getContextFn,
   );
@@ -1851,6 +1904,7 @@ export async function loadCandidateEntries(config, turnMeta, options) {
   const resolvedBooks = resolveEffectiveWorldbooks(config, {
     accountScopeKey: accountScope.handle,
     charScopeKey: activeScopeCtx.charScopeKey,
+    chatScopeKey: activeScopeCtx.chatScopeKey,
     isGroup: activeScopeCtx.isGroup,
   });
   const selectedBooks = resolvedBooks.effectiveBooks.filter(

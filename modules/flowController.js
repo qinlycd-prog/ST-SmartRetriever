@@ -41,6 +41,7 @@ import {
   inspectAndExtractTurn,
   inspectHostWorldbookBindingsSync,
   isExtensionDisabledInHost,
+  isHiddenOrSystemMessage,
   resolveFollowMainConnection,
   verifyLiveTurnStillCurrent,
 } from './hostAdapter.js';
@@ -69,14 +70,107 @@ import {
   handleLiveChatMutationForMemory,
   maybeRunAutoMemoryConsolidation,
   registerForegroundBusyChecker,
+  registerMemoryConsolidationObserver,
 } from './memoryManager.js';
 import {
   reconcileLiveStateWithVisibleFloors,
+  registerLiveStateObserver,
   updateLiveStateForTurn,
 } from './liveStateManager.js';
 
 let inFlightForegroundCount = 0;
 registerForegroundBusyChecker(() => inFlightForegroundCount > 0);
+
+/**
+ * @typedef {Object} LiveStatusToastState
+ * @property {boolean} visible
+ * @property {'livestate' | 'memory' | 'retrieval'} kind
+ * @property {'running' | 'success' | 'error' | 'clear'} phase
+ * @property {string} text
+ * @property {string} reason
+ * @property {number} timestamp
+ */
+
+/** @type {LiveStatusToastState} */
+let currentLiveStatusToastState = Object.freeze({
+  visible: false,
+  kind: 'retrieval',
+  phase: 'clear',
+  text: '',
+  reason: '',
+  timestamp: 0,
+});
+
+/** @type {Set<(state: LiveStatusToastState) => void>} */
+const liveStatusToastListeners = new Set();
+
+/**
+ * 订阅聊天顶部非阻断实时进度与结果浮条状态 (v2.0.1 §2.3 & H05)
+ * @param {(state: LiveStatusToastState) => void} listener
+ * @returns {() => void}
+ */
+export function subscribeLiveStatusToast(listener) {
+  if (typeof listener === 'function') {
+    liveStatusToastListeners.add(listener);
+  }
+  return () => liveStatusToastListeners.delete(listener);
+}
+
+/**
+ * 获取当前顶部实时浮条状态快照
+ * @returns {LiveStatusToastState}
+ */
+export function getLiveStatusToastState() {
+  return currentLiveStatusToastState;
+}
+
+/**
+ * 触发聊天顶部非阻断实时进度/结果浮条播报（自动校验 showLiveStatusToast 开关并严格脱敏）
+ * @param {{
+ *   kind: 'livestate' | 'memory' | 'retrieval';
+ *   phase: 'running' | 'success' | 'error' | 'clear';
+ *   text?: string;
+ *   reason?: string;
+ * }} payload
+ */
+export function emitLiveStatusToast(payload) {
+  const cfg = getConfig(getHostContext);
+  if (cfg?.ui?.showLiveStatusToast === false || payload.phase === 'clear') {
+    currentLiveStatusToastState = Object.freeze({
+      visible: false,
+      kind: payload.kind || 'retrieval',
+      phase: 'clear',
+      text: '',
+      reason: payload.phase === 'clear' ? 'cleared' : 'disabled',
+      timestamp: Date.now(),
+    });
+  } else {
+    const safeText = sanitizeDiagnosticText(String(payload.text || ''), { maxChars: 120 });
+    const safeReason = sanitizeDiagnosticText(String(payload.reason || ''), { maxChars: 80 });
+    currentLiveStatusToastState = Object.freeze({
+      visible: Boolean(safeText),
+      kind: payload.kind || 'retrieval',
+      phase: payload.phase,
+      text: safeText,
+      reason: safeReason,
+      timestamp: Date.now(),
+    });
+  }
+  for (const fn of liveStatusToastListeners) {
+    try {
+      fn(currentLiveStatusToastState);
+    } catch {
+      // 忽略单个 UI 监听异常
+    }
+  }
+}
+
+/**
+ * 手动关闭当前顶部非阻断实时浮条（错误态轻点提前关闭或开关关闭时调用）
+ */
+export function dismissLiveStatusToast() {
+  emitLiveStatusToast({ kind: currentLiveStatusToastState.kind, phase: 'clear' });
+}
 
 /** @type {ReturnType<typeof setTimeout> | null} */
 let afterReplyDebounceTimer = null;
@@ -85,19 +179,73 @@ let afterReplyAbortController = null;
 let afterReplyOpSeq = 0;
 
 // 前台提示可在 READY 时提前消费，也可能空命中。独立保留本轮的空间和末楼指纹。
-/** @type {{ spaceId: string; floor: number; textHash: string; seq: number } | null} */
+/** @type {{ spaceId: string; floor: number; textHash: string; seq: number; floorsFp: string } | null} */
 let pendingReply = null;
+let interceptorStartedSeq = 0;
+let stoppedGenSeq = -1;
+let lastHandledReplySig = '';
+let scheduledReplyFloorsFp = '';
 
-/** @param {unknown} endedLength */
-function handleCompletedReply(endedLength) {
+/**
+ * 计算当前可见楼层序列指纹（用于区分真实编辑 vs 回复渲染期 MESSAGE_UPDATED）
+ * @param {any} ctx
+ * @returns {string}
+ */
+function computeVisibleFloorsFingerprint(ctx) {
+  const floors = getVisibleChatFloors(ctx);
+  if (floors.length === 0) return 'empty';
+  return floors.map((f) => `${f.floor}:${f.role}:${f.swipeId}:${f.textHash}`).join('|');
+}
+
+/**
+ * 处理宿主回复完成事件（同时兼容 GENERATION_ENDED、MESSAGE_RECEIVED 与 CHARACTER_MESSAGE_RENDERED，严格去重只跑 1 次 v2.0.1 §1.2.2 & H02）
+ * @param {unknown} endedPayload
+ * @param {'generation_ended' | 'message_received' | 'character_rendered'} [eventKind]
+ */
+function handleCompletedReply(endedPayload, eventKind = 'generation_ended') {
+  if (stoppedGenSeq > 0 && stoppedGenSeq === currentGenSeq) return;
   const pending = pendingReply;
-  if (!pending || pending.seq !== currentGenSeq) return;
   const ctx = getHostContext();
-  if (getActiveMemorySpaceId(ctx) !== pending.spaceId) return;
-  if (typeof endedLength === 'number' && endedLength !== ctx.chat?.length) return;
-  const tail = getVisibleChatFloors(ctx).at(-1);
-  if (!tail || tail.role !== 'assistant' || tail.rawIndex !== ctx.chat.length - 1 ||
-      tail.floor < pending.floor || (tail.floor === pending.floor && tail.textHash === pending.textHash)) return;
+  if (!ctx) return;
+  const activeSpaceId = getActiveMemorySpaceId(ctx);
+  if (!activeSpaceId) return;
+
+  if (interceptorStartedSeq === currentGenSeq && currentGenSeq > 0) {
+    if (!pending || pending.seq !== currentGenSeq || pending.spaceId !== activeSpaceId) return;
+  } else if (pending && (pending.seq !== currentGenSeq || pending.spaceId !== activeSpaceId)) {
+    return;
+  }
+
+  const chatLen = Array.isArray(ctx.chat) ? ctx.chat.length : 0;
+  if (typeof endedPayload === 'number' && Number.isFinite(endedPayload)) {
+    if (eventKind === 'generation_ended') {
+      if (endedPayload !== chatLen) return;
+    } else if (endedPayload !== chatLen - 1 && endedPayload !== chatLen) {
+      return;
+    }
+  }
+
+  const visibleFloors = getVisibleChatFloors(ctx);
+  const tail = visibleFloors.at(-1);
+  if (!tail || tail.role !== 'assistant') return;
+  for (let i = tail.rawIndex + 1; i < chatLen; i += 1) {
+    const trailing = ctx.chat[i];
+    if (trailing && !isHiddenOrSystemMessage(trailing)) return;
+  }
+
+  if (pending) {
+    if (
+      tail.floor < pending.floor ||
+      (tail.floor === pending.floor && tail.textHash === pending.textHash)
+    ) {
+      return;
+    }
+  }
+
+  const replySig = `${activeSpaceId}|${currentGenSeq}|${tail.floor}|${tail.swipeId}:${tail.textHash}`;
+  if (replySig === lastHandledReplySig) return;
+
+  lastHandledReplySig = replySig;
   pendingReply = null;
   scheduleAfterReplyDualFrequencyTasks();
 }
@@ -107,6 +255,7 @@ function handleCompletedReply(endedLength) {
  */
 export function cancelAfterReplyBackgroundTasks() {
   pendingReply = null;
+  scheduledReplyFloorsFp = '';
   afterReplyOpSeq += 1;
   if (afterReplyDebounceTimer !== null) {
     clearTimeout(afterReplyDebounceTimer);
@@ -162,6 +311,7 @@ export function scheduleAfterReplyDualFrequencyTasks() {
   const myOpSeq = afterReplyOpSeq;
   const scheduledSpace = getActiveMemorySpaceId(ctx);
   if (!scheduledSpace) return;
+  scheduledReplyFloorsFp = computeVisibleFloorsFingerprint(ctx);
   const debounceMs = Math.max(2000, Math.min(15000, Number(cfg.memoryConfig?.afterReplyDebounceMs ?? 3500)));
 
   afterReplyDebounceTimer = setTimeout(() => {
@@ -179,9 +329,23 @@ export function scheduleAfterReplyDualFrequencyTasks() {
         const liveCfg = getConfig(() => liveCtx);
         if (!liveCfg.enabled || !liveCfg.memoryConfig?.enabled) return;
         const space = await getOrLoadCurrentMemorySpace(liveCtx);
-        if (space?.spaceId !== scheduledSpace || space.bindingStatus !== 'bound' ||
-            getActiveMemorySpaceId(getHostContext()) !== scheduledSpace ||
-            myOpSeq !== afterReplyOpSeq || controller.signal.aborted) return;
+        if (
+          !space?.spaceId ||
+          space.spaceId !== scheduledSpace ||
+          getActiveMemorySpaceId(getHostContext()) !== scheduledSpace ||
+          myOpSeq !== afterReplyOpSeq ||
+          controller.signal.aborted
+        ) {
+          return;
+        }
+        if (space.bindingStatus !== 'bound') {
+          appendSanitizedTimelineLogSync({
+            status: 'skipped',
+            reason: 'livestate_skipped (space_binding_needs_confirm, after_reply)',
+            latencyMs: 0,
+          });
+          return;
+        }
 
         const disabledIds = new Set(
           (space.entities || [])
@@ -193,6 +357,7 @@ export function scheduleAfterReplyDualFrequencyTasks() {
           await updateLiveStateForTurn(getHostContext, space.spaceId, {
             signal: controller.signal,
             disabledEntityIds: disabledIds,
+            triggerSource: 'after_reply',
           });
         }
         if (
@@ -204,6 +369,8 @@ export function scheduleAfterReplyDualFrequencyTasks() {
           await maybeRunAutoMemoryConsolidation(getHostContext, {
             signal: controller.signal,
             skipNewestTurns: 1,
+            triggerSource: 'after_reply',
+            isForegroundBusy: () => inFlightForegroundCount > 0,
           });
         }
       } catch {
@@ -256,6 +423,7 @@ export async function runBeforeSendDualFrequencyUpdates(configSnapshot, ctx) {
       await updateLiveStateForTurn(getHostContext, space.spaceId, {
         signal: controller.signal,
         disabledEntityIds: disabledIds,
+        triggerSource: 'before_send',
       });
     }
     if (!controller.signal.aborted && autoMode === 'before_send' &&
@@ -263,6 +431,7 @@ export async function runBeforeSendDualFrequencyUpdates(configSnapshot, ctx) {
       await maybeRunAutoMemoryConsolidation(() => ctx, {
         signal: controller.signal,
         skipNewestTurns: 0,
+        triggerSource: 'before_send',
       });
     }
   })();
@@ -276,7 +445,7 @@ export async function runBeforeSendDualFrequencyUpdates(configSnapshot, ctx) {
   }
 }
 
-const MAX_DEBUG_HISTORY = 12;
+const MAX_DEBUG_HISTORY = 24;
 const RETRIEVAL_CACHE_TTL_MS = 15 * 60 * 1000; // 15 分钟 TTL（不低于 10 分钟，单会话短时阅读后重生成可稳定复用）
 const MAX_RETRIEVAL_CACHE_ENTRIES = 8;
 const MAX_INLINE_CARD_FLOORS = 10; // 聊天内联折叠卡仅内存动态保留最近 10 层 (v1.6.4 §2.1)
@@ -1376,6 +1545,233 @@ function commitSanitizedDebugStateSync(update) {
 }
 
 /**
+ * 追加一条完全脱敏的辅助任务（高频实时状态 / 低频自动整理）时序日志到 #st_sr_dbg_logs，
+ * 不覆盖最近一轮主检索的 matchedTitles / summaryPreview / Token 拆账快照 (v2.0.1 §1.2.2 & H01/H02)
+ * @param {{
+ *   status: 'ok' | 'skipped' | 'error' | 'timeout';
+ *   reason: string;
+ *   httpStatus?: number | null;
+ *   finishReason?: string | null;
+ *   provider?: string;
+ *   model?: string;
+ *   attemptInfo?: string;
+ *   latencyMs?: number;
+ * }} entry
+ */
+export function appendSanitizedTimelineLogSync(entry) {
+  const now = new Date();
+  const hh = String(now.getHours()).padStart(2, '0');
+  const mm = String(now.getMinutes()).padStart(2, '0');
+  const ss = String(now.getSeconds()).padStart(2, '0');
+  const elapsedMs = Math.max(0, Math.round(Number(entry.latencyMs) || 0));
+  const safeReason = sanitizeDiagnosticText(String(entry.reason || 'aux_task'), { maxChars: 160 });
+  const safeProvider = sanitizeDiagnosticText(String(entry.provider || ''), { maxChars: 40 });
+  const safeModel = sanitizeDiagnosticText(String(entry.model || ''), { maxChars: 80 });
+  const safeAttempt = sanitizeDiagnosticText(String(entry.attemptInfo || ''), { maxChars: 160 });
+
+  const logEntry = Object.freeze({
+    seq: currentGenSeq || memoryDebugState.seq || 1,
+    status: entry.status || 'ok',
+    reason: safeReason,
+    httpStatus: entry.httpStatus ?? null,
+    finishReason: entry.finishReason ?? null,
+    rawPreview: '',
+    provider: safeProvider,
+    model: safeModel,
+    attemptInfo: safeAttempt,
+    inputMode: memoryDebugState.inputMode ?? 'index',
+    injectionMode: memoryDebugState.injectionMode ?? 'cache_first',
+    activeDocCount: 0,
+    quarantinedDocCount: 0,
+    triggerCount: 0,
+    nativeTriggerStatus: 'none',
+    nativeFallbackCount: 0,
+    skippedRestrictedCount: 0,
+    duplicateMergedCount: 0,
+    budgetSkippedCount: 0,
+    constantIncludedCount: 0,
+    constantTokens: 0,
+    dynamicTokens: 0,
+    memoryIncludedCount: 0,
+    memoryTokens: 0,
+    constantLargeWarning: false,
+    auxDegradedDroppedMemory: 0,
+    yieldedDualBoundCount: 0,
+    hostBindingVerified: true,
+    summaryStatus: 'idle',
+    errorCategory: entry.status === 'error' || entry.status === 'timeout' ? safeReason : '',
+    errorShortLabel: '',
+    latencyMs: elapsedMs,
+    elapsedMs,
+    timestamp: `${hh}:${mm}:${ss}`,
+  });
+
+  const nextLogs = Object.freeze([logEntry, ...memoryDebugState.recentLogs].slice(0, MAX_DEBUG_HISTORY));
+  memoryDebugState = {
+    ...memoryDebugState,
+    recentLogs: nextLogs,
+  };
+  notifyDebugListeners();
+}
+
+registerLiveStateObserver((ev) => {
+  const src = ev.triggerSource || 'auto';
+  const diag = ev.diagnostics || {};
+  if (ev.phase === 'start') {
+    appendSanitizedTimelineLogSync({
+      status: 'ok',
+      reason: `livestate_start (${src}, floor=${ev.checkedFloor || 0})`,
+      provider: diag.provider || '',
+      model: diag.model || '',
+      latencyMs: 0,
+    });
+    emitLiveStatusToast({
+      kind: 'livestate',
+      phase: 'running',
+      text: '状态更新中…',
+      reason: ev.reason,
+    });
+    return;
+  }
+  if (ev.phase === 'success') {
+    appendSanitizedTimelineLogSync({
+      status: 'ok',
+      reason: `livestate_updated (${src}, floor=${ev.checkedFloor || 0})`,
+      httpStatus: diag.httpStatus ?? 200,
+      finishReason: diag.finishReason ?? 'stop',
+      provider: diag.provider || '',
+      model: diag.model || '',
+      attemptInfo: diag.attemptInfo || '',
+      latencyMs: ev.elapsedMs,
+    });
+    emitLiveStatusToast({
+      kind: 'livestate',
+      phase: 'success',
+      text: '状态更新成功',
+      reason: 'updated',
+    });
+    return;
+  }
+  if (ev.phase === 'timeout') {
+    appendSanitizedTimelineLogSync({
+      status: 'timeout',
+      reason: `livestate_timeout (${ev.reason}, ${src})`,
+      httpStatus: diag.httpStatus ?? null,
+      finishReason: diag.finishReason ?? null,
+      provider: diag.provider || '',
+      model: diag.model || '',
+      attemptInfo: diag.attemptInfo || '',
+      latencyMs: ev.elapsedMs,
+    });
+    emitLiveStatusToast({
+      kind: 'livestate',
+      phase: 'error',
+      text: '状态更新超时（已跳过）',
+      reason: ev.reason,
+    });
+    return;
+  }
+  if (ev.phase === 'error') {
+    appendSanitizedTimelineLogSync({
+      status: 'error',
+      reason: `livestate_failed (${ev.reason}, ${src})`,
+      httpStatus: diag.httpStatus ?? null,
+      finishReason: diag.finishReason ?? null,
+      provider: diag.provider || '',
+      model: diag.model || '',
+      attemptInfo: diag.attemptInfo || '',
+      latencyMs: ev.elapsedMs,
+    });
+    emitLiveStatusToast({
+      kind: 'livestate',
+      phase: 'error',
+      text: '状态更新失败（已跳过）',
+      reason: ev.reason,
+    });
+    return;
+  }
+  if (ev.phase === 'skipped') {
+    appendSanitizedTimelineLogSync({
+      status: 'skipped',
+      reason: `livestate_skipped (${ev.reason}, ${src})`,
+      provider: diag.provider || '',
+      model: diag.model || '',
+      latencyMs: ev.elapsedMs,
+    });
+    if (
+      currentLiveStatusToastState.visible &&
+      currentLiveStatusToastState.kind === 'livestate' &&
+      currentLiveStatusToastState.phase === 'running'
+    ) {
+      dismissLiveStatusToast();
+    }
+  }
+});
+
+registerMemoryConsolidationObserver((ev) => {
+  const src = ev.triggerSource || 'auto';
+  const diag = ev.diagnostics || {};
+  const rangeTag = Array.isArray(ev.targetRange) ? `, floors=${ev.targetRange[0]}-${ev.targetRange[1]}` : '';
+  if (ev.phase === 'start') {
+    appendSanitizedTimelineLogSync({
+      status: 'ok',
+      reason: `automem_start (${src}${rangeTag})`,
+      provider: diag.provider || '',
+      model: diag.model || '',
+      latencyMs: 0,
+    });
+    emitLiveStatusToast({
+      kind: 'memory',
+      phase: 'running',
+      text: '前尘记忆整理中…',
+      reason: ev.reason,
+    });
+    return;
+  }
+  if (ev.phase === 'success') {
+    appendSanitizedTimelineLogSync({
+      status: 'ok',
+      reason: `automem_consolidated (${src}${rangeTag})`,
+      provider: diag.provider || '',
+      model: diag.model || '',
+      latencyMs: ev.elapsedMs,
+    });
+    emitLiveStatusToast({
+      kind: 'memory',
+      phase: 'success',
+      text: '记忆更新成功',
+      reason: ev.reason,
+    });
+    return;
+  }
+  if (ev.phase === 'error') {
+    appendSanitizedTimelineLogSync({
+      status: 'error',
+      reason: `automem_failed (${ev.reason}, ${src}${rangeTag})`,
+      provider: diag.provider || '',
+      model: diag.model || '',
+      latencyMs: ev.elapsedMs,
+    });
+    emitLiveStatusToast({
+      kind: 'memory',
+      phase: 'error',
+      text: '记忆更新失败',
+      reason: ev.reason,
+    });
+    return;
+  }
+  if (ev.phase === 'skipped') {
+    appendSanitizedTimelineLogSync({
+      status: 'skipped',
+      reason: `automem_skipped (${ev.reason}, ${src})`,
+      provider: diag.provider || '',
+      model: diag.model || '',
+      latencyMs: ev.elapsedMs,
+    });
+  }
+});
+
+/**
  * 记录「测试连接失败」的脱敏诊断摘要（严禁包含任何密钥、私钥或模型原始返回片段 P1-05）
  * @param {{
  *   reason?: string;
@@ -1780,6 +2176,9 @@ function resolveStrategyForTurn(
 export function bindFlowLifecycleHandlers() {
   if (!internalSubsBound) {
     const unsubCfg = subscribeConfig((cfg, meta) => {
+      if (cfg.ui?.showLiveStatusToast === false && currentLiveStatusToastState.visible) {
+        dismissLiveStatusToast();
+      }
       if (!cfg.enabled || !cfg.memoryConfig?.enabled || meta.revokedProviders.length ||
           meta.failoverDisabled || meta.backupProvidersRemoved.length || meta.dataSourcesChanged) {
         cancelAfterReplyBackgroundTasks();
@@ -1886,7 +2285,7 @@ export function bindFlowLifecycleHandlers() {
     };
 
     const onGenerationEnded = (/** @type {any} */ endedChatLength) => {
-      handleCompletedReply(endedChatLength);
+      handleCompletedReply(endedChatLength, 'generation_ended');
       // P1-09 (E13) & v1.6.1 §2.2 (T24)：宿主的 GENERATION_ENDED 传入聊天消息数。
       // 同时覆盖直注块与仅扫描键兜底清理，且核验会话归属与消息数，防止迟到旧事件误清新一轮待消费提示！
       if (!activeInjection) {
@@ -1911,12 +2310,22 @@ export function bindFlowLifecycleHandlers() {
       releaseConsumedPromptKey('generation_ended');
     };
 
+    const onMessageReceived = (/** @type {any} */ receivedPayload) => {
+      handleCompletedReply(receivedPayload, 'message_received');
+    };
+
+    const onCharacterMessageRendered = (/** @type {any} */ renderedPayload) => {
+      handleCompletedReply(renderedPayload, 'character_rendered');
+    };
+
     const onGenerationStopped = () => {
+      stoppedGenSeq = currentGenSeq;
       cancelAfterReplyBackgroundTasks();
       invalidateAllInFlightAndClearKey('generation_stopped', { clearPreview: false });
     };
 
     const onChatChanged = () => {
+      lastHandledReplySig = '';
       cancelAfterReplyBackgroundTasks();
       invalidateAllInFlightAndClearKey('chat_changed', {
         clearPreview: true,
@@ -1936,6 +2345,39 @@ export function bindFlowLifecycleHandlers() {
       });
       void handleLiveChatMutationForMemory(getHostContext(), 'message_edited');
       triggerLiveStateReconcileAsync();
+    };
+
+    const onMessageUpdated = (updatedPayload) => {
+      // TauriTavern / ST 在流式生成或回复落盘渲染后会触发 MESSAGE_UPDATED；
+      // 若可见楼层内容指纹未发生任何变化，绝不误杀待执行的 after_reply 防抖任务！
+      const liveCtx = getHostContext();
+      const currentFp = computeVisibleFloorsFingerprint(liveCtx);
+      const isUnchangedScheduledReply =
+        (afterReplyDebounceTimer !== null || afterReplyAbortController !== null) &&
+        scheduledReplyFloorsFp &&
+        currentFp === scheduledReplyFloorsFp;
+      const isStreamingActiveTurn =
+        pendingReply !== null &&
+        pendingReply.seq === currentGenSeq &&
+        (() => {
+          const floors = getVisibleChatFloors(liveCtx);
+          if (pendingReply.floor === 0) return true;
+          const baseFloor = floors.find((f) => f.floor === pendingReply.floor);
+          return Boolean(baseFloor && baseFloor.textHash === pendingReply.textHash);
+        })();
+
+      if (!isUnchangedScheduledReply && !isStreamingActiveTurn) {
+        cancelAfterReplyBackgroundTasks();
+      }
+      if (!isUnchangedScheduledReply) {
+        handleInlineCardMessageEdited(updatedPayload);
+        invalidateAllInFlightAndClearKey('message_edited', {
+          clearPreview: false,
+          clearCache: true,
+        });
+        void handleLiveChatMutationForMemory(liveCtx, 'message_edited');
+        triggerLiveStateReconcileAsync();
+      }
     };
 
     const onWorldInfoUpdated = (/** @type {any} */ bookName) => {
@@ -1987,6 +2429,7 @@ export function bindFlowLifecycleHandlers() {
     const onMessageDeleted = (deletedPayload) => {
       // v1.6.5 §1.2 & v2.0 Batch 1A (V37)：删楼仍须取消在途任务、清理宿主提示键与对应楼层折叠卡，
       // 立即核查隔离来源失效的前尘纪要，并将主缓存转存为短期「待重生成候选快照」
+      lastHandledReplySig = '';
       cancelAfterReplyBackgroundTasks();
       handleInlineCardMessageDeleted(deletedPayload);
       if (activeTaskGuard || activeInjection) {
@@ -2001,6 +2444,7 @@ export function bindFlowLifecycleHandlers() {
     };
 
     const onMessageSwiped = () => {
+      lastHandledReplySig = '';
       cancelAfterReplyBackgroundTasks();
       void handleLiveChatMutationForMemory(getHostContext(), 'message_swiped');
       triggerLiveStateReconcileAsync();
@@ -2015,6 +2459,12 @@ export function bindFlowLifecycleHandlers() {
     if (eventTypes.GENERATION_ENDED) {
       eventSource.on(eventTypes.GENERATION_ENDED, onGenerationEnded);
     }
+    if (eventTypes.MESSAGE_RECEIVED) {
+      eventSource.on(eventTypes.MESSAGE_RECEIVED, onMessageReceived);
+    }
+    if (eventTypes.CHARACTER_MESSAGE_RENDERED) {
+      eventSource.on(eventTypes.CHARACTER_MESSAGE_RENDERED, onCharacterMessageRendered);
+    }
     if (eventTypes.GENERATION_STOPPED) {
       eventSource.on(eventTypes.GENERATION_STOPPED, onGenerationStopped);
     }
@@ -2025,7 +2475,7 @@ export function bindFlowLifecycleHandlers() {
       eventSource.on(eventTypes.MESSAGE_EDITED, onMessageEdited);
     }
     if (eventTypes.MESSAGE_UPDATED) {
-      eventSource.on(eventTypes.MESSAGE_UPDATED, onMessageEdited);
+      eventSource.on(eventTypes.MESSAGE_UPDATED, onMessageUpdated);
     }
     if (eventTypes.MESSAGE_DELETED) {
       eventSource.on(eventTypes.MESSAGE_DELETED, onMessageDeleted);
@@ -2060,6 +2510,8 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
 
   // ================= 1. 入口即重置（双提示键同清 + 取消待执行后台异步更新） =================
   const mySeq = ++currentGenSeq;
+  interceptorStartedSeq = mySeq;
+  stoppedGenSeq = -1;
   activeInjection = null;
   cancelAfterReplyBackgroundTasks();
   cancelActiveInFlightTask('superseded_by_new_interceptor_call');
@@ -2140,8 +2592,14 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
       memory.autoMemoryTriggerMode === 'after_reply')) {
     const spaceId = getActiveMemorySpaceId(ctx);
     const tail = getVisibleChatFloors(ctx).at(-1);
-    if (spaceId && tail) {
-      pendingReply = { spaceId, floor: tail.floor, textHash: tail.textHash, seq: mySeq };
+    if (spaceId) {
+      pendingReply = {
+        spaceId,
+        floor: tail ? tail.floor : 0,
+        textHash: tail ? tail.textHash : '',
+        seq: mySeq,
+        floorsFp: computeVisibleFloorsFingerprint(ctx),
+      };
     }
   }
 
@@ -2225,6 +2683,13 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
     const safeMemEntries = Array.isArray(payload.memories)
       ? payload.memories
       : EMPTY_CARD_MEMORIES;
+    const memoryFeatureEnabled = Boolean(
+      configSnapshot.memoryConfig?.enabled ||
+        (configSnapshot.memoryConfig?.liveStateTriggerMode &&
+          configSnapshot.memoryConfig.liveStateTriggerMode !== 'off') ||
+        (configSnapshot.memoryConfig?.autoMemoryTriggerMode &&
+          configSnapshot.memoryConfig.autoMemoryTriggerMode !== 'off'),
+    );
     upsertInlineCardSnapshot({
       seq: mySeq,
       chatId: sessionAtStart.chatId,
@@ -2270,6 +2735,7 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
         ...(payload.unverifiedPassthroughPausedBooks || []),
       ]),
       memories: safeMemEntries,
+      memoryFeatureEnabled,
       errorInfo: payload.errorInfo ?? null,
     });
   };
@@ -2654,6 +3120,12 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
             unverifiedPassthroughPausedBooks: loadedUnverifiedPassthroughPausedBooks,
             errorInfo,
           });
+          emitLiveStatusToast({
+            kind: 'retrieval',
+            phase: 'error',
+            text: '世界书检索失败',
+            reason: 'deadline_exceeded',
+          });
           emitFailureToastNotice(errorInfo, inlineCardMesId);
         }
       }
@@ -2662,6 +3134,12 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
   });
 
   const pipelinePromise = (async () => {
+    emitLiveStatusToast({
+      kind: 'retrieval',
+      phase: 'running',
+      text: '世界书与记忆检索中…',
+      reason: 'retrieving',
+    });
     // 阶段 A：读取并过滤候选数据源（内部已支持 AbortSignal 即时中止、账户确认、双键作用域隔离、双绑避让与蓝灯直通分离）
     const sourceRes = await loadCandidateEntries(
       configSnapshot,
@@ -2703,6 +3181,12 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
         summaryStatus: enableSummary ? 'empty_from_model' : 'disabled',
         summaryPreview: '',
         errorInfo,
+      });
+      emitLiveStatusToast({
+        kind: 'retrieval',
+        phase: 'error',
+        text: '世界书检索失败',
+        reason: sourceReason,
       });
       emitFailureToastNotice(errorInfo, inlineCardMesId);
       return;
@@ -2894,6 +3378,12 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
             unverifiedPassthroughPausedBooks,
             errorInfo,
           });
+          emitLiveStatusToast({
+            kind: 'retrieval',
+            phase: 'error',
+            text: '世界书检索失败',
+            reason: 'host_prompt_write_failed',
+          });
           emitFailureToastNotice(errorInfo, inlineCardMesId);
           return;
         }
@@ -2970,9 +3460,26 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
           unverifiedPassthroughPausedBooks,
           errorInfo: null,
         });
+        const fastGreenCount = Math.max(
+          0,
+          constOnlyBuilt.includedCount - constOnlyBuilt.constantIncludedCount,
+        );
+        emitLiveStatusToast({
+          kind: 'retrieval',
+          phase: 'success',
+          text: `世界书注入成功（蓝灯 ${constOnlyBuilt.constantIncludedCount} · 绿灯 ${fastGreenCount}）`,
+          reason: fastReason,
+        });
       } else {
         activeInjection = null;
         clearAllHostPromptKeysSync();
+        if (
+          currentLiveStatusToastState.visible &&
+          currentLiveStatusToastState.kind === 'retrieval' &&
+          currentLiveStatusToastState.phase === 'running'
+        ) {
+          dismissLiveStatusToast();
+        }
         const fallbackEmptyReason =
           effectiveYielded.length > 0 ? 'dual_bound_yielded_to_host' : 'no_candidate_entries';
         commitSanitizedDebugStateSync({
@@ -3240,6 +3747,12 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
           errorInfo,
         });
         if (strategyResult.reason !== 'aborted') {
+          emitLiveStatusToast({
+            kind: 'retrieval',
+            phase: 'error',
+            text: '世界书检索失败',
+            reason: strategyResult.reason,
+          });
           emitFailureToastNotice(errorInfo, inlineCardMesId);
         }
         return;
@@ -3463,6 +3976,12 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
           errorInfo,
         });
         emitFailureToastNotice(errorInfo, inlineCardMesId);
+        emitLiveStatusToast({
+          kind: 'retrieval',
+          phase: 'error',
+          text: '世界书检索失败',
+          reason: 'host_prompt_write_failed',
+        });
         return;
       }
 
@@ -3553,7 +4072,24 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
         unverifiedPassthroughPausedBooks,
         errorInfo: null,
       });
+      const greenInjectedCount = Math.max(
+        0,
+        built.includedCount - built.constantIncludedCount,
+      );
+      emitLiveStatusToast({
+        kind: 'retrieval',
+        phase: 'success',
+        text: `世界书注入成功（蓝灯 ${built.constantIncludedCount} · 绿灯 ${greenInjectedCount}）`,
+        reason: okReason,
+      });
     } else if (built.status === 'budget_skipped') {
+      if (
+        currentLiveStatusToastState.visible &&
+        currentLiveStatusToastState.kind === 'retrieval' &&
+        currentLiveStatusToastState.phase === 'running'
+      ) {
+        dismissLiveStatusToast();
+      }
       const budgetReason = fromCache
         ? `budget_skipped_on_cached_result (${cacheReuseTag})`
         : 'main_inject_over_budget';
@@ -3611,6 +4147,13 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
         errorInfo: null,
       });
     } else {
+      if (
+        currentLiveStatusToastState.visible &&
+        currentLiveStatusToastState.kind === 'retrieval' &&
+        currentLiveStatusToastState.phase === 'running'
+      ) {
+        dismissLiveStatusToast();
+      }
       const emptyReason = fromCache
         ? `cache_hit_empty (${cacheReuseTag})`
         : effectiveYieldedBooks.length > 0 && liveGreenEntries.length === 0
@@ -3711,6 +4254,12 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
         errorInfo,
       });
       emitFailureToastNotice(errorInfo, inlineCardMesId);
+      emitLiveStatusToast({
+        kind: 'retrieval',
+        phase: 'error',
+        text: '世界书检索失败',
+        reason: 'internal_pipeline_exception',
+      });
     }
   } finally {
     inFlightForegroundCount = Math.max(0, inFlightForegroundCount - 1);

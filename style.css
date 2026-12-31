@@ -2031,8 +2031,9 @@
 
 /* 前尘·记忆 二级子 Tab */
 .st-sr-ws-subtabs {
-  display: flex;
-  gap: 6px;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 4px;
   padding: 3px;
   border-radius: 8px;
   border: 1px solid var(--SmartThemeBorderColor, rgba(255, 255, 255, 0.12));
@@ -2041,16 +2042,20 @@
 }
 
 .st-sr-ws-subtab {
-  flex: 1 1 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
   min-width: 0;
   min-height: 34px;
-  padding: 5px 8px;
+  padding: 5px 4px;
   border-radius: 6px;
   border: 1px solid transparent;
   background: transparent;
   color: var(--SmartThemeBodyColor, #e2e8f0);
-  font-size: 0.84em;
+  font-size: 0.78em;
   font-weight: 600;
+  text-align: center;
   cursor: pointer;
   white-space: nowrap;
   overflow: hidden;
@@ -2244,8 +2249,8 @@
 
 @media (max-width: 420px) {
   .st-sr-ws-subtab {
-    padding: 5px 4px;
-    font-size: 0.76em;
+    padding: 5px 2px;
+    font-size: 0.72em;
   }
 }
 
@@ -2377,3 +2382,201 @@
 #st_sr_situation .sr-sit-actions button { padding-inline: 9px; font-size: 13px; }
 #st_sr_situation form input { flex: 1 1 110px; width: 0; font-size: 16px; }
 #st_sr_situation [aria-busy=true] .sr-sit-body { opacity: .72; pointer-events: none; }
+
+/* ==================== v2.0.1 三档分段绑定 + 角色多选 + 常驻前尘 Tab + 顶部实时浮条 ==================== */
+.st-sr-scope-seg {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 4px;
+  padding: 3px;
+  border-radius: 8px;
+  border: 1px solid var(--SmartThemeBorderColor, rgba(255, 255, 255, 0.14));
+  background: var(--SmartThemeBlurTintColor, rgba(15, 23, 42, 0.65));
+  min-width: 0;
+}
+
+.st-sr-scope-seg-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 0;
+  min-height: 34px;
+  margin: 0;
+  padding: 5px 6px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--SmartThemeBodyColor, #e2e8f0);
+  font-size: 0.78em;
+  font-weight: 600;
+  text-align: center;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: pointer;
+}
+
+.st-sr-scope-seg-btn.is-active,
+.st-sr-scope-seg-btn[aria-selected="true"] {
+  border-color: var(--SmartThemeQuoteColor, rgba(146, 215, 202, 0.75));
+  background: color-mix(in srgb, var(--SmartThemeQuoteColor, #92d7ca) 20%, transparent);
+  color: var(--SmartThemeEmColor, #f8fafc);
+}
+
+.st-sr-char-picker {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 6px;
+  padding: 8px;
+  border-radius: 8px;
+  border: 1px solid var(--SmartThemeBorderColor, rgba(255, 255, 255, 0.12));
+  background: rgba(0, 0, 0, 0.22);
+  min-width: 0;
+}
+
+.st-sr-char-picker[hidden] {
+  display: none !important;
+}
+
+.st-sr-char-picker-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.st-sr-char-search {
+  flex: 1 1 0;
+  min-width: 0;
+  margin: 0;
+  padding: 5px 8px;
+  font-size: 0.82em;
+}
+
+.st-sr-char-check-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 156px;
+  overflow-y: auto;
+  overflow-x: hidden;
+  min-width: 0;
+}
+
+.st-sr-char-check-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 5px 7px;
+  border-radius: 6px;
+  border: 1px solid var(--SmartThemeBorderColor, rgba(255, 255, 255, 0.08));
+  background: rgba(255, 255, 255, 0.03);
+  font-size: 0.82em;
+  cursor: pointer;
+  min-width: 0;
+}
+
+.st-sr-char-check-item.is-selected {
+  border-color: var(--SmartThemeQuoteColor, rgba(146, 215, 202, 0.55));
+  background: color-mix(in srgb, var(--SmartThemeQuoteColor, #92d7ca) 12%, transparent);
+}
+
+.st-sr-char-check-left {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1 1 0;
+}
+
+.st-sr-char-check-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.st-sr-ic-tab.is-muted {
+  opacity: 0.65;
+}
+
+/* 聊天顶部非阻断实时进度与结果浮条 */
+#st_sr_top_status_toast {
+  position: fixed;
+  top: calc(max(44px, env(safe-area-inset-top, 0px)) + 8px);
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 108;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  max-width: min(92vw, 420px);
+  min-height: 34px;
+  padding: 6px 14px;
+  border-radius: 999px;
+  border: 1px solid var(--SmartThemeBorderColor, rgba(148, 163, 184, 0.35));
+  background: var(--SmartThemeBlurTintColor, rgba(15, 23, 42, 0.92));
+  color: var(--SmartThemeBodyColor, #f1f5f9);
+  backdrop-filter: blur(16px);
+  box-shadow: 0 4px 18px rgba(0, 0, 0, 0.32);
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.35;
+  white-space: nowrap;
+  overflow: hidden;
+  pointer-events: none;
+  user-select: none;
+  box-sizing: border-box;
+}
+
+#st_sr_top_status_toast[hidden],
+#st_sr_top_status_toast[data-phase="clear"] {
+  display: none !important;
+}
+
+#st_sr_top_status_toast[data-phase="success"] {
+  border-color: var(--SmartThemeQuoteColor, rgba(52, 211, 153, 0.65));
+}
+
+#st_sr_top_status_toast[data-phase="error"] {
+  border-color: rgba(248, 113, 113, 0.72);
+  pointer-events: auto;
+  cursor: pointer;
+}
+
+.st-sr-top-toast-spinner {
+  width: 14px;
+  height: 14px;
+  flex: 0 0 14px;
+  border-radius: 50%;
+  border: 2px solid color-mix(in srgb, currentColor 25%, transparent);
+  border-top-color: var(--SmartThemeQuoteColor, #38bdf8);
+  animation: st-sr-top-spin 0.8s linear infinite;
+}
+
+.st-sr-top-toast-spinner[hidden],
+.st-sr-top-toast-close[hidden] {
+  display: none !important;
+}
+
+.st-sr-top-toast-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.st-sr-top-toast-close {
+  flex: 0 0 auto;
+  font-size: 15px;
+  line-height: 1;
+  opacity: 0.8;
+}
+
+@keyframes st-sr-top-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}

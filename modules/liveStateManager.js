@@ -9,7 +9,7 @@
  * 4. 零控制台日志调用、零敏感密钥/私密正文泄露
  */
 
-import { getActiveProfile, getConfig } from './config.js';
+import { getActiveProfile, getConfig, hasValidAuxiliaryCredentials } from './config.js';
 import { getHostAccountHandle, getHostContext } from './hostAdapter.js';
 import { loadMemoryRecord, saveMemoryRecord } from './storage.js';
 import { requestAuxiliarySelection } from './apiClient.js';
@@ -36,6 +36,44 @@ const liveStateRuntimeCache = new Map();
 
 /** @type {Set<() => void>} */
 const liveStateListeners = new Set();
+
+/**
+ * @typedef {Object} LiveStateLifecycleEvent
+ * @property {'start' | 'success' | 'skipped' | 'error' | 'timeout'} phase
+ * @property {string} triggerSource
+ * @property {string} reason
+ * @property {number} checkedFloor
+ * @property {number} elapsedMs
+ * @property {any} [diagnostics]
+ */
+
+/** @type {Set<(ev: LiveStateLifecycleEvent) => void>} */
+const liveStateLifecycleObservers = new Set();
+
+/**
+ * 注册高频实时状态更新生命周期观测器（供脱敏时序日志与顶部非阻断进度浮条订阅 v2.0.1 §1.2.2 & §2.3）
+ * @param {(ev: LiveStateLifecycleEvent) => void} observer
+ * @returns {() => void}
+ */
+export function registerLiveStateObserver(observer) {
+  if (typeof observer === 'function') {
+    liveStateLifecycleObservers.add(observer);
+  }
+  return () => liveStateLifecycleObservers.delete(observer);
+}
+
+/**
+ * @param {LiveStateLifecycleEvent} ev
+ */
+function emitLiveStateLifecycle(ev) {
+  for (const fn of liveStateLifecycleObservers) {
+    try {
+      fn(ev);
+    } catch {
+      // 忽略单个观测器异常
+    }
+  }
+}
 
 /**
  * 订阅实时状态表变更（用于工作台预览同步）
@@ -537,24 +575,40 @@ export async function reconcileLiveStateWithVisibleFloors(spaceId, ctx = getHost
  * 独立专职 Flash 更新实时状态表（绝不混入世界书召回请求，失败时保留上一有效快照）
  * @param {() => any} getContextFn
  * @param {string} spaceId
- * @param {{ signal?: AbortSignal; disabledEntityIds?: Set<string> }} [opts]
+ * @param {{ signal?: AbortSignal; disabledEntityIds?: Set<string>; triggerSource?: string }} [opts]
  * @returns {Promise<{
  *   ok: boolean;
  *   skipped?: boolean;
  *   reason: string;
  *   checkedFloor: number;
  *   elapsedMs: number;
+ *   diagnostics?: any;
  * }>}
  */
 export async function updateLiveStateForTurn(getContextFn, spaceId, opts = {}) {
   const startedAt = performance.now();
+  const triggerSource = typeof opts.triggerSource === 'string' && opts.triggerSource ? opts.triggerSource : 'auto';
   const ctx = typeof getContextFn === 'function' ? getContextFn() : getHostContext();
   if (!ctx || !spaceId) {
+    emitLiveStateLifecycle({
+      phase: 'skipped',
+      triggerSource,
+      reason: 'missing_context',
+      checkedFloor: 0,
+      elapsedMs: 0,
+    });
     return { ok: false, reason: 'missing_context', checkedFloor: 0, elapsedMs: 0 };
   }
 
   const getLiveCtx = typeof getContextFn === 'function' ? getContextFn : getHostContext;
   if (opts.signal?.aborted || getActiveMemorySpaceId(ctx) !== spaceId) {
+    emitLiveStateLifecycle({
+      phase: 'skipped',
+      triggerSource,
+      reason: 'aborted',
+      checkedFloor: 0,
+      elapsedMs: 0,
+    });
     return { ok: false, reason: 'aborted', checkedFloor: 0, elapsedMs: 0 };
   }
 
@@ -566,7 +620,15 @@ export async function updateLiveStateForTurn(getContextFn, spaceId, opts = {}) {
 
   const visibleFloors = getVisibleChatFloors(ctx);
   if (visibleFloors.length === 0) {
-    return { ok: false, skipped: true, reason: 'no_visible_floors', checkedFloor: 0, elapsedMs: 0 };
+    const elapsedMs = performance.now() - startedAt;
+    emitLiveStateLifecycle({
+      phase: 'skipped',
+      triggerSource,
+      reason: 'no_visible_floors',
+      checkedFloor: 0,
+      elapsedMs,
+    });
+    return { ok: false, skipped: true, reason: 'no_visible_floors', checkedFloor: 0, elapsedMs };
   }
 
   const latestFloor = visibleFloors[visibleFloors.length - 1];
@@ -575,12 +637,41 @@ export async function updateLiveStateForTurn(getContextFn, spaceId, opts = {}) {
     Number(rec.checkedFloor) === latestFloor.floor &&
     rec.lastReplyFingerprint === latestFp
   ) {
+    const elapsedMs = performance.now() - startedAt;
+    emitLiveStateLifecycle({
+      phase: 'skipped',
+      triggerSource,
+      reason: 'already_up_to_date',
+      checkedFloor: latestFloor.floor,
+      elapsedMs,
+    });
     return {
       ok: true,
       skipped: true,
       reason: 'already_up_to_date',
       checkedFloor: latestFloor.floor,
-      elapsedMs: performance.now() - startedAt,
+      elapsedMs,
+    };
+  }
+
+  const cfg = getConfig(() => ctx);
+  const credCheck = hasValidAuxiliaryCredentials(cfg, ctx);
+  if (!credCheck.ready) {
+    const elapsedMs = performance.now() - startedAt;
+    emitLiveStateLifecycle({
+      phase: 'skipped',
+      triggerSource,
+      reason: credCheck.reason || 'missing_auxiliary_credentials',
+      checkedFloor: Number(rec.checkedFloor || 0),
+      elapsedMs,
+      diagnostics: { provider: credCheck.provider, model: '' },
+    });
+    return {
+      ok: false,
+      skipped: true,
+      reason: credCheck.reason || 'missing_auxiliary_credentials',
+      checkedFloor: Number(rec.checkedFloor || 0),
+      elapsedMs,
     };
   }
 
@@ -629,9 +720,18 @@ export async function updateLiveStateForTurn(getContextFn, spaceId, opts = {}) {
     turnText,
   ].join('\n');
 
-  const cfg = getConfig(() => ctx);
   const timeoutMs = Math.max(3000, Math.min(15000, Number(cfg.memoryConfig?.beforeSendTimeoutMs) || 7000));
   const deadlineMs = performance.now() + timeoutMs;
+  const activeProf = getActiveProfile(cfg, getHostAccountHandle(ctx));
+
+  emitLiveStateLifecycle({
+    phase: 'start',
+    triggerSource,
+    reason: `livestate_start (${triggerSource})`,
+    checkedFloor: latestFloor.floor,
+    elapsedMs: 0,
+    diagnostics: { provider: activeProf.provider, model: activeProf.model || 'auto' },
+  });
 
   const auxRes = await requestAuxiliarySelection(cfg, {
     systemPrompt: LIVE_STATE_SYSTEM_PROMPT,
@@ -648,21 +748,48 @@ export async function updateLiveStateForTurn(getContextFn, spaceId, opts = {}) {
   });
 
   if (!stillCurrent()) {
+    const elapsedMs = performance.now() - startedAt;
+    const isTimeout =
+      auxRes?.reason === 'timeout' ||
+      auxRes?.reason === 'attempt_timeout' ||
+      auxRes?.reason === 'deadline_exceeded';
+    emitLiveStateLifecycle({
+      phase: isTimeout ? 'timeout' : 'skipped',
+      triggerSource,
+      reason: isTimeout ? 'timeout' : 'aborted',
+      checkedFloor: Number(rec.checkedFloor || 0),
+      elapsedMs,
+      diagnostics: auxRes?.diagnostics,
+    });
     return {
       ok: false,
-      reason: 'aborted',
+      reason: isTimeout ? 'timeout' : 'aborted',
       checkedFloor: Number(rec.checkedFloor || 0),
-      elapsedMs: performance.now() - startedAt,
+      elapsedMs,
+      diagnostics: auxRes?.diagnostics,
     };
   }
 
   if (!auxRes.ok || !auxRes.data) {
     // 严格保留上一份有效快照，绝不清空或污染现有状态！
+    const elapsedMs = performance.now() - startedAt;
+    const reason = auxRes.reason || 'aux_request_failed';
+    const isTimeout =
+      reason === 'timeout' || reason === 'attempt_timeout' || reason === 'deadline_exceeded';
+    emitLiveStateLifecycle({
+      phase: isTimeout ? 'timeout' : 'error',
+      triggerSource,
+      reason,
+      checkedFloor: Number(rec.checkedFloor || 0),
+      elapsedMs,
+      diagnostics: auxRes.diagnostics,
+    });
     return {
       ok: false,
-      reason: auxRes.reason || 'aux_request_failed',
+      reason,
       checkedFloor: Number(rec.checkedFloor || 0),
-      elapsedMs: performance.now() - startedAt,
+      elapsedMs,
+      diagnostics: auxRes.diagnostics,
     };
   }
 
@@ -760,11 +887,22 @@ export async function updateLiveStateForTurn(getContextFn, spaceId, opts = {}) {
   pushRingSnapshot(rec, latestFloor.floor, latestFp);
   await persistLiveStateRecord(rec, ctx);
 
+  const elapsedMs = performance.now() - startedAt;
+  emitLiveStateLifecycle({
+    phase: 'success',
+    triggerSource,
+    reason: 'updated',
+    checkedFloor: latestFloor.floor,
+    elapsedMs,
+    diagnostics: auxRes.diagnostics,
+  });
+
   return {
     ok: true,
     reason: 'updated',
     checkedFloor: latestFloor.floor,
-    elapsedMs: performance.now() - startedAt,
+    elapsedMs,
+    diagnostics: auxRes.diagnostics,
   };
 }
 

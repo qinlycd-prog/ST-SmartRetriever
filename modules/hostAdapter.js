@@ -562,6 +562,66 @@ export function getActiveFilterIdentities(ctx = getHostContext()) {
 }
 
 /**
+ * 读取宿主中所有可用角色卡列表（兼容无活跃聊天场景 v2.0.1 §2.1 & H03）
+ * - 直接从 getContext().characters 提取角色标识与显示名
+ * - 若当前处于某角色单聊中，将该角色排在首位并标记 isCurrent: true
+ *
+ * @param {any} [ctx]
+ * @returns {Array<{ charScopeKey: string; name: string; avatar: string; isCurrent: boolean }>}
+ */
+export function listAvailableCharacters(ctx = getHostContext()) {
+  const activeScope = getActiveDocumentScopeContext(ctx);
+  const currentCharKey = !activeScope.isGroup && activeScope.charScopeKey ? activeScope.charScopeKey : '';
+  /** @type {Map<string, { charScopeKey: string; name: string; avatar: string; isCurrent: boolean }>} */
+  const byKey = new Map();
+
+  const rawChars = ctx?.characters;
+  const items = Array.isArray(rawChars)
+    ? rawChars
+    : rawChars && typeof rawChars === 'object'
+      ? Object.values(rawChars)
+      : [];
+
+  for (const ch of items) {
+    if (!ch || typeof ch !== 'object') continue;
+    const rawAvatar =
+      typeof ch.avatar === 'string' && ch.avatar.trim()
+        ? ch.avatar.trim()
+        : typeof ch.charScopeKey === 'string' && ch.charScopeKey.trim()
+          ? ch.charScopeKey.trim()
+          : typeof ch.name === 'string' && ch.name.trim()
+            ? ch.name.trim()
+            : '';
+    const charScopeKey = stripAvatarExtension(rawAvatar);
+    if (!charScopeKey || byKey.has(charScopeKey)) continue;
+    const name =
+      typeof ch.name === 'string' && ch.name.trim() ? ch.name.trim() : charScopeKey;
+    byKey.set(charScopeKey, {
+      charScopeKey,
+      name,
+      avatar: rawAvatar,
+      isCurrent: Boolean(currentCharKey && charScopeKey === currentCharKey),
+    });
+  }
+
+  if (currentCharKey && !byKey.has(currentCharKey)) {
+    const fallbackName =
+      typeof ctx?.name2 === 'string' && ctx.name2.trim() ? ctx.name2.trim() : currentCharKey;
+    byKey.set(currentCharKey, {
+      charScopeKey: currentCharKey,
+      name: fallbackName,
+      avatar: currentCharKey,
+      isCurrent: true,
+    });
+  }
+
+  return Array.from(byKey.values()).sort((a, b) => {
+    if (a.isCurrent !== b.isCurrent) return a.isCurrent ? -1 : 1;
+    return a.name.localeCompare(b.name);
+  });
+}
+
+/**
  * 计算当前角色/标签/人设筛选身份的确定性签名（供检查点检测身份切换 P1-04）
  * @param {any} [ctx]
  * @returns {string}
@@ -1127,7 +1187,11 @@ function computeActiveScopedDocsTokens(ctx, scopeCtx = getActiveDocumentScopeCon
       continue;
     }
     if (meta.scope === 'character') {
-      if (!scopeCtx.charScopeKey || !meta.charScopeKey || meta.charScopeKey !== scopeCtx.charScopeKey) {
+      const matchesChar =
+        Boolean(scopeCtx.charScopeKey) &&
+        (meta.charScopeKey === scopeCtx.charScopeKey ||
+          (Array.isArray(meta.charScopeKeys) && meta.charScopeKeys.includes(scopeCtx.charScopeKey)));
+      if (!matchesChar) {
         continue;
       }
     } else if (meta.scope === 'chat') {
@@ -1145,7 +1209,7 @@ function computeActiveScopedDocsTokens(ctx, scopeCtx = getActiveDocumentScopeCon
       continue;
     }
     activeTokens.push(
-      `${meta.docId}@${meta.version}:${meta.scope}:${meta.charScopeKey}:${meta.chatScopeKey}`,
+      `${meta.docId}@${meta.version}:${meta.scope}:${(meta.charScopeKeys || [meta.charScopeKey]).join('|')}:${meta.chatScopeKey}`,
     );
   }
   return activeTokens;

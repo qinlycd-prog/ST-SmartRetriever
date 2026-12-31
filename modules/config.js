@@ -351,17 +351,20 @@ export function maskClientEmail(email) {
  * )}
  */
 export function parseAndValidateVertexServiceAccount(rawJsonStr) {
-  const text = typeof rawJsonStr === 'string' ? rawJsonStr.trim() : '';
-  if (!text) {
-    return { valid: false, error: '请先粘贴或导入 Google Service Account JSON 内容。' };
-  }
-
   /** @type {any} */
   let parsed = null;
-  try {
-    parsed = JSON.parse(text);
-  } catch {
-    return { valid: false, error: '服务账号 JSON 格式无效，请确认粘贴了完整的 JSON 对象。' };
+  if (rawJsonStr && typeof rawJsonStr === 'object' && !Array.isArray(rawJsonStr)) {
+    parsed = rawJsonStr;
+  } else {
+    const text = typeof rawJsonStr === 'string' ? rawJsonStr.trim() : '';
+    if (!text) {
+      return { valid: false, error: '请先粘贴或导入 Google Service Account JSON 内容。' };
+    }
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      return { valid: false, error: '服务账号 JSON 格式无效，请确认粘贴了完整的 JSON 对象。' };
+    }
   }
 
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
@@ -372,9 +375,24 @@ export function parseAndValidateVertexServiceAccount(rawJsonStr) {
     return { valid: false, error: 'JSON 中的 type 字段不是 "service_account"。' };
   }
 
-  const projectId = typeof parsed.project_id === 'string' ? parsed.project_id.trim() : '';
-  const clientEmail = typeof parsed.client_email === 'string' ? parsed.client_email.trim() : '';
-  const privateKey = typeof parsed.private_key === 'string' ? parsed.private_key.trim() : '';
+  const projectId =
+    typeof parsed.project_id === 'string'
+      ? parsed.project_id.trim()
+      : typeof parsed.projectId === 'string'
+        ? parsed.projectId.trim()
+        : '';
+  const clientEmail =
+    typeof parsed.client_email === 'string'
+      ? parsed.client_email.trim()
+      : typeof parsed.clientEmail === 'string'
+        ? parsed.clientEmail.trim()
+        : '';
+  const privateKey =
+    typeof parsed.private_key === 'string'
+      ? parsed.private_key.trim()
+      : typeof parsed.privateKey === 'string'
+        ? parsed.privateKey.trim()
+        : '';
   const tokenUri =
     typeof parsed.token_uri === 'string' && parsed.token_uri.trim().startsWith('https://')
       ? parsed.token_uri.trim()
@@ -427,7 +445,27 @@ export function createVertexConfig(rawVertex) {
     };
   }
 
-  const rawJson = typeof src.serviceAccountJson === 'string' ? src.serviceAccountJson.trim() : '';
+  let rawJson = '';
+  if (typeof src.serviceAccountJson === 'string' && src.serviceAccountJson.trim()) {
+    rawJson = src.serviceAccountJson.trim();
+  } else if (src.serviceAccountJson && typeof src.serviceAccountJson === 'object') {
+    try {
+      rawJson = JSON.stringify(src.serviceAccountJson);
+    } catch {
+      rawJson = '';
+    }
+  } else if (
+    (typeof src.project_id === 'string' || typeof src.projectId === 'string') &&
+    (typeof src.client_email === 'string' || typeof src.clientEmail === 'string') &&
+    (typeof src.private_key === 'string' || typeof src.privateKey === 'string')
+  ) {
+    rawJson = JSON.stringify({
+      type: 'service_account',
+      project_id: (src.project_id || src.projectId || '').trim(),
+      client_email: (src.client_email || src.clientEmail || '').trim(),
+      private_key: (src.private_key || src.privateKey || '').trim(),
+    });
+  }
   if (rawJson) {
     const check = parseAndValidateVertexServiceAccount(rawJson);
     if (check.valid) {
@@ -596,6 +634,7 @@ function buildNormalizedChannelStates(rawMap) {
  *   scope: 'chat' | 'character' | 'global' | 'invalid';
  *   chatScopeKey: string;
  *   charScopeKey: string;
+ *   charScopeKeys: string[];
  *   accountScopeKey: string;
  *   needsRebind: boolean;
  * } | null}
@@ -617,7 +656,8 @@ export function normalizeMarkdownDocMeta(raw, opts = {}) {
     hasRawScope ||
     hasRawEnabled ||
     (typeof raw.chatScopeKey === 'string' && raw.chatScopeKey.trim() !== '') ||
-    (typeof raw.charScopeKey === 'string' && raw.charScopeKey.trim() !== '');
+    (typeof raw.charScopeKey === 'string' && raw.charScopeKey.trim() !== '') ||
+    (Array.isArray(raw.charScopeKeys) && raw.charScopeKeys.length > 0);
 
   const rawScopeStr = typeof raw.scope === 'string' ? raw.scope.trim() : '';
   const isValidScopeStr =
@@ -652,26 +692,47 @@ export function normalizeMarkdownDocMeta(raw, opts = {}) {
 
   const rawChatKey = typeof raw.chatScopeKey === 'string' ? raw.chatScopeKey.trim() : '';
   const rawCharKey = typeof raw.charScopeKey === 'string' ? raw.charScopeKey.trim() : '';
+  /** @type {string[]} */
+  const parsedCharKeys = [];
+  const seenCharKeys = new Set();
+  if (Array.isArray(raw.charScopeKeys)) {
+    for (const k of raw.charScopeKeys) {
+      const cleanK = typeof k === 'string' ? k.trim() : '';
+      if (cleanK && !seenCharKeys.has(cleanK)) {
+        seenCharKeys.add(cleanK);
+        parsedCharKeys.push(cleanK);
+      }
+    }
+  }
+  if (rawCharKey && !seenCharKeys.has(rawCharKey)) {
+    seenCharKeys.add(rawCharKey);
+    parsedCharKeys.unshift(rawCharKey);
+  }
   const accountScopeKey =
     typeof raw.accountScopeKey === 'string' ? raw.accountScopeKey.trim() : '';
 
   let chatScopeKey = '';
   let charScopeKey = '';
+  /** @type {string[]} */
+  let charScopeKeys = [];
 
   if (scope === 'chat') {
     chatScopeKey = rawChatKey;
-    charScopeKey = rawCharKey;
+    charScopeKey = rawCharKey || parsedCharKeys[0] || '';
+    charScopeKeys = charScopeKey ? [charScopeKey] : [];
     if (!chatScopeKey || !charScopeKey) {
       needsRebind = true;
     }
   } else if (scope === 'character') {
-    charScopeKey = rawCharKey;
-    if (!charScopeKey) {
+    charScopeKeys = parsedCharKeys;
+    charScopeKey = charScopeKeys[0] || '';
+    if (charScopeKeys.length === 0) {
       needsRebind = true;
     }
   } else if (scope === 'invalid') {
     chatScopeKey = rawChatKey;
     charScopeKey = rawCharKey;
+    charScopeKeys = parsedCharKeys;
   }
 
   if (needsRebind) {
@@ -697,6 +758,7 @@ export function normalizeMarkdownDocMeta(raw, opts = {}) {
     scope,
     chatScopeKey,
     charScopeKey,
+    charScopeKeys,
     accountScopeKey,
     needsRebind,
   };
@@ -784,6 +846,7 @@ export function createDefaultConfig() {
       lorebooks: [],
       globalSelectedWorldbooks: [],
       characterWorldbookBindings: {},
+      chatWorldbookBindings: {},
       constantPassthroughBooks: {},
       legacyGlobalMigrated: false,
       nonConstantOnly: true,
@@ -804,6 +867,7 @@ export function createDefaultConfig() {
     ui: {
       showInlineCard: true,
       showErrorToast: true,
+      showLiveStatusToast: true,
     },
     stage1Mock: {
       enabled: false,
@@ -939,6 +1003,58 @@ export function getChannelReadiness(cfg, providerId, accountHandle = '') {
     return { ready: true, label: '密钥已保存' };
   }
   return { ready: false, label: '未配置密钥' };
+}
+
+/**
+ * 统一检查当前配置是否具备可用的辅助模型渠道凭证（主检索、高频实时状态、低频自动整理与局势面板手动更新共用 v2.0.1 §1.2.1）
+ * - 严禁仅检查 apiKey 非空：完整支持 vertex_ai（服务账号 JSON / 仅会话内存凭证）、follow_main、各预设渠道及自定义渠道；
+ * - 若主渠道未就绪但已开启故障转移且存在已就绪备用渠道，同样视为可用。
+ *
+ * @param {Record<string, any>} [cfg]
+ * @param {any} [ctx]
+ * @returns {{ ready: boolean; provider: string; label: string; reason: string }}
+ */
+export function hasValidAuxiliaryCredentials(cfg, ctx = null) {
+  const effectiveCfg = cfg && typeof cfg === 'object' ? cfg : getConfig(() => ctx);
+  if (effectiveCfg?.stage1Mock?.enabled) {
+    return { ready: true, provider: 'mock', label: '离线演练 Mock', reason: 'ok' };
+  }
+  const accountHandle =
+    typeof ctx?.accountStorage?.handle === 'string' && ctx.accountStorage.handle.trim()
+      ? ctx.accountStorage.handle.trim()
+      : typeof ctx?.currentUser?.handle === 'string' && ctx.currentUser.handle.trim()
+        ? ctx.currentUser.handle.trim()
+        : typeof ctx?.userHandle === 'string' && ctx.userHandle.trim()
+          ? ctx.userHandle.trim()
+          : globalThis.__TAURITAVERN__?.api?.extension?.store
+            ? 'tauri-local'
+            : '';
+
+  const primaryId =
+    effectiveCfg?.activeProvider && CHANNEL_PRESETS[effectiveCfg.activeProvider]
+      ? effectiveCfg.activeProvider
+      : 'deepseek';
+  const primaryCheck = getChannelReadiness(effectiveCfg, primaryId, accountHandle);
+  if (primaryCheck.ready) {
+    return { ready: true, provider: primaryId, label: primaryCheck.label, reason: 'ok' };
+  }
+
+  if (effectiveCfg?.failover?.enabled && Array.isArray(effectiveCfg.failover.backupProviders)) {
+    for (const backupId of effectiveCfg.failover.backupProviders) {
+      if (typeof backupId !== 'string' || !CHANNEL_PRESETS[backupId]) continue;
+      const bCheck = getChannelReadiness(effectiveCfg, backupId, accountHandle);
+      if (bCheck.ready) {
+        return { ready: true, provider: backupId, label: bCheck.label, reason: 'ok' };
+      }
+    }
+  }
+
+  return {
+    ready: false,
+    provider: primaryId,
+    label: primaryCheck.label || '缺少辅助模型凭证',
+    reason: 'missing_auxiliary_credentials',
+  };
 }
 
 /**
@@ -1338,6 +1454,23 @@ export function migrateAndNormalizeConfig(raw) {
     }
   }
 
+  /** @type {Record<string, string[]>} */
+  const chatWorldbookBindings = {};
+  if (
+    dsRaw.chatWorldbookBindings &&
+    typeof dsRaw.chatWorldbookBindings === 'object' &&
+    !Array.isArray(dsRaw.chatWorldbookBindings)
+  ) {
+    for (const [rawKey, rawBooks] of Object.entries(dsRaw.chatWorldbookBindings)) {
+      const cleanKey = typeof rawKey === 'string' ? rawKey.trim() : '';
+      if (!cleanKey) continue;
+      const books = normalizeBookList(rawBooks);
+      if (books.length > 0) {
+        chatWorldbookBindings[cleanKey] = books;
+      }
+    }
+  }
+
   /** @type {Record<string, boolean>} */
   const constantPassthroughBooks = {};
   if (
@@ -1509,6 +1642,7 @@ export function migrateAndNormalizeConfig(raw) {
       lorebooks: [...globalSelectedWorldbooks],
       globalSelectedWorldbooks,
       characterWorldbookBindings,
+      chatWorldbookBindings,
       constantPassthroughBooks,
       legacyGlobalMigrated,
       nonConstantOnly: typeof dsRaw.nonConstantOnly === 'boolean' ? dsRaw.nonConstantOnly : true,
@@ -1531,6 +1665,8 @@ export function migrateAndNormalizeConfig(raw) {
         typeof raw?.ui?.showInlineCard === 'boolean' ? raw.ui.showInlineCard : true,
       showErrorToast:
         typeof raw?.ui?.showErrorToast === 'boolean' ? raw.ui.showErrorToast : true,
+      showLiveStatusToast:
+        typeof raw?.ui?.showLiveStatusToast === 'boolean' ? raw.ui.showLiveStatusToast : true,
     },
     stage1Mock: {
       enabled:
@@ -1980,18 +2116,38 @@ export function buildCharacterWorldbookBindingKey(accountScopeKey, charScopeKey)
 }
 
 /**
+ * 构建插件侧当前聊天专属外挂世界书绑定键 (v2.0.1 §2.1)
+ * @param {string} accountScopeKey
+ * @param {string} charScopeKey
+ * @param {string} chatScopeKey
+ * @returns {string}
+ */
+export function buildChatWorldbookBindingKey(accountScopeKey, charScopeKey, chatScopeKey) {
+  const cleanChat = typeof chatScopeKey === 'string' ? chatScopeKey.trim() : '';
+  if (!cleanChat) return '';
+  const cleanAcc =
+    typeof accountScopeKey === 'string' && accountScopeKey.trim()
+      ? accountScopeKey.trim()
+      : 'default-user';
+  const cleanChar = typeof charScopeKey === 'string' && charScopeKey.trim() ? charScopeKey.trim() : '_';
+  return `${cleanAcc}::chat::${cleanChar}::${cleanChat}`;
+}
+
+/**
  * 计算当前会话/角色下实际生效的插件外挂世界书去重并集（全局通用 + 当前角色专属 v1.7.0 §2.1）
  * - 角色身份无法确认或群聊时，不启用任何角色专属世界书，仅按全局通用列表生效
  * - 每本世界书在 effectiveBooks 中最多出现一次
  *
  * @param {Record<string, any>} cfg
- * @param {{ accountScopeKey?: string; charScopeKey?: string; isGroup?: boolean }} [scopeCtx]
+ * @param {{ accountScopeKey?: string; charScopeKey?: string; chatScopeKey?: string; isGroup?: boolean }} [scopeCtx]
  * @returns {{
  *   bindingKey: string;
+ *   chatBindingKey: string;
  *   globalBooks: string[];
  *   characterBooks: string[];
+ *   chatBooks: string[];
  *   effectiveBooks: string[];
- *   sourcesByBook: Record<string, Array<'global' | 'character'>>;
+ *   sourcesByBook: Record<string, Array<'global' | 'character' | 'chat'>>;
  * }}
  */
 export function resolveEffectiveWorldbooks(cfg, scopeCtx = {}) {
@@ -2020,6 +2176,15 @@ export function resolveEffectiveWorldbooks(cfg, scopeCtx = {}) {
         )
       : '';
 
+  const chatBindingKey =
+    !scopeCtx?.isGroup && scopeCtx?.chatScopeKey
+      ? buildChatWorldbookBindingKey(
+          scopeCtx.accountScopeKey || 'default-user',
+          scopeCtx.charScopeKey || '',
+          scopeCtx.chatScopeKey,
+        )
+      : '';
+
   const rawChar =
     bindingKey && Array.isArray(cfg?.dataSources?.characterWorldbookBindings?.[bindingKey])
       ? cfg.dataSources.characterWorldbookBindings[bindingKey]
@@ -2036,9 +2201,25 @@ export function resolveEffectiveWorldbooks(cfg, scopeCtx = {}) {
     characterBooks.push(clean);
   }
 
+  const rawChat =
+    chatBindingKey && Array.isArray(cfg?.dataSources?.chatWorldbookBindings?.[chatBindingKey])
+      ? cfg.dataSources.chatWorldbookBindings[chatBindingKey]
+      : [];
+
+  /** @type {string[]} */
+  const chatBooks = [];
+  const chatSeen = new Set();
+  for (const item of rawChat) {
+    if (typeof item !== 'string') continue;
+    const clean = item.trim();
+    if (!clean || chatSeen.has(clean)) continue;
+    chatSeen.add(clean);
+    chatBooks.push(clean);
+  }
+
   /** @type {string[]} */
   const effectiveBooks = [];
-  /** @type {Record<string, Array<'global' | 'character'>>} */
+  /** @type {Record<string, Array<'global' | 'character' | 'chat'>>} */
   const sourcesByBook = {};
 
   for (const book of characterBooks) {
@@ -2047,6 +2228,13 @@ export function resolveEffectiveWorldbooks(cfg, scopeCtx = {}) {
       effectiveBooks.push(book);
     }
     sourcesByBook[book].push('character');
+  }
+  for (const book of chatBooks) {
+    if (!sourcesByBook[book]) {
+      sourcesByBook[book] = [];
+      effectiveBooks.push(book);
+    }
+    sourcesByBook[book].push('chat');
   }
   for (const book of globalBooks) {
     if (!sourcesByBook[book]) {
@@ -2058,8 +2246,10 @@ export function resolveEffectiveWorldbooks(cfg, scopeCtx = {}) {
 
   return {
     bindingKey,
+    chatBindingKey,
     globalBooks,
     characterBooks,
+    chatBooks,
     effectiveBooks,
     sourcesByBook,
   };
@@ -2112,6 +2302,9 @@ export function setBookConstantPassthrough(getContextFn, bookName, enabled) {
  * @param {(
  *   | { mode: 'toggle_global'; book: string; selected: boolean }
  *   | { mode: 'toggle_character'; book: string; bindingKey: string; selected: boolean }
+ *   | { mode: 'toggle_characters'; book: string; bindingKeys?: string[]; charScopeKeys?: string[]; accountScopeKey?: string; selected: boolean }
+ *   | { mode: 'set_characters_books'; books: string[]; charScopeKeys: string[]; accountScopeKey?: string }
+ *   | { mode: 'toggle_chat'; book: string; chatBindingKey: string; selected: boolean }
  *   | { mode: 'move_global_to_character'; book: string; bindingKey: string }
  *   | { mode: 'move_character_to_global'; book: string; bindingKey: string }
  *   | { mode: 'keep_all_legacy_global' }
@@ -2137,9 +2330,40 @@ export function updateWorldbookBinding(getContextFn, action) {
       ) {
         draft.dataSources.characterWorldbookBindings = {};
       }
+      if (
+        !draft.dataSources.chatWorldbookBindings ||
+        typeof draft.dataSources.chatWorldbookBindings !== 'object'
+      ) {
+        draft.dataSources.chatWorldbookBindings = {};
+      }
 
       if (action.mode === 'keep_all_legacy_global') {
         draft.dataSources.legacyGlobalMigrated = false;
+        return;
+      }
+
+      if (action.mode === 'set_characters_books') {
+        const acc =
+          typeof action.accountScopeKey === 'string' && action.accountScopeKey.trim()
+            ? action.accountScopeKey.trim()
+            : 'default-user';
+        const cleanBooks = Array.from(
+          new Set(
+            (Array.isArray(action.books) ? action.books : [])
+              .map((b) => (typeof b === 'string' ? b.trim() : ''))
+              .filter(Boolean),
+          ),
+        );
+        const charKeys = Array.isArray(action.charScopeKeys) ? action.charScopeKeys : [];
+        for (const rawChar of charKeys) {
+          const bKey = buildCharacterWorldbookBindingKey(acc, rawChar);
+          if (!bKey) continue;
+          if (cleanBooks.length > 0) {
+            draft.dataSources.characterWorldbookBindings[bKey] = [...cleanBooks];
+          } else {
+            delete draft.dataSources.characterWorldbookBindings[bKey];
+          }
+        }
         return;
       }
 
@@ -2153,6 +2377,55 @@ export function updateWorldbookBinding(getContextFn, action) {
         draft.dataSources.lorebooks = [...next];
         if (next.length === 0) {
           draft.dataSources.legacyGlobalMigrated = false;
+        }
+        return;
+      }
+
+      if (action.mode === 'toggle_chat') {
+        const chatKey = typeof action.chatBindingKey === 'string' ? action.chatBindingKey.trim() : '';
+        if (!chatKey) return;
+        const curChatList = Array.isArray(draft.dataSources.chatWorldbookBindings[chatKey])
+          ? draft.dataSources.chatWorldbookBindings[chatKey]
+          : [];
+        const nextChat = curChatList.filter((/** @type {string} */ b) => b !== book);
+        if (action.selected) nextChat.push(book);
+        if (nextChat.length > 0) {
+          draft.dataSources.chatWorldbookBindings[chatKey] = nextChat;
+        } else {
+          delete draft.dataSources.chatWorldbookBindings[chatKey];
+        }
+        return;
+      }
+
+      if (action.mode === 'toggle_characters') {
+        const acc =
+          typeof action.accountScopeKey === 'string' && action.accountScopeKey.trim()
+            ? action.accountScopeKey.trim()
+            : 'default-user';
+        /** @type {string[]} */
+        const targetBindingKeys = [];
+        if (Array.isArray(action.bindingKeys)) {
+          for (const bk of action.bindingKeys) {
+            if (typeof bk === 'string' && bk.trim()) targetBindingKeys.push(bk.trim());
+          }
+        }
+        if (Array.isArray(action.charScopeKeys)) {
+          for (const ck of action.charScopeKeys) {
+            const bk = buildCharacterWorldbookBindingKey(acc, ck);
+            if (bk && !targetBindingKeys.includes(bk)) targetBindingKeys.push(bk);
+          }
+        }
+        for (const bk of targetBindingKeys) {
+          const curList = Array.isArray(draft.dataSources.characterWorldbookBindings[bk])
+            ? draft.dataSources.characterWorldbookBindings[bk]
+            : [];
+          const nextList = curList.filter((/** @type {string} */ b) => b !== book);
+          if (action.selected) nextList.push(book);
+          if (nextList.length > 0) {
+            draft.dataSources.characterWorldbookBindings[bk] = nextList;
+          } else {
+            delete draft.dataSources.characterWorldbookBindings[bk];
+          }
         }
         return;
       }

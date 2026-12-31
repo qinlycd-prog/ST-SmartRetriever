@@ -22,6 +22,8 @@ import {
   isCustomChannel,
 } from './modules/constants.js';
 import {
+  buildCharacterWorldbookBindingKey,
+  buildChatWorldbookBindingKey,
   clearSavedApiKey,
   clearVertexSessionCredentials,
   createVertexConfig,
@@ -55,6 +57,7 @@ import {
   getHostAccountScope,
   getHostContext,
   inspectHostWorldbookBindings,
+  listAvailableCharacters,
   listAvailableLorebooks,
   preloadHostPromptEnums,
   readHostLorebook,
@@ -102,12 +105,15 @@ import {
   bindFlowLifecycleHandlers,
   clearAllInlineCardSnapshots,
   clearMemoryDebugPreview,
+  dismissLiveStatusToast,
   executeGenerateInterceptor,
   getDebugStateSnapshot,
+  getLiveStatusToastState,
   recordTestConnectionDiagnostic,
   subscribeDebugState,
   subscribeFailureNotices,
   subscribeInlineCards,
+  subscribeLiveStatusToast,
 } from './modules/flowController.js';
 
 /**
@@ -131,8 +137,28 @@ export async function stSmartRetrieverInterceptor(chat, contextSize, abort, type
 let mountedPanelRoot = null;
 /** @type {HTMLElement | null} */
 let mountedWorkspaceRoot = null;
+/** @type {HTMLElement | null} */
+let mountedTopToastRoot = null;
+/** @type {ReturnType<typeof setTimeout> | null} */
+let topToastAutoHideTimer = null;
 let mountInProgress = false;
 let runtimeUiSubscriptionsBound = false;
+
+/** 世界书与文档三档分段绑定及角色卡多选状态 (v2.0.1 §2.1 & H03) */
+/** @type {'character' | 'chat' | 'global'} */
+let activeWbScopeMode = 'character';
+/** @type {Set<string>} */
+const selectedWbCharKeys = new Set();
+let wbCharSelectionTouched = false;
+/** @type {Set<string>} */
+const pendingWbUnassignedBooks = new Set();
+
+/** @type {Set<string>} */
+const selectedMdImportCharKeys = new Set();
+let mdImportCharSelectionTouched = false;
+
+/** @type {Set<string>} */
+const selectedMdEditCharKeys = new Set();
 
 /** 全屏工作台运行时状态（隐藏保活，绝不销毁未落盘草稿） */
 const WORKSPACE_PANEL_IDS = Object.freeze([
@@ -408,9 +434,18 @@ function buildInlineCardElement(snapshot, prevState = {}) {
       snapshot.reason === 'docs_quarantined');
   const expanded = Boolean(prevState.expanded);
   const hasMemories = Array.isArray(snapshot.memories) && snapshot.memories.length > 0;
+  const liveCfgForCard = getConfig(getHostContext);
+  const isMemoryFeatureOn = Boolean(
+    snapshot.memoryFeatureEnabled ??
+      (liveCfgForCard?.memoryConfig?.enabled ||
+        (liveCfgForCard?.memoryConfig?.liveStateTriggerMode &&
+          liveCfgForCard.memoryConfig.liveStateTriggerMode !== 'off') ||
+        (liveCfgForCard?.memoryConfig?.autoMemoryTriggerMode &&
+          liveCfgForCard.memoryConfig.autoMemoryTriggerMode !== 'off')),
+  );
   /** @type {'summary' | 'archive' | 'memory'} */
   let activeTab =
-    prevState.activeTab === 'archive' || (prevState.activeTab === 'memory' && hasMemories)
+    prevState.activeTab === 'archive' || prevState.activeTab === 'memory'
       ? prevState.activeTab
       : 'summary';
   if (isError) {
@@ -555,20 +590,24 @@ function buildInlineCardElement(snapshot, prevState = {}) {
     bodyEl.appendChild(unverifiedNote);
   }
 
-  // 2B. 两字短 Tab 栏（数据驱动：无记忆时不渲染空「前尘」Tab；有前尘时亮出「提要 | 卷宗 (N) | 前尘 (K)」）
+  // 2B. 短 Tab 栏（v2.0.1 §2.2 & H04：常驻渲染第 3 个「前尘」Tab：有条目显示 前尘 (K)，已开启无条目显示 前尘 (0)，全关显示 前尘 (未开)）
   const archiveEntries = snapshot.includedEntries.filter((e) => e.source !== 'memory');
   const tabBar = document.createElement('div');
   tabBar.className = 'st-sr-ic-tabs';
   tabBar.setAttribute('role', 'tablist');
 
-  /** @type {Array<{ id: 'summary' | 'archive' | 'memory'; label: string }>} */
+  const memoryTabLabel = hasMemories
+    ? `前尘 (${snapshot.memories.length})`
+    : isMemoryFeatureOn
+      ? '前尘 (0)'
+      : '前尘 (未开)';
+
+  /** @type {Array<{ id: 'summary' | 'archive' | 'memory'; label: string; muted?: boolean }>} */
   const tabDefs = [
     { id: 'summary', label: '提要' },
     { id: 'archive', label: `卷宗 (${archiveEntries.length})` },
+    { id: 'memory', label: memoryTabLabel, muted: !hasMemories && !isMemoryFeatureOn },
   ];
-  if (hasMemories) {
-    tabDefs.push({ id: 'memory', label: `前尘 (${snapshot.memories.length})` });
-  }
 
   /** @type {Map<string, HTMLButtonElement>} */
   const tabButtons = new Map();
@@ -588,7 +627,7 @@ function buildInlineCardElement(snapshot, prevState = {}) {
   for (const def of tabDefs) {
     const btn = document.createElement('button');
     btn.type = 'button';
-    btn.className = 'st-sr-ic-tab';
+    btn.className = def.muted ? 'st-sr-ic-tab is-muted' : 'st-sr-ic-tab';
     btn.setAttribute('role', 'tab');
     btn.setAttribute('data-sr-tab-btn', def.id);
     btn.setAttribute('aria-selected', def.id === activeTab ? 'true' : 'false');
@@ -788,13 +827,14 @@ function buildInlineCardElement(snapshot, prevState = {}) {
   tabPanels.set('archive', archivePanel);
   bodyEl.appendChild(archivePanel);
 
-  // 2E. 「前尘」Tab 面板（数据驱动亮出，展示 纪要·衔接 / 纪要 / 人物·新NPC / 人物 / 任务·进行中 / 任务·归档 角标 v2.0 Batch 1B §2.4.3）
+  // 2E. 「前尘」Tab 面板（常驻挂载：有条目展示卡片，开启但 0 条目展示明确空态说明，全关展示未开启说明 v2.0.1 §2.2 & H04）
+  const memoryPanel = document.createElement('div');
+  memoryPanel.className = 'st-sr-ic-panel';
+  memoryPanel.setAttribute('role', 'tabpanel');
+  memoryPanel.setAttribute('data-sr-tab-panel', 'memory');
+  memoryPanel.hidden = activeTab !== 'memory';
+
   if (hasMemories) {
-    const memoryPanel = document.createElement('div');
-    memoryPanel.className = 'st-sr-ic-panel';
-    memoryPanel.setAttribute('role', 'tabpanel');
-    memoryPanel.setAttribute('data-sr-tab-panel', 'memory');
-    memoryPanel.hidden = activeTab !== 'memory';
     for (const mem of snapshot.memories) {
       const itemEl = document.createElement('div');
       itemEl.className = 'st-sr-ic-entry';
@@ -810,7 +850,11 @@ function buildInlineCardElement(snapshot, prevState = {}) {
       tagsBox.className = 'st-sr-ic-entry-tags';
 
       const memKind =
-        typeof mem === 'object' && (mem?.memoryKind === 'character' || mem?.memoryKind === 'quest')
+        typeof mem === 'object' &&
+        (mem?.memoryKind === 'character' ||
+          mem?.memoryKind === 'quest' ||
+          mem?.memoryKind === 'faction' ||
+          mem?.memoryKind === 'live_state')
           ? mem.memoryKind
           : 'summary';
       const isRecentCont = typeof mem === 'object' && mem?.memoryMode === 'recent_continuity';
@@ -819,7 +863,11 @@ function buildInlineCardElement(snapshot, prevState = {}) {
       srcTag.className = 'st-sr-ic-source-tag';
       srcTag.setAttribute('data-source', 'memory');
       srcTag.setAttribute('data-memory-kind', memKind);
-      if (memKind === 'character') {
+      if (memKind === 'live_state') {
+        srcTag.textContent = '实时状态';
+      } else if (memKind === 'faction') {
+        srcTag.textContent = '势力';
+      } else if (memKind === 'character') {
         srcTag.textContent = mem?.sourceOrigin === 'new_npc' ? '人物·新NPC' : '人物';
       } else if (memKind === 'quest') {
         srcTag.textContent = mem?.questStatus === 'active' ? '任务·进行中' : '任务·归档';
@@ -829,7 +877,8 @@ function buildInlineCardElement(snapshot, prevState = {}) {
 
       const modeTag = document.createElement('span');
       modeTag.className = 'st-sr-ic-mode-tag';
-      modeTag.textContent = isRecentCont ? '近期衔接' : '按需召回';
+      modeTag.textContent =
+        memKind === 'live_state' ? '高频锚点' : isRecentCont ? '近期衔接' : '按需召回';
 
       tagsBox.appendChild(srcTag);
       tagsBox.appendChild(modeTag);
@@ -853,9 +902,16 @@ function buildInlineCardElement(snapshot, prevState = {}) {
       itemEl.appendChild(memBody);
       memoryPanel.appendChild(itemEl);
     }
-    tabPanels.set('memory', memoryPanel);
-    bodyEl.appendChild(memoryPanel);
+  } else {
+    const emptyMemEl = document.createElement('div');
+    emptyMemEl.className = 'st-sr-ic-muted st-sr-ic-memory-empty';
+    emptyMemEl.textContent = isMemoryFeatureOn
+      ? '前尘记忆已开启 · 本轮暂无已落盘记忆或实时状态'
+      : '前尘记忆与高频实时状态当前均未开启（可在工作台「前尘·记忆」中开启）。';
+    memoryPanel.appendChild(emptyMemEl);
   }
+  tabPanels.set('memory', memoryPanel);
+  bodyEl.appendChild(memoryPanel);
 
   card.appendChild(bodyEl);
 
@@ -921,11 +977,121 @@ function mountOrUpdateInlineCardElement(snapshot) {
 }
 
 /**
+ * 确保聊天顶部非阻断实时进度与结果浮条挂载在 document.body 顶层并同步状态 (v2.0.1 §2.3 & H05)
+ * @param {HTMLElement | null} [templateEl]
+ * @returns {HTMLElement | null}
+ */
+function ensureTopStatusToastMounted(templateEl = null) {
+  if (typeof document === 'undefined' || !document.body) return null;
+  const existing = document.getElementById('st_sr_top_status_toast');
+  if (existing instanceof HTMLElement) {
+    mountedTopToastRoot = existing;
+  } else if (templateEl instanceof HTMLElement) {
+    document.body.appendChild(templateEl);
+    mountedTopToastRoot = templateEl;
+  } else {
+    const el = document.createElement('div');
+    el.id = 'st_sr_top_status_toast';
+    el.className = 'st-sr-top-toast';
+    el.setAttribute('role', 'status');
+    el.setAttribute('aria-live', 'polite');
+    el.dataset.phase = 'clear';
+    el.hidden = true;
+
+    const spin = document.createElement('span');
+    spin.id = 'st_sr_top_status_spinner';
+    spin.className = 'st-sr-top-toast-spinner';
+    spin.setAttribute('aria-hidden', 'true');
+
+    const txt = document.createElement('span');
+    txt.id = 'st_sr_top_status_text';
+    txt.className = 'st-sr-top-toast-text';
+
+    const close = document.createElement('span');
+    close.id = 'st_sr_top_status_close';
+    close.className = 'st-sr-top-toast-close';
+    close.setAttribute('aria-hidden', 'true');
+    close.textContent = '×';
+
+    el.append(spin, txt, close);
+    document.body.appendChild(el);
+    mountedTopToastRoot = el;
+  }
+
+  if (mountedTopToastRoot && !mountedTopToastRoot.dataset.boundClick) {
+    mountedTopToastRoot.dataset.boundClick = 'true';
+    mountedTopToastRoot.addEventListener('click', () => {
+      if (mountedTopToastRoot?.dataset.phase === 'error') {
+        dismissLiveStatusToast();
+      }
+    });
+  }
+  return mountedTopToastRoot;
+}
+
+/**
+ * 渲染聊天顶部非阻断实时进度与结果浮条
+ * @param {import('./modules/flowController.js').LiveStatusToastState} state
+ */
+function renderTopStatusToastUI(state) {
+  if (topToastAutoHideTimer !== null) {
+    clearTimeout(topToastAutoHideTimer);
+    topToastAutoHideTimer = null;
+  }
+  const cfg = getConfig(getHostContext);
+  const toastEl = ensureTopStatusToastMounted();
+  if (!toastEl) return;
+
+  const spinnerEl =
+    /** @type {HTMLElement | null} */ (toastEl.querySelector('#st_sr_top_status_spinner')) ||
+    queryPanelEl('st_sr_top_status_spinner');
+  const textEl =
+    /** @type {HTMLElement | null} */ (toastEl.querySelector('#st_sr_top_status_text')) ||
+    queryPanelEl('st_sr_top_status_text');
+  const closeEl =
+    /** @type {HTMLElement | null} */ (toastEl.querySelector('#st_sr_top_status_close')) ||
+    queryPanelEl('st_sr_top_status_close');
+
+  if (cfg?.ui?.showLiveStatusToast === false || !state?.visible || state.phase === 'clear' || !state.text) {
+    toastEl.hidden = true;
+    toastEl.dataset.phase = 'clear';
+    if (textEl) textEl.textContent = '';
+    if (spinnerEl) spinnerEl.hidden = true;
+    if (closeEl) closeEl.hidden = true;
+    return;
+  }
+
+  toastEl.hidden = false;
+  toastEl.dataset.phase = state.phase;
+  toastEl.dataset.kind = state.kind || 'retrieval';
+  if (textEl) textEl.textContent = state.text;
+  if (spinnerEl) spinnerEl.hidden = state.phase !== 'running';
+  if (closeEl) closeEl.hidden = state.phase !== 'error';
+
+  if (state.phase === 'success') {
+    topToastAutoHideTimer = setTimeout(() => {
+      topToastAutoHideTimer = null;
+      dismissLiveStatusToast();
+    }, 2300);
+  } else if (state.phase === 'error') {
+    topToastAutoHideTimer = setTimeout(() => {
+      topToastAutoHideTimer = null;
+      dismissLiveStatusToast();
+    }, 3800);
+  }
+}
+
+/**
  * 绑定内联折叠卡与失败 Toast 运行时订阅（独立于设置抽屉挂载，确保首次发送即生效）
  */
 function bindRuntimeInlineAndToastSubscriptions() {
   if (runtimeUiSubscriptionsBound) return;
   runtimeUiSubscriptionsBound = true;
+
+  subscribeLiveStatusToast((state) => {
+    renderTopStatusToastUI(state);
+  });
+  renderTopStatusToastUI(getLiveStatusToastState());
 
   subscribeInlineCards((ev) => {
     if (ev.type === 'clear_all') {
@@ -1392,15 +1558,110 @@ async function refreshOverlapWarningUI(preInspected = null) {
 }
 
 /**
+ * 渲染通用角色卡多选勾选列表（供「卷宗·世界书」、文档导入与文档编辑复用 v2.0.1 §2.1 & H03）
+ * @param {{
+ *   listEl: HTMLElement | null;
+ *   searchEl: HTMLInputElement | null;
+ *   selectedSet: Set<string>;
+ *   extraCharKeys?: string[];
+ *   onToggle: (charScopeKey: string, checked: boolean) => void;
+ * }} params
+ */
+function renderCharacterMultiSelectChecklist(params) {
+  const { listEl, searchEl, selectedSet, extraCharKeys = [], onToggle } = params;
+  if (!listEl) return;
+
+  const ctx = getHostContext();
+  const hostChars = listAvailableCharacters(ctx);
+  const byKey = new Map(hostChars.map((c) => [c.charScopeKey, c]));
+  for (const extraKey of extraCharKeys) {
+    const clean = typeof extraKey === 'string' ? extraKey.trim() : '';
+    if (clean && !byKey.has(clean)) {
+      byKey.set(clean, { charScopeKey: clean, name: clean, avatar: clean, isCurrent: false });
+    }
+  }
+  for (const selKey of selectedSet) {
+    const clean = typeof selKey === 'string' ? selKey.trim() : '';
+    if (clean && !byKey.has(clean)) {
+      byKey.set(clean, { charScopeKey: clean, name: clean, avatar: clean, isCurrent: false });
+    }
+  }
+
+  const query = (searchEl?.value || '').trim().toLowerCase();
+  const allItems = Array.from(byKey.values()).filter((item) => {
+    if (!query) return true;
+    return (
+      item.name.toLowerCase().includes(query) ||
+      item.charScopeKey.toLowerCase().includes(query)
+    );
+  });
+
+  listEl.replaceChildren();
+  if (allItems.length === 0) {
+    const hint = document.createElement('div');
+    hint.className = 'st-sr-hint';
+    hint.textContent = query ? '（无匹配的角色卡）' : '（当前宿主暂无可选角色卡）';
+    listEl.appendChild(hint);
+    return;
+  }
+
+  for (const ch of allItems) {
+    const isChecked = selectedSet.has(ch.charScopeKey);
+    const label = document.createElement('label');
+    label.className = isChecked ? 'st-sr-char-check-item is-selected' : 'st-sr-char-check-item';
+    label.dataset.charScopeKey = ch.charScopeKey;
+
+    const left = document.createElement('span');
+    left.className = 'st-sr-char-check-left';
+
+    const cb = document.createElement('input');
+    cb.type = 'checkbox';
+    cb.checked = isChecked;
+    cb.dataset.charScopeKey = ch.charScopeKey;
+    cb.addEventListener('change', () => {
+      onToggle(ch.charScopeKey, cb.checked);
+    });
+
+    const nameSpan = document.createElement('span');
+    nameSpan.className = 'st-sr-char-check-name';
+    nameSpan.textContent = ch.name === ch.charScopeKey ? ch.name : `${ch.name} (${ch.charScopeKey})`;
+
+    left.append(cb, nameSpan);
+    label.appendChild(left);
+
+    if (ch.isCurrent) {
+      const curBadge = document.createElement('span');
+      curBadge.className = 'st-sr-badge st-sr-badge-accent';
+      curBadge.textContent = '当前会话';
+      label.appendChild(curBadge);
+    }
+
+    listEl.appendChild(label);
+  }
+}
+
+/**
  * 刷新并纯文本渲染分层外挂世界书列表（当前角色专属 + 全局通用 + 双绑状态 + 按书蓝灯直通 v1.7.0 §2.1–§2.3）
  * @param {{ forceHostRefresh?: boolean }} [opts]
  */
 async function renderLorebookChecklistUI(opts = {}) {
   const genAtStart = uiSessionGeneration;
   const globalListEl = queryPanelEl('st_sr_lorebook_list');
+  const globalGroupEl = queryPanelEl('st_sr_global_lorebook_group');
+  const globalHeadingEl = queryPanelEl('st_sr_global_lorebook_heading');
   const charListEl = queryPanelEl('st_sr_char_lorebook_list');
   const charGroupEl = queryPanelEl('st_sr_char_lorebook_group');
   const charHeadingEl = queryPanelEl('st_sr_char_lorebook_heading');
+  const chatListEl = queryPanelEl('st_sr_chat_lorebook_list');
+  const chatGroupEl = queryPanelEl('st_sr_chat_lorebook_group');
+  const chatHeadingEl = queryPanelEl('st_sr_chat_lorebook_heading');
+  const wbScopeSegEl = queryPanelEl('st_sr_wb_scope_seg');
+  const wbScopeCharBtn = queryPanelEl('st_sr_wb_scope_char');
+  const wbScopeChatBtn = queryPanelEl('st_sr_wb_scope_chat');
+  const wbScopeGlobalBtn = queryPanelEl('st_sr_wb_scope_global');
+  const wbCharPickerEl = queryPanelEl('st_sr_wb_char_picker');
+  const wbCharSearchEl = /** @type {HTMLInputElement | null} */ (queryPanelEl('st_sr_wb_char_search'));
+  const wbCharListEl = queryPanelEl('st_sr_wb_char_list');
   const scopeHintEl = queryPanelEl('st_sr_lorebook_scope_hint');
   const legacyBannerEl = queryPanelEl('st_sr_legacy_global_banner');
   if (!globalListEl) return;
@@ -1409,13 +1670,83 @@ async function renderLorebookChecklistUI(opts = {}) {
   const cfg = getConfig(getHostContext);
   const scopeCtx = getActiveDocumentScopeContext(ctx);
   const accountScope = getHostAccountScope(ctx);
+
+  if (!wbCharSelectionTouched && !scopeCtx.isGroup && scopeCtx.charScopeKey) {
+    selectedWbCharKeys.clear();
+    selectedWbCharKeys.add(scopeCtx.charScopeKey);
+  }
+
+  // 提取配置中已有绑定的角色键以便未进聊天时也可管理
+  /** @type {string[]} */
+  const existingBoundCharKeys = [];
+  const accPrefix = `${accountScope.handle || 'default-user'}::`;
+  for (const bKey of Object.keys(cfg.dataSources?.characterWorldbookBindings || {})) {
+    if (bKey.startsWith(accPrefix)) {
+      const ck = bKey.slice(accPrefix.length).trim();
+      if (ck) existingBoundCharKeys.push(ck);
+    }
+  }
+
+  if (wbScopeSegEl) {
+    for (const [mode, btn] of [
+      ['character', wbScopeCharBtn],
+      ['chat', wbScopeChatBtn],
+      ['global', wbScopeGlobalBtn],
+    ]) {
+      if (btn) {
+        const active = activeWbScopeMode === mode;
+        btn.classList.toggle('is-active', active);
+        btn.setAttribute('aria-selected', active ? 'true' : 'false');
+      }
+    }
+  }
+  if (wbCharPickerEl) {
+    wbCharPickerEl.hidden = activeWbScopeMode !== 'character';
+  }
+
+  renderCharacterMultiSelectChecklist({
+    listEl: wbCharListEl,
+    searchEl: wbCharSearchEl,
+    selectedSet: selectedWbCharKeys,
+    extraCharKeys: existingBoundCharKeys,
+    onToggle: (charKey, checked) => {
+      wbCharSelectionTouched = true;
+      if (checked) {
+        selectedWbCharKeys.add(charKey);
+        if (pendingWbUnassignedBooks.size > 0) {
+          for (const book of pendingWbUnassignedBooks) {
+            updateWorldbookBinding(getHostContext, {
+              mode: 'toggle_characters',
+              book,
+              charScopeKeys: [charKey],
+              accountScopeKey: accountScope.handle,
+              selected: true,
+            });
+          }
+          pendingWbUnassignedBooks.clear();
+        }
+      } else {
+        selectedWbCharKeys.delete(charKey);
+      }
+      void renderLorebookChecklistUI({ forceHostRefresh: false });
+    },
+  });
+
   const resolved = resolveEffectiveWorldbooks(cfg, {
     accountScopeKey: accountScope.handle,
     charScopeKey: scopeCtx.charScopeKey,
+    chatScopeKey: scopeCtx.chatScopeKey,
     isGroup: scopeCtx.isGroup,
   });
 
-  const canBindCharacter = Boolean(resolved.bindingKey && !scopeCtx.isGroup);
+  const targetCharKeys =
+    selectedWbCharKeys.size > 0
+      ? Array.from(selectedWbCharKeys)
+      : !scopeCtx.isGroup && scopeCtx.charScopeKey
+        ? [scopeCtx.charScopeKey]
+        : [];
+  const canBindCharacter = targetCharKeys.length > 0;
+  const canBindChat = Boolean(resolved.chatBindingKey && !scopeCtx.isGroup);
   const injectionMode =
     cfg.retrieval?.injectionMode === 'native_trigger' ? 'native_trigger' : 'cache_first';
 
@@ -1423,16 +1754,24 @@ async function renderLorebookChecklistUI(opts = {}) {
     if (scopeCtx.isGroup) {
       scopeHintEl.textContent = '当前为群聊环境：不启用角色专属外挂书，仅全局通用外挂书生效。';
     } else if (canBindCharacter) {
-      scopeHintEl.textContent = `当前角色标识：${scopeCtx.charScopeKey} · 运行时自动合并「角色专属 + 全局通用」去重生效`;
+      scopeHintEl.textContent = `已选角色卡：${targetCharKeys.join('、')} · 运行时自动合并「角色专属 + 当前聊天 + 全局通用」去重生效`;
     } else {
-      scopeHintEl.textContent = '当前未检测到激活角色：不启用角色专属外挂书，仅全局通用外挂书生效。';
+      scopeHintEl.textContent = '未进入角色会话时，可在上方「指定角色卡」直接勾选 1 或多张角色卡完成绑定。';
     }
   }
 
   if (charHeadingEl) {
     charHeadingEl.textContent = canBindCharacter
-      ? `当前角色专属外挂书（${scopeCtx.charScopeKey}）`
-      : '当前角色专属外挂书（未打开角色）';
+      ? `指定角色卡专属外挂书（${targetCharKeys.join('、')}）`
+      : '指定角色卡专属外挂书（请先在上方勾选目标角色卡）';
+  }
+  if (chatHeadingEl) {
+    chatHeadingEl.textContent = canBindChat
+      ? `当前聊天专属外挂书（${scopeCtx.chatScopeKey}）`
+      : '当前聊天专属外挂书（未打开单聊会话）';
+  }
+  if (globalHeadingEl) {
+    globalHeadingEl.textContent = '全局通用外挂书';
   }
 
   if (legacyBannerEl) {
@@ -1449,8 +1788,22 @@ async function renderLorebookChecklistUI(opts = {}) {
 
   const availableSet = new Set(available);
   const globalSet = new Set(resolved.globalBooks);
-  const charSet = new Set(resolved.characterBooks);
-  const rawNames = Array.from(new Set([...available, ...resolved.characterBooks, ...resolved.globalBooks]));
+  const chatSet = new Set(resolved.chatBooks || []);
+  const charSet = new Set();
+  if (targetCharKeys.length > 0) {
+    for (const ck of targetCharKeys) {
+      const bk = buildCharacterWorldbookBindingKey(accountScope.handle, ck);
+      const list = cfg.dataSources?.characterWorldbookBindings?.[bk] || [];
+      for (const b of list) {
+        if (typeof b === 'string' && b.trim()) charSet.add(b.trim());
+      }
+    }
+  } else {
+    for (const b of pendingWbUnassignedBooks) charSet.add(b);
+  }
+  const rawNames = Array.from(
+    new Set([...available, ...Array.from(charSet), ...Array.from(chatSet), ...resolved.globalBooks]),
+  );
 
   // 只读统计当前已勾选世界书的蓝灯（常驻）条数、Token 估算与特殊属性提示，同时排除改名后的专属前尘记忆书 (v2.0 Batch 1A §2.1.2)
   /** @type {Map<string, { totalEnabledConstants: number; estimatedTokens: number; specialWarningCount: number }>} */
@@ -1488,11 +1841,16 @@ async function renderLorebookChecklistUI(opts = {}) {
   /**
    * 构造单本世界书卡片 DOM（纯 DOM，零 innerHTML）
    * @param {string} bookName
-   * @param {'character' | 'global'} sectionType
+   * @param {'character' | 'chat' | 'global'} sectionType
    * @returns {HTMLElement}
    */
   const createBookCard = (bookName, sectionType) => {
-    const isSelected = sectionType === 'character' ? charSet.has(bookName) : globalSet.has(bookName);
+    const isSelected =
+      sectionType === 'character'
+        ? charSet.has(bookName)
+        : sectionType === 'chat'
+          ? chatSet.has(bookName)
+          : globalSet.has(bookName);
     const isInBoth = charSet.has(bookName) && globalSet.has(bookName);
     const hostScopeLabel = hostBindings.formatScopesForBook(bookName);
     const isHostBound = Boolean(hostScopeLabel);
@@ -1514,13 +1872,28 @@ async function renderLorebookChecklistUI(opts = {}) {
     const checkbox = document.createElement('input');
     checkbox.type = 'checkbox';
     checkbox.checked = isSelected;
-    checkbox.disabled = sectionType === 'character' && !canBindCharacter;
+    checkbox.disabled =
+      (sectionType === 'character' && scopeCtx.isGroup) ||
+      (sectionType === 'chat' && !canBindChat);
     checkbox.addEventListener('change', () => {
       if (sectionType === 'character') {
+        if (targetCharKeys.length > 0) {
+          updateWorldbookBinding(getHostContext, {
+            mode: 'toggle_characters',
+            book: bookName,
+            charScopeKeys: targetCharKeys,
+            accountScopeKey: accountScope.handle,
+            selected: checkbox.checked,
+          });
+        } else {
+          if (checkbox.checked) pendingWbUnassignedBooks.add(bookName);
+          else pendingWbUnassignedBooks.delete(bookName);
+        }
+      } else if (sectionType === 'chat') {
         updateWorldbookBinding(getHostContext, {
-          mode: 'toggle_character',
+          mode: 'toggle_chat',
           book: bookName,
-          bindingKey: resolved.bindingKey,
+          chatBindingKey: resolved.chatBindingKey,
           selected: checkbox.checked,
         });
       } else {
@@ -1559,10 +1932,13 @@ async function renderLorebookChecklistUI(opts = {}) {
       moveBtn.dataset.action = 'move_global_to_character';
       moveBtn.textContent = '改绑当前角色';
       moveBtn.addEventListener('click', () => {
+        const primaryBindKey =
+          resolved.bindingKey ||
+          buildCharacterWorldbookBindingKey(accountScope.handle, targetCharKeys[0]);
         updateWorldbookBinding(getHostContext, {
           mode: 'move_global_to_character',
           book: bookName,
-          bindingKey: resolved.bindingKey,
+          bindingKey: primaryBindKey,
         });
         void renderLorebookChecklistUI({ forceHostRefresh: false });
       });
@@ -1574,10 +1950,13 @@ async function renderLorebookChecklistUI(opts = {}) {
       moveBtn.dataset.action = 'move_character_to_global';
       moveBtn.textContent = '移至全局';
       moveBtn.addEventListener('click', () => {
+        const primaryBindKey =
+          resolved.bindingKey ||
+          buildCharacterWorldbookBindingKey(accountScope.handle, targetCharKeys[0]);
         updateWorldbookBinding(getHostContext, {
           mode: 'move_character_to_global',
           book: bookName,
-          bindingKey: resolved.bindingKey,
+          bindingKey: primaryBindKey,
         });
         void renderLorebookChecklistUI({ forceHostRefresh: false });
       });
@@ -1658,14 +2037,12 @@ async function renderLorebookChecklistUI(opts = {}) {
   if (charListEl) {
     charListEl.replaceChildren();
     if (charGroupEl) {
-      charGroupEl.hidden = false;
+      charGroupEl.hidden = activeWbScopeMode !== 'character';
     }
-    if (!canBindCharacter) {
+    if (scopeCtx.isGroup) {
       const hint = document.createElement('div');
       hint.className = 'st-sr-hint';
-      hint.textContent = scopeCtx.isGroup
-        ? '群聊模式不启用角色专属外挂书。'
-        : '进入任意单聊角色后，可在此为该角色绑定专属外挂世界书（不会修改角色卡文件）。';
+      hint.textContent = '群聊模式不启用角色专属外挂书。';
       charListEl.appendChild(hint);
     } else if (allNames.length === 0) {
       const emptyMsg = document.createElement('div');
@@ -1673,12 +2050,41 @@ async function renderLorebookChecklistUI(opts = {}) {
       emptyMsg.textContent = '当前未发现可用世界书（可点击右上角“刷新世界书”重试）。';
       charListEl.appendChild(emptyMsg);
     } else {
+      if (!canBindCharacter) {
+        const hint = document.createElement('div');
+        hint.className = 'st-sr-hint';
+        hint.textContent = '请在上方「指定角色卡」列表中勾选 1 或多张角色卡以绑定角色专属世界书。';
+        charListEl.appendChild(hint);
+      }
       for (const bookName of allNames) {
         charListEl.appendChild(createBookCard(bookName, 'character'));
       }
     }
   }
 
+  if (chatListEl && chatGroupEl) {
+    chatListEl.replaceChildren();
+    chatGroupEl.hidden = activeWbScopeMode !== 'chat';
+    if (!canBindChat) {
+      const hint = document.createElement('div');
+      hint.className = 'st-sr-hint';
+      hint.textContent = '当前未打开单聊会话，无法绑定到「当前聊天」；可改选「指定角色卡」或「全局生效」。';
+      chatListEl.appendChild(hint);
+    } else if (allNames.length === 0) {
+      const emptyMsg = document.createElement('div');
+      emptyMsg.className = 'st-sr-hint';
+      emptyMsg.textContent = '当前未发现可用世界书。';
+      chatListEl.appendChild(emptyMsg);
+    } else {
+      for (const bookName of allNames) {
+        chatListEl.appendChild(createBookCard(bookName, 'chat'));
+      }
+    }
+  }
+
+  if (globalGroupEl) {
+    globalGroupEl.hidden = activeWbScopeMode !== 'global';
+  }
   globalListEl.replaceChildren();
   if (allNames.length === 0) {
     const emptyMsg = document.createElement('div');
@@ -1701,18 +2107,78 @@ async function renderLorebookChecklistUI(opts = {}) {
  */
 function syncImportScopeSelectorUI(opts = {}) {
   const scopeSelect = /** @type {HTMLSelectElement | null} */ (queryPanelEl('st_sr_md_import_scope'));
+  const segEl = queryPanelEl('st_sr_md_import_scope_seg');
+  const segCharBtn = queryPanelEl('st_sr_md_import_scope_char');
+  const segChatBtn = queryPanelEl('st_sr_md_import_scope_chat');
+  const segGlobalBtn = queryPanelEl('st_sr_md_import_scope_global');
+  const charPickerEl = queryPanelEl('st_sr_md_import_char_picker');
+  const charSearchEl = /** @type {HTMLInputElement | null} */ (queryPanelEl('st_sr_md_import_char_search'));
+  const charListEl = queryPanelEl('st_sr_md_import_char_list');
   const hintEl = queryPanelEl('st_sr_md_scope_context_hint');
-  const scopeCtx = getActiveDocumentScopeContext(getHostContext());
+  const ctx = getHostContext();
+  const scopeCtx = getActiveDocumentScopeContext(ctx);
+
+  if (!mdImportCharSelectionTouched || opts.resetSelection) {
+    selectedMdImportCharKeys.clear();
+    if (!scopeCtx.isGroup && scopeCtx.charScopeKey) {
+      selectedMdImportCharKeys.add(scopeCtx.charScopeKey);
+    }
+  }
 
   if (scopeSelect && (opts.resetSelection || !scopeSelect.dataset.userTouched)) {
-    scopeSelect.value = scopeCtx.defaultImportScope;
+    const availableChars = listAvailableCharacters(ctx);
+    scopeSelect.value =
+      scopeCtx.charScopeKey || availableChars.length > 0
+        ? 'character'
+        : scopeCtx.defaultImportScope;
   }
+
+  const activeScope =
+    scopeSelect?.value === 'chat' || scopeSelect?.value === 'global' || scopeSelect?.value === 'character'
+      ? scopeSelect.value
+      : 'character';
+
+  if (segEl) {
+    for (const [sc, btn] of [
+      ['character', segCharBtn],
+      ['chat', segChatBtn],
+      ['global', segGlobalBtn],
+    ]) {
+      if (btn) {
+        const isAct = activeScope === sc;
+        btn.classList.toggle('is-active', isAct);
+        btn.setAttribute('aria-selected', isAct ? 'true' : 'false');
+      }
+    }
+  }
+
+  if (charPickerEl) {
+    charPickerEl.hidden = activeScope !== 'character';
+  }
+
+  renderCharacterMultiSelectChecklist({
+    listEl: charListEl,
+    searchEl: charSearchEl,
+    selectedSet: selectedMdImportCharKeys,
+    onToggle: (charKey, checked) => {
+      mdImportCharSelectionTouched = true;
+      if (checked) selectedMdImportCharKeys.add(charKey);
+      else selectedMdImportCharKeys.delete(charKey);
+      syncImportScopeSelectorUI();
+    },
+  });
 
   if (hintEl) {
     if (scopeCtx.isGroup) {
       hintEl.textContent = '当前为群聊环境（本扩展仅单聊生效），可先选“全局”管理通用文档。';
     } else {
-      const charPart = scopeCtx.charScopeKey ? `当前角色：${scopeCtx.charScopeKey}` : '未检测到激活角色';
+      const pickedChars = Array.from(selectedMdImportCharKeys);
+      const charPart =
+        pickedChars.length > 0
+          ? `已勾选角色卡：${pickedChars.join('、')}`
+          : scopeCtx.charScopeKey
+            ? `当前角色：${scopeCtx.charScopeKey}`
+            : '未勾选角色卡';
       const chatPart = scopeCtx.chatScopeKey ? '已绑定当前聊天会话' : '未检测到当前聊天';
       hintEl.textContent = `${charPart} · ${chatPart}`;
     }
@@ -1763,7 +2229,11 @@ function isDocScopeMatchingCurrentSession(doc, scopeCtx) {
   if (doc.needsRebind) return false;
   if (doc.scope === 'global') return true;
   if (doc.scope === 'character') {
-    return Boolean(scopeCtx.charScopeKey && doc.charScopeKey && scopeCtx.charScopeKey === doc.charScopeKey);
+    if (!scopeCtx.charScopeKey) return false;
+    if (Array.isArray(doc.charScopeKeys) && doc.charScopeKeys.includes(scopeCtx.charScopeKey)) {
+      return true;
+    }
+    return Boolean(doc.charScopeKey && scopeCtx.charScopeKey === doc.charScopeKey);
   }
   if (doc.scope === 'chat') {
     return Boolean(
@@ -1776,6 +2246,59 @@ function isDocScopeMatchingCurrentSession(doc, scopeCtx) {
     );
   }
   return false;
+}
+
+function syncEditScopeSelectorUI() {
+  const scopeSelect = /** @type {HTMLSelectElement | null} */ (queryPanelEl('st_sr_md_edit_scope'));
+  const segEl = queryPanelEl('st_sr_md_edit_scope_seg');
+  const segCharBtn = queryPanelEl('st_sr_md_edit_scope_char');
+  const segChatBtn = queryPanelEl('st_sr_md_edit_scope_chat');
+  const segGlobalBtn = queryPanelEl('st_sr_md_edit_scope_global');
+  const charPickerEl = queryPanelEl('st_sr_md_edit_char_picker');
+  const charSearchEl = /** @type {HTMLInputElement | null} */ (queryPanelEl('st_sr_md_edit_char_search'));
+  const charListEl = queryPanelEl('st_sr_md_edit_char_list');
+
+  const val = scopeSelect?.value || '';
+  const effectiveTab =
+    val === 'character' || val === 'chat' || val === 'global'
+      ? val
+      : val === 'keep' && editingDocState?.originalScope === 'character'
+        ? 'character'
+        : val === 'keep' && editingDocState?.originalScope === 'chat'
+          ? 'chat'
+          : '';
+
+  if (segEl) {
+    for (const [sc, btn] of [
+      ['character', segCharBtn],
+      ['chat', segChatBtn],
+      ['global', segGlobalBtn],
+    ]) {
+      if (btn) {
+        const isAct = effectiveTab === sc;
+        btn.classList.toggle('is-active', isAct);
+        btn.setAttribute('aria-selected', isAct ? 'true' : 'false');
+      }
+    }
+  }
+
+  if (charPickerEl) {
+    charPickerEl.hidden = effectiveTab !== 'character';
+  }
+
+  renderCharacterMultiSelectChecklist({
+    listEl: charListEl,
+    searchEl: charSearchEl,
+    selectedSet: selectedMdEditCharKeys,
+    onToggle: (charKey, checked) => {
+      if (checked) selectedMdEditCharKeys.add(charKey);
+      else selectedMdEditCharKeys.delete(charKey);
+      if (scopeSelect && scopeSelect.value !== 'character') {
+        scopeSelect.value = 'character';
+      }
+      syncEditScopeSelectorUI();
+    },
+  });
 }
 
 /**
@@ -1826,6 +2349,16 @@ async function openMarkdownDocEditorUI(docId) {
     isOutOfScope,
     needsRebind,
   };
+  selectedMdEditCharKeys.clear();
+  if (Array.isArray(res.meta.charScopeKeys) && res.meta.charScopeKeys.length > 0) {
+    for (const k of res.meta.charScopeKeys) {
+      if (typeof k === 'string' && k.trim()) selectedMdEditCharKeys.add(k.trim());
+    }
+  } else if (res.meta.charScopeKey) {
+    selectedMdEditCharKeys.add(res.meta.charScopeKey);
+  } else if (!scopeCtx.isGroup && scopeCtx.charScopeKey) {
+    selectedMdEditCharKeys.add(scopeCtx.charScopeKey);
+  }
 
   if (headingEl) headingEl.textContent = `查看 / 编辑：${res.meta.name}`;
   nameInput.value = res.meta.name;
@@ -1852,6 +2385,7 @@ async function openMarkdownDocEditorUI(docId) {
   } else {
     scopeSelect.value = res.meta.scope;
   }
+  syncEditScopeSelectorUI();
 
   if (scopeHint) {
     scopeHint.textContent = needsRebind
@@ -1938,11 +2472,24 @@ function createMarkdownDocCardElement(doc, isOutOfScope) {
     scopeBadge.textContent = '待重绑（已停用）';
   } else if (isOutOfScope) {
     scopeBadge.dataset.scope = 'other';
-    scopeBadge.textContent = doc.scope === 'character' ? '其他角色' : '其他聊天';
+    const charCount = Array.isArray(doc.charScopeKeys) ? doc.charScopeKeys.length : 0;
+    scopeBadge.textContent =
+      doc.scope === 'character'
+        ? charCount > 1
+          ? `指定角色 (${charCount})`
+          : '其他角色'
+        : '其他聊天';
   } else {
     scopeBadge.dataset.scope = doc.scope;
+    const charCount = Array.isArray(doc.charScopeKeys) ? doc.charScopeKeys.length : 0;
     scopeBadge.textContent =
-      doc.scope === 'character' ? '当前角色' : doc.scope === 'chat' ? '当前聊天' : '全局';
+      doc.scope === 'character'
+        ? charCount > 1
+          ? `当前+多角色 (${charCount})`
+          : '当前角色'
+        : doc.scope === 'chat'
+          ? '当前聊天'
+          : '全局';
   }
 
   titleRow.appendChild(nameSpan);
@@ -2104,6 +2651,7 @@ function syncFormFromConfig() {
   setCheck('st_sr_reuse_on_swipe', cfg.reuseOnSwipe);
   setCheck('st_sr_show_inline_card', cfg.ui?.showInlineCard !== false);
   setCheck('st_sr_show_error_toast', cfg.ui?.showErrorToast !== false);
+  setCheck('st_sr_show_live_status_toast', cfg.ui?.showLiveStatusToast !== false);
 
   setVal('st_sr_provider', providerId);
 
@@ -2570,6 +3118,19 @@ function bindPanelControls() {
     { bumpVersion: false, reason: 'toggle_show_error_toast' },
   );
 
+  bindCheckbox(
+    'st_sr_show_live_status_toast',
+    (d, _ch, v) => {
+      if (!d.ui || typeof d.ui !== 'object') {
+        d.ui = { showInlineCard: true, showErrorToast: true, showLiveStatusToast: true };
+      }
+      d.ui.showLiveStatusToast = v;
+      if (!v) {
+        dismissLiveStatusToast();
+      }
+    },
+    { bumpVersion: false, reason: 'toggle_show_live_status_toast' },
+  );
   // 2A. 模型来源切换
   const providerSelect = /** @type {HTMLSelectElement | null} */ (queryPanelEl('st_sr_provider'));
   if (providerSelect) {
@@ -3076,6 +3637,37 @@ function bindPanelControls() {
     });
   }
 
+  for (const [mode, btnId] of /** @type {const} */ ([
+    ['character', 'st_sr_wb_scope_char'],
+    ['chat', 'st_sr_wb_scope_chat'],
+    ['global', 'st_sr_wb_scope_global'],
+  ])) {
+    const btn = queryPanelEl(btnId);
+    if (btn) {
+      btn.addEventListener('click', () => {
+        activeWbScopeMode = mode;
+        void renderLorebookChecklistUI({ forceHostRefresh: false });
+      });
+    }
+  }
+
+  const wbCharSearchEl = /** @type {HTMLInputElement | null} */ (queryPanelEl('st_sr_wb_char_search'));
+  if (wbCharSearchEl) {
+    wbCharSearchEl.addEventListener('input', () => {
+      void renderLorebookChecklistUI({ forceHostRefresh: false });
+    });
+  }
+
+  const wbCharClearBtn = queryPanelEl('st_sr_wb_char_clear_btn');
+  if (wbCharClearBtn) {
+    wbCharClearBtn.addEventListener('click', () => {
+      wbCharSelectionTouched = true;
+      selectedWbCharKeys.clear();
+      if (wbCharSearchEl) wbCharSearchEl.value = '';
+      void renderLorebookChecklistUI({ forceHostRefresh: false });
+    });
+  }
+
   const importScopeSelect = /** @type {HTMLSelectElement | null} */ (
     queryPanelEl('st_sr_md_import_scope')
   );
@@ -3083,6 +3675,87 @@ function bindPanelControls() {
     importScopeSelect.addEventListener('change', () => {
       importScopeSelect.dataset.userTouched = '1';
       mdImportOpSeq += 1;
+      syncImportScopeSelectorUI();
+    });
+  }
+
+  for (const [sc, btnId] of /** @type {const} */ ([
+    ['character', 'st_sr_md_import_scope_char'],
+    ['chat', 'st_sr_md_import_scope_chat'],
+    ['global', 'st_sr_md_import_scope_global'],
+  ])) {
+    const btn = queryPanelEl(btnId);
+    if (btn) {
+      btn.addEventListener('click', () => {
+        if (importScopeSelect) {
+          importScopeSelect.value = sc;
+          importScopeSelect.dataset.userTouched = '1';
+        }
+        mdImportOpSeq += 1;
+        syncImportScopeSelectorUI();
+      });
+    }
+  }
+
+  const mdImportCharSearchEl = /** @type {HTMLInputElement | null} */ (
+    queryPanelEl('st_sr_md_import_char_search')
+  );
+  if (mdImportCharSearchEl) {
+    mdImportCharSearchEl.addEventListener('input', () => {
+      syncImportScopeSelectorUI();
+    });
+  }
+
+  const mdImportCharClearBtn = queryPanelEl('st_sr_md_import_char_clear_btn');
+  if (mdImportCharClearBtn) {
+    mdImportCharClearBtn.addEventListener('click', () => {
+      mdImportCharSelectionTouched = true;
+      selectedMdImportCharKeys.clear();
+      if (mdImportCharSearchEl) mdImportCharSearchEl.value = '';
+      syncImportScopeSelectorUI();
+    });
+  }
+
+  const editScopeSelectEl = /** @type {HTMLSelectElement | null} */ (
+    queryPanelEl('st_sr_md_edit_scope')
+  );
+  if (editScopeSelectEl) {
+    editScopeSelectEl.addEventListener('change', () => {
+      syncEditScopeSelectorUI();
+    });
+  }
+
+  for (const [sc, btnId] of /** @type {const} */ ([
+    ['character', 'st_sr_md_edit_scope_char'],
+    ['chat', 'st_sr_md_edit_scope_chat'],
+    ['global', 'st_sr_md_edit_scope_global'],
+  ])) {
+    const btn = queryPanelEl(btnId);
+    if (btn) {
+      btn.addEventListener('click', () => {
+        if (editScopeSelectEl) {
+          editScopeSelectEl.value = sc;
+        }
+        syncEditScopeSelectorUI();
+      });
+    }
+  }
+
+  const mdEditCharSearchEl = /** @type {HTMLInputElement | null} */ (
+    queryPanelEl('st_sr_md_edit_char_search')
+  );
+  if (mdEditCharSearchEl) {
+    mdEditCharSearchEl.addEventListener('input', () => {
+      syncEditScopeSelectorUI();
+    });
+  }
+
+  const mdEditCharClearBtn = queryPanelEl('st_sr_md_edit_char_clear_btn');
+  if (mdEditCharClearBtn) {
+    mdEditCharClearBtn.addEventListener('click', () => {
+      selectedMdEditCharKeys.clear();
+      if (mdEditCharSearchEl) mdEditCharSearchEl.value = '';
+      syncEditScopeSelectorUI();
     });
   }
 
@@ -3092,6 +3765,13 @@ function bindPanelControls() {
       return val;
     }
     return getActiveDocumentScopeContext(getHostContext()).defaultImportScope;
+  };
+
+  const getSelectedImportCharKeys = (/** @type {string} */ fallbackCharKey) => {
+    if (selectedMdImportCharKeys.size > 0) {
+      return Array.from(selectedMdImportCharKeys);
+    }
+    return fallbackCharKey ? [fallbackCharKey] : [];
   };
 
   const mdFileInput = /** @type {HTMLInputElement | null} */ (queryPanelEl('st_sr_md_file_input'));
@@ -3105,6 +3785,7 @@ function bindPanelControls() {
       const capturedAccount = getHostAccountScope(capturedCtx);
       const capturedScopeCtx = getActiveDocumentScopeContext(capturedCtx);
       const targetScope = getSelectedImportScope();
+      const targetCharKeys = getSelectedImportCharKeys(capturedScopeCtx.charScopeKey);
 
       const isMdImportStillValid = () => {
         if (myOpSeq !== mdImportOpSeq || capturedGen !== uiSessionGeneration) {
@@ -3181,7 +3862,8 @@ function bindPanelControls() {
                 sizeBytes: file.size,
                 scope: targetScope,
                 chatScopeKey: capturedScopeCtx.chatScopeKey,
-                charScopeKey: capturedScopeCtx.charScopeKey,
+                charScopeKey: targetCharKeys[0] || capturedScopeCtx.charScopeKey,
+                charScopeKeys: targetCharKeys,
                 verifyStillValid: isMdImportStillValid,
               },
               getHostContext,
@@ -3279,6 +3961,7 @@ function bindPanelControls() {
       const capturedScopeCtx = getActiveDocumentScopeContext(capturedCtx);
       const docName = nameEl?.value?.trim() || `粘贴设定_${new Date().toLocaleTimeString()}.md`;
       const targetScope = getSelectedImportScope();
+      const targetCharKeys = getSelectedImportCharKeys(capturedScopeCtx.charScopeKey);
 
       const isPasteStillValid = () => {
         if (myOpSeq !== mdImportOpSeq || capturedGen !== uiSessionGeneration) {
@@ -3311,7 +3994,8 @@ function bindPanelControls() {
             rawText,
             scope: targetScope,
             chatScopeKey: capturedScopeCtx.chatScopeKey,
-            charScopeKey: capturedScopeCtx.charScopeKey,
+            charScopeKey: targetCharKeys[0] || capturedScopeCtx.charScopeKey,
+            charScopeKeys: targetCharKeys,
             verifyStillValid: isPasteStillValid,
           },
           getHostContext,
@@ -3404,13 +4088,18 @@ function bindPanelControls() {
         return;
       }
 
-      /** @type {{ name?: string; rawText: string; scope?: 'chat' | 'character' | 'global'; rebindToCurrent?: boolean }} */
+      /** @type {{ name?: string; rawText: string; scope?: 'chat' | 'character' | 'global'; charScopeKey?: string; charScopeKeys?: string[]; rebindToCurrent?: boolean }} */
       const patch = {
         name: nextName || undefined,
         rawText: nextRawText,
       };
       if (isExplicitValidScope) {
         patch.scope = rawScopeChoice;
+        if (rawScopeChoice === 'character' && selectedMdEditCharKeys.size > 0) {
+          const editKeys = Array.from(selectedMdEditCharKeys);
+          patch.charScopeKey = editKeys[0];
+          patch.charScopeKeys = editKeys;
+        }
         // 仅当文档为待重绑且用户明确选择并点击保存，或原本归属其他作用域/显式切换作用域时绑定至当前会话/角色
         patch.rebindToCurrent =
           editingDocState.needsRebind ||
@@ -4451,7 +5140,7 @@ function syncWorkspaceSummaryAndBadges(dbgOverride) {
   setText('st_sr_ws_badge_lorebook', String(loreBookCount));
   setText('st_sr_ws_badge_documents', String(activeDocCount));
   setText('st_sr_ws_badge_memory', String(validMemoryCount));
-  setText('st_sr_mem_subtab_cards', `已落盘卡片 (${totalMemoryCards})`);
+  setText('st_sr_mem_subtab_cards', `已落盘 (${totalMemoryCards})`);
 
   // 更新抽屉极简入口卡实时统计
   const charLabel = scopeCtx.isGroup
@@ -5225,6 +5914,10 @@ async function mountSettingsPanelIfPossible() {
     const situationRoot = wrapper.querySelector('#st_sr_situation');
     if (situationRoot instanceof HTMLElement) mountSituationPanel(situationRoot);
 
+    const topToastTemplate = wrapper.querySelector('#st_sr_top_status_toast');
+    ensureTopStatusToastMounted(topToastTemplate instanceof HTMLElement ? topToastTemplate : null);
+    renderTopStatusToastUI(getLiveStatusToastState());
+
     populateGroupedProviderSelectUI();
     syncFormFromConfig();
     bindPanelControls();
@@ -5290,6 +5983,8 @@ async function initExtension() {
         mdImportOpSeq += 1;
         vertexImportOpSeq += 1;
         activeMemoryDraft = null;
+        wbCharSelectionTouched = false;
+        mdImportCharSelectionTouched = false;
         closeMarkdownDocEditorUI();
         const importScopeEl = queryPanelEl('st_sr_md_import_scope');
         if (importScopeEl) delete importScopeEl.dataset.userTouched;

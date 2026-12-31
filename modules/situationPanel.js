@@ -1,6 +1,6 @@
 // @ts-check
 // 聊天侧栏只展示当前空间的有效视图。写入和更新仍由实时状态管理器负责。
-import { getConfig, subscribeConfig } from './config.js';
+import { getConfig, hasValidAuxiliaryCredentials, subscribeConfig } from './config.js';
 import { sanitizeDiagnosticText } from './parser.js';
 import { getHostContext } from './hostAdapter.js';
 import {
@@ -135,6 +135,7 @@ export function mountSituationPanel(root) {
     body.replaceChildren();
     badge.textContent = notice.textContent = '';
     refresh.disabled = true;
+    refresh.title = '正在加载局势档案…';
     dialog.removeAttribute('aria-busy');
   }
 
@@ -278,9 +279,12 @@ export function mountSituationPanel(root) {
       if (!valid()) return;
       if (space?.spaceId !== expected || space.bindingStatus !== 'bound') {
         clear();
+        refresh.title = '请先在工作台确认记忆空间归属';
         notice.textContent = '请先在工作台确认记忆空间归属';
         return;
       }
+      const floors = getVisibleChatFloors(ctx);
+      const cred = hasValidAuxiliaryCredentials(getConfig(() => ctx), ctx);
       const disabledEntityIds = new Set(space.entities
         .filter((e) => e.disableReason === 'user_disabled').map((e) => e.entityId));
       const { rec } = await reconcileLiveStateWithVisibleFloors(expected, ctx, { disabledEntityIds });
@@ -291,11 +295,27 @@ export function mountSituationPanel(root) {
       if (view === 'live') showState(rec);
       else showEntities(body, space, ctx);
       body.scrollTop = scroll;
-      refresh.disabled = generating;
-      if (!notice.textContent) notice.textContent = '手动更新仅写入本机';
+      if (floors.length === 0) {
+        refresh.disabled = true;
+        refresh.title = '暂无已完成回复';
+        if (!notice.textContent) notice.textContent = '暂无已完成回复';
+      } else if (!cred.ready) {
+        refresh.disabled = true;
+        refresh.title = `缺少辅助模型凭证（${cred.label}）`;
+        if (!notice.textContent) notice.textContent = `缺少辅助模型凭证（${cred.label}）`;
+      } else if (generating) {
+        refresh.disabled = true;
+        refresh.title = '请等待角色完成回复';
+        if (!notice.textContent) notice.textContent = '请等待角色完成回复';
+      } else {
+        refresh.disabled = false;
+        refresh.title = '使用当前辅助渠道手动更新实时状态表';
+        if (!notice.textContent) notice.textContent = '手动更新仅写入本机';
+      }
     } catch {
       if (!valid()) return;
       clear();
+      refresh.title = '暂时无法读取，重新打开后再试';
       notice.textContent = '暂时无法读取，重新打开后再试';
     }
   }
@@ -308,6 +328,7 @@ export function mountSituationPanel(root) {
   }
 
   dock.addEventListener('click', () => {
+    generating = false;
     syncSession();
     if (!id || dialog.open) return;
     dialog.showModal();
@@ -326,10 +347,17 @@ export function mountSituationPanel(root) {
   refresh.addEventListener('click', () => {
     void run(async (space, ctx, signal) => {
       const floors = getVisibleChatFloors(ctx);
-      if (generating || floors.at(-1)?.role !== 'assistant') return '请等待角色完成回复';
+      if (generating) return '请等待角色完成回复';
+      if (floors.length === 0) return '暂无已完成回复';
+      const cred = hasValidAuxiliaryCredentials(getConfig(() => ctx), ctx);
+      if (!cred.ready) return `缺少辅助模型凭证（${cred.label}）`;
       const disabledEntityIds = new Set(space.entities
         .filter((e) => e.disableReason === 'user_disabled').map((e) => e.entityId));
-      const result = await updateLiveStateForTurn(getHostContext, space.spaceId, { signal, disabledEntityIds });
+      const result = await updateLiveStateForTurn(getHostContext, space.spaceId, {
+        signal,
+        disabledEntityIds,
+        triggerSource: 'manual',
+      });
       if (!result.ok) return '更新失败，已保留上次状态';
       return result.skipped ? '已是最新状态' : '实时状态已更新';
     });
@@ -340,13 +368,20 @@ export function mountSituationPanel(root) {
   const sync = () => { syncSession(); void render(); };
   subscribeConfig(() => { clear(); sync(); });
   const ctx = getHostContext();
-  const on = (/** @type {string} */ name, /** @type {() => void} */ fn) => {
+  const on = (/** @type {string} */ name, /** @type {(...args: any[]) => void} */ fn) => {
     if (ctx?.eventTypes?.[name]) ctx.eventSource?.on?.(ctx.eventTypes[name], fn);
   };
   on('CHAT_CHANGED', () => { generating = false; close(); syncSession(); });
-  on('GENERATION_STARTED', () => { generating = true; clear(); sync(); });
+  on('GENERATION_STARTED', (type, _opts, dryRun) => {
+    if (dryRun === true || type === 'quiet') return;
+    generating = true;
+    clear();
+    sync();
+  });
   on('GENERATION_STOPPED', () => { generating = false; clear(); sync(); });
   on('GENERATION_ENDED', () => { generating = false; sync(); });
+  on('MESSAGE_RECEIVED', () => { generating = false; sync(); });
+  on('CHARACTER_MESSAGE_RENDERED', () => { generating = false; sync(); });
   on('APP_READY', sync);
   for (const event of ['MESSAGE_SWIPED', 'MESSAGE_DELETED', 'MESSAGE_EDITED', 'MESSAGE_UPDATED',
     'MESSAGE_SENT', 'SETTINGS_UPDATED']) {
