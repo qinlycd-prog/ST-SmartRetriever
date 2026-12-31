@@ -36,7 +36,6 @@ import {
   getHostAccountHandle,
   getHostActiveBoundLorebooks,
   getHostContext,
-  getMemorySpaceIdentityContext,
   getHostPromptEnumsSync,
   getSessionIdentity,
   inspectAndExtractTurn,
@@ -64,7 +63,7 @@ import { createFullContextStrategyA } from './strategies/fullContextA.js';
 import { createFuzzySearchStrategyB } from './strategies/fuzzySearchB.js';
 import { createVectorHybridStrategyC } from './strategies/vectorHybridC.js';
 import {
-  computeDeterministicSpaceId,
+  getActiveMemorySpaceId,
   getOrLoadCurrentMemorySpace,
   getVisibleChatFloors,
   handleLiveChatMutationForMemory,
@@ -89,21 +88,12 @@ let afterReplyOpSeq = 0;
 /** @type {{ spaceId: string; floor: number; textHash: string; seq: number } | null} */
 let pendingReply = null;
 
-/** @param {any} ctx */
-function backgroundSpaceId(ctx) {
-  if (!ctx || isExtensionDisabledInHost(ctx)) return '';
-  const identity = getMemorySpaceIdentityContext(ctx);
-  if (!identity.canBind || identity.isGroup) return '';
-  const { spaceId } = computeDeterministicSpaceId(identity);
-  return identity.chatMetaSpaceId && identity.chatMetaSpaceId !== spaceId ? '' : spaceId;
-}
-
 /** @param {unknown} endedLength */
 function handleCompletedReply(endedLength) {
   const pending = pendingReply;
   if (!pending || pending.seq !== currentGenSeq) return;
   const ctx = getHostContext();
-  if (backgroundSpaceId(ctx) !== pending.spaceId) return;
+  if (getActiveMemorySpaceId(ctx) !== pending.spaceId) return;
   if (typeof endedLength === 'number' && endedLength !== ctx.chat?.length) return;
   const tail = getVisibleChatFloors(ctx).at(-1);
   if (!tail || tail.role !== 'assistant' || tail.rawIndex !== ctx.chat.length - 1 ||
@@ -170,7 +160,7 @@ export function scheduleAfterReplyDualFrequencyTasks() {
 
   cancelAfterReplyBackgroundTasks();
   const myOpSeq = afterReplyOpSeq;
-  const scheduledSpace = backgroundSpaceId(ctx);
+  const scheduledSpace = getActiveMemorySpaceId(ctx);
   if (!scheduledSpace) return;
   const debounceMs = Math.max(2000, Math.min(15000, Number(cfg.memoryConfig?.afterReplyDebounceMs ?? 3500)));
 
@@ -179,7 +169,7 @@ export function scheduleAfterReplyDualFrequencyTasks() {
     if (myOpSeq !== afterReplyOpSeq) return;
     const liveCtx = getHostContext();
     if (!liveCtx) return;
-    if (backgroundSpaceId(liveCtx) !== scheduledSpace) return;
+    if (getActiveMemorySpaceId(liveCtx) !== scheduledSpace) return;
 
     const controller = new AbortController();
     afterReplyAbortController = controller;
@@ -190,7 +180,7 @@ export function scheduleAfterReplyDualFrequencyTasks() {
         if (!liveCfg.enabled || !liveCfg.memoryConfig?.enabled) return;
         const space = await getOrLoadCurrentMemorySpace(liveCtx);
         if (space?.spaceId !== scheduledSpace || space.bindingStatus !== 'bound' ||
-            backgroundSpaceId(getHostContext()) !== scheduledSpace ||
+            getActiveMemorySpaceId(getHostContext()) !== scheduledSpace ||
             myOpSeq !== afterReplyOpSeq || controller.signal.aborted) return;
 
         const disabledIds = new Set(
@@ -208,6 +198,7 @@ export function scheduleAfterReplyDualFrequencyTasks() {
         if (
           myOpSeq === afterReplyOpSeq &&
           !controller.signal.aborted &&
+          getActiveMemorySpaceId(getHostContext()) === scheduledSpace &&
           liveCfg.memoryConfig?.autoMemoryTriggerMode === 'after_reply'
         ) {
           await maybeRunAutoMemoryConsolidation(getHostContext, {
@@ -254,19 +245,21 @@ export async function runBeforeSendDualFrequencyUpdates(configSnapshot, ctx) {
 
   const workPromise = (async () => {
     const space = await getOrLoadCurrentMemorySpace(ctx);
-    if (!space?.spaceId || controller.signal.aborted) return;
+    if (!space?.spaceId || space.bindingStatus !== 'bound' || controller.signal.aborted ||
+        getActiveMemorySpaceId(getHostContext()) !== space.spaceId) return;
     const disabledIds = new Set(
       (space.entities || [])
         .filter((e) => e.disableReason === 'user_disabled' && e.entityId)
         .map((e) => e.entityId),
     );
     if (liveMode === 'before_send') {
-      await updateLiveStateForTurn(() => ctx, space.spaceId, {
+      await updateLiveStateForTurn(getHostContext, space.spaceId, {
         signal: controller.signal,
         disabledEntityIds: disabledIds,
       });
     }
-    if (!controller.signal.aborted && autoMode === 'before_send') {
+    if (!controller.signal.aborted && autoMode === 'before_send' &&
+        getActiveMemorySpaceId(getHostContext()) === space.spaceId) {
       await maybeRunAutoMemoryConsolidation(() => ctx, {
         signal: controller.signal,
         skipNewestTurns: 0,
@@ -2145,7 +2138,7 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
   const memory = configSnapshot.memoryConfig;
   if (memory?.enabled && (memory.liveStateTriggerMode === 'after_reply' ||
       memory.autoMemoryTriggerMode === 'after_reply')) {
-    const spaceId = backgroundSpaceId(ctx);
+    const spaceId = getActiveMemorySpaceId(ctx);
     const tail = getVisibleChatFloors(ctx).at(-1);
     if (spaceId && tail) {
       pendingReply = { spaceId, floor: tail.floor, textHash: tail.textHash, seq: mySeq };

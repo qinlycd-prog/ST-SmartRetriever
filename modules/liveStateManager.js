@@ -16,7 +16,7 @@ import { requestAuxiliarySelection } from './apiClient.js';
 import { extractLiveStatePayload } from './parser.js';
 import { estimateTokensConservative } from './promptBuilder.js';
 import { computeStableEntityId, normalizeEntityNameKey } from './memoryEntities.js';
-import { getVisibleChatFloors } from './memoryManager.js';
+import { getActiveMemorySpaceId, getVisibleChatFloors } from './memoryManager.js';
 
 export const LIVE_STATE_RECORD_PREFIX = 'livestate_';
 export const MAX_LIVE_STATE_SNAPSHOTS = 20;
@@ -553,6 +553,11 @@ export async function updateLiveStateForTurn(getContextFn, spaceId, opts = {}) {
     return { ok: false, reason: 'missing_context', checkedFloor: 0, elapsedMs: 0 };
   }
 
+  const getLiveCtx = typeof getContextFn === 'function' ? getContextFn : getHostContext;
+  if (opts.signal?.aborted || getActiveMemorySpaceId(ctx) !== spaceId) {
+    return { ok: false, reason: 'aborted', checkedFloor: 0, elapsedMs: 0 };
+  }
+
   // 先做一致性对齐，确保基于有效分支状态增量覆盖
   const reconciled = await reconcileLiveStateWithVisibleFloors(spaceId, ctx, {
     disabledEntityIds: opts.disabledEntityIds,
@@ -604,6 +609,18 @@ export async function updateLiveStateForTurn(getContextFn, spaceId, opts = {}) {
     situationFocus: rec.currentState.situationFocus || '',
   };
 
+  // 宿主事件可能迟到。每次外发和应用响应前重读实际会话与本次更新依赖的可见楼层。
+  const stillCurrent = () => {
+    const current = getLiveCtx();
+    if (opts.signal?.aborted || getActiveMemorySpaceId(current) !== spaceId) return false;
+    const now = getVisibleChatFloors(current).slice(-2);
+    return now.length === recentTurnFloors.length && now.every((f, i) => {
+      const prev = recentTurnFloors[i];
+      return f.floor === prev.floor && f.role === prev.role &&
+        f.swipeId === prev.swipeId && f.textHash === prev.textHash;
+    });
+  };
+
   const userPrompt = [
     `【上一份实时状态表（已核对至第 ${rec.checkedFloor || 0} 楼）】：`,
     JSON.stringify(compactPrevState),
@@ -626,10 +643,11 @@ export async function updateLiveStateForTurn(getContextFn, spaceId, opts = {}) {
     maxOutputTokens: Math.min(1200, Number(cfg.advanced?.maxOutputTokens) || 1024),
     parseResponse: extractLiveStatePayload,
     ctx,
-    getLiveCtx: () => (typeof getContextFn === 'function' ? getContextFn() : getHostContext()),
+    getLiveCtx,
+    beforeNetworkSend: stillCurrent,
   });
 
-  if (opts.signal?.aborted) {
+  if (!stillCurrent()) {
     return {
       ok: false,
       reason: 'aborted',

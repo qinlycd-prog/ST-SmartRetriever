@@ -22,6 +22,7 @@ import {
   hasToolMarkers,
   inspectHostWorldbookBindingsSync,
   isAssistantMessage,
+  isExtensionDisabledInHost,
   isHiddenOrSystemMessage,
   isUserMessage,
   listAvailableLorebooks,
@@ -286,6 +287,20 @@ export function computeDeterministicSpaceId(identity) {
   const h2 = hashStringFNV1a(`sr_mem_v2_b::${canonical}`).padStart(8, '0').slice(0, 8);
   const spaceId = `sp_${h1}${h2}`;
   return { spaceId, shortCode: h1 };
+}
+
+/**
+ * 面板与双频任务共享的即时归属检查。持久化记录的绑定状态仍需由调用方核对。
+ * @param {any} ctx
+ */
+export function getActiveMemorySpaceId(ctx) {
+  if (!ctx || isExtensionDisabledInHost(ctx)) return '';
+  const cfg = getConfig(() => ctx);
+  if (!cfg.enabled || !cfg.memoryConfig?.enabled) return '';
+  const identity = getMemorySpaceIdentityContext(ctx);
+  if (!identity.canBind || identity.isGroup) return '';
+  const { spaceId } = computeDeterministicSpaceId(identity);
+  return identity.chatMetaSpaceId && identity.chatMetaSpaceId !== spaceId ? '' : spaceId;
 }
 
 /**
