@@ -58,6 +58,14 @@
 
 ---
 
+## 阶段八：v2.0.4 右下角「档案」3×2 总览入口与多表跳转重构（`wip/codex-v2`，未合并 `main`）
+- [x] **P0-1 入口重构与解耦**：右下角悬浮胶囊改为「档案」+ 实时楼层徽章；`config.js` / `settings.html` / `index.js` 新增独立开关 `showChatArchiveFab`（默认 `true`），解除与势力卡开关绑定。
+- [x] **P0-2/P0-3 「本局档案」3×2 总览与全高详情页**：默认进入 `hub` 3×2 宫格（势力卡关闭时自动隐藏「势力」卡）；点击跳转全高详情页，「← 返回」回到总览；右上角「工作台」一键直达 `#st_sr_workspace_overlay`。
+- [x] **P0-4/P0-5 六表就地轻操作与底部联动**：物品改持有者/交接停用、任务/人物/势力/纪要内联手改（`userEdited: true`）与 `user_disabled` 停用/恢复（0 宿主世界书写入）；底部操作栏随 `hub`/`detail` 联动，支持 `AbortController` 立即「取消提炼」。
+- [x] **门禁 A01–A06 离线验收**：`verify-v204-browser.mjs`（Headless Chrome 320/360/1280×800）、`verify-all-browser.mjs`、`verify-v203-browser.mjs`、`verify-v203-node.mjs` 及静态审计全绿。
+
+---
+
 ## 阶段七：v2.0.3 插件独立记忆书库与超时优化（`wip/codex-v2`，未合并 `main`）
 - [x] **P0 插件独立托管记忆书库（彻底替代宿主世界书写入）**：`storage.js` 新增独立 IndexedDB 记忆书库（`ST_SmartRetriever_memory_books_v1.memory_books`），写入后立即回读核验；`memoryManager.js` 移除宿主世界书探测/写入与书名冲突阻塞，原生世界书列表与候选加载双处排除旧残留 `SR-Mem-*`；`dataSources.js` 直接召回插件独立记忆书（`source: 'memory'`）。
 - [x] **左侧导航新增「记忆书库」模块**：`settings.html` / `style.css` / `index.js` 新增 `data-panel="memory_books"` 与实时总数徽章；支持角色筛选、关键词搜索、单书展开（类型筛选、手改标记 `userEdited`、切换 `user_disabled`、删除单卡、面板内二次确认整本删除，0 `window.confirm`）、单本标准 Worldbook JSON（含 `st_sr_meta`）与全量 JSON 包导出、无损导入恢复（兼容 Android DocumentsUI，0 密钥泄露）。

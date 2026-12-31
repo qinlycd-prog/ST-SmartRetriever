@@ -2703,3 +2703,219 @@
   margin: 8px 0;
   flex-wrap: wrap;
 }
+/* ==================== v2.0.4 右下角「档案」3×2 总览与全高详情页 ==================== */
+#st_sr_situation .sr-sit-open-floor {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1.3;
+  background: rgba(146, 215, 202, 0.16);
+  color: var(--sit-accent);
+}
+
+#st_sr_situation .sr-sit-header {
+  gap: 8px;
+  align-items: center;
+}
+
+#st_sr_situation .sr-sit-header-left,
+#st_sr_situation .sr-sit-header-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+#st_sr_situation .sr-sit-header-left {
+  flex: 1 1 auto;
+}
+
+#st_sr_situation .sr-sit-header-right {
+  flex: 0 0 auto;
+}
+
+#st_sr_situation .sr-sit-title-group {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+#st_sr_situation .sr-sit-title-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+#st_sr_situation .sr-sit-char-badge {
+  display: inline-flex;
+  align-items: center;
+  max-width: 110px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  background: rgba(255, 255, 255, 0.08);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+#st_sr_situation .sr-sit-floor {
+  display: block;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+#st_sr_situation .sr-sit-back,
+#st_sr_situation .sr-sit-workspace-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 34px;
+  padding: 0 10px;
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+#st_sr_situation .sr-sit-hub-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  padding: 12px 0;
+}
+
+#st_sr_situation .sr-sit-hub-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  min-height: 92px;
+  padding: 11px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--sit-line);
+  background: rgba(255, 255, 255, 0.03);
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+  box-sizing: border-box;
+}
+
+#st_sr_situation .sr-sit-hub-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+}
+
+#st_sr_situation .sr-sit-hub-card-title {
+  font-size: 14px;
+  font-weight: 700;
+}
+
+#st_sr_situation .sr-sit-hub-card-badge {
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 11px;
+  background: rgba(146, 215, 202, 0.14);
+  color: var(--sit-accent);
+  white-space: nowrap;
+}
+
+#st_sr_situation .sr-sit-hub-card-preview {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.45;
+  opacity: 0.86;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+
+#st_sr_situation .sr-sit-draft-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 9px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--sit-accent);
+  background: rgba(146, 215, 202, 0.1);
+  font-size: 12px;
+}
+
+#st_sr_situation .sr-sit-subfilter {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 10px 0 4px;
+}
+
+#st_sr_situation .sr-sit-subfilter button.is-active {
+  border-color: var(--sit-accent);
+  color: var(--sit-accent);
+}
+
+#st_sr_situation .sr-sit-row-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+#st_sr_situation .sr-sit-inline-form.is-multiline {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+#st_sr_situation .sr-sit-inline-form.is-multiline input,
+#st_sr_situation .sr-sit-inline-form.is-multiline textarea {
+  width: 100%;
+  box-sizing: border-box;
+}
+
+#st_sr_situation .sr-sit-footer {
+  gap: 8px;
+  align-items: center;
+}
+
+#st_sr_situation .sr-sit-footer-left {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+#st_sr_situation .sr-sit-footer-summary {
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+#st_sr_situation .sr-sit-footer-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 0 auto;
+}
+
+#st_sr_situation .sr-sit-footer-actions button {
+  min-height: 34px;
+  padding: 0 10px;
+  font-size: 12px;
+  white-space: nowrap;
+}

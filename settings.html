@@ -1,7 +1,7 @@
 <div id="st_smart_retriever_settings" class="st-sr-root">
   <div class="inline-drawer">
     <div class="inline-drawer-toggle inline-drawer-header">
- <b>ST-SmartRetriever 智能设定检索 (v2.0.3)</b>
+          <b>ST-SmartRetriever 智能设定检索 (v2.0.4)</b>
       <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
     </div>
 
@@ -11,7 +11,7 @@
         <div class="st-sr-entry-head">
           <div class="st-sr-entry-brand">
             <span class="st-sr-entry-title">ST-SmartRetriever</span>
- <span id="st_sr_drawer_version_badge" class="st-sr-badge st-sr-badge-accent">v2.0.3</span>
+          <span id="st_sr_drawer_version_badge" class="st-sr-badge st-sr-badge-accent">v2.0.4</span>
           </div>
           <label class="checkbox_label st-sr-entry-switch" for="st_sr_enabled" title="启用/暂停 ST-SmartRetriever 生成前检索">
             <input id="st_sr_enabled" type="checkbox" />
@@ -78,7 +78,7 @@
           </svg>
         </button>
         <span class="st-sr-ws-brand-title">ST-SmartRetriever</span>
- <span id="st_sr_ws_version_badge" class="st-sr-badge st-sr-badge-accent">v2.0.3</span>
+        <span id="st_sr_ws_version_badge" class="st-sr-badge st-sr-badge-accent">v2.0.4</span>
       </div>
 
       <div class="st-sr-ws-topbar-right">
@@ -889,6 +889,10 @@
               <input id="st_sr_show_live_status_toast" type="checkbox" checked />
               <span>显示顶部实时进度浮条（实时播报状态更新、记忆整理与检索进度，非阻断不挡点击）</span>
             </label>
+            <label class="checkbox_label st-sr-check-row" for="st_sr_show_chat_archive_fab">
+              <input id="st_sr_show_chat_archive_fab" type="checkbox" checked />
+              <span>显示聊天页右下角「档案」入口</span>
+            </label>
           </section>
 
           <section class="st-sr-section">
@@ -1377,29 +1381,48 @@
   </div>
 </div>
 
-<!-- 聊天局势面板与工作台分别挂载到 body，折叠时不保留当前会话正文。 -->
+<!-- 聊天档案总览弹窗与工作台分别挂载到 body，折叠时不保留当前会话正文。 -->
 <div id="st_sr_situation" hidden>
-  <button type="button" class="sr-sit-open" aria-haspopup="dialog" aria-controls="st_sr_situation_dialog" aria-expanded="false" aria-label="打开局势档案">
+  <button type="button" class="sr-sit-open" aria-haspopup="dialog" aria-controls="st_sr_situation_dialog" aria-expanded="false" aria-label="打开本局档案">
     <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" aria-hidden="true">
       <path d="M3 5l6-2 6 2 6-2v16l-6 2-6-2-6 2zM9 3v16m6-14v16"/>
-    </svg>局势
+    </svg>
+    <span class="sr-sit-open-label">档案</span>
+    <span class="sr-sit-open-floor" hidden></span>
   </button>
   <dialog id="st_sr_situation_dialog" aria-labelledby="st_sr_situation_title">
     <header class="sr-sit-header">
-      <div>
-        <h2 id="st_sr_situation_title">局势档案</h2>
-        <span class="sr-sit-floor"></span>
+      <div class="sr-sit-header-left">
+        <button type="button" class="sr-sit-back" aria-label="返回档案总览" hidden>← 返回</button>
+        <div class="sr-sit-title-group">
+          <div class="sr-sit-title-row">
+            <h2 id="st_sr_situation_title">本局档案</h2>
+            <span class="sr-sit-char-badge" hidden></span>
+          </div>
+          <span class="sr-sit-floor"></span>
+        </div>
       </div>
-      <button type="button" class="sr-sit-close" aria-label="关闭局势档案" autofocus>×</button>
+      <div class="sr-sit-header-right">
+        <button type="button" class="sr-sit-workspace-btn" aria-label="打开全屏工作台">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="3"></circle>
+            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.09a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.09a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
+          </svg>
+          <span>工作台</span>
+        </button>
+        <button type="button" class="sr-sit-close" aria-label="关闭本局档案" autofocus>×</button>
+      </div>
     </header>
-    <nav class="sr-sit-nav" aria-label="档案视图">
-      <button type="button" data-view="live" aria-pressed="true">实时状态</button>
-      <button type="button" data-view="people" aria-pressed="false">人物与势力</button>
-    </nav>
     <div class="sr-sit-body" tabindex="0" aria-label="档案内容"></div>
     <footer class="sr-sit-footer">
-      <span role="status" aria-live="polite"></span>
-      <button type="button" class="sr-sit-update" disabled>手动更新</button>
+      <div class="sr-sit-footer-left">
+        <span class="sr-sit-footer-summary"></span>
+        <span role="status" aria-live="polite"></span>
+      </div>
+      <div class="sr-sit-footer-actions">
+        <button type="button" class="sr-sit-update" disabled>刷新状态</button>
+        <button type="button" class="sr-sit-extract" disabled>提炼前尘</button>
+      </div>
     </footer>
   </dialog>
 </div>

@@ -869,6 +869,7 @@ export function createDefaultConfig() {
       showInlineCard: true,
       showErrorToast: true,
       showLiveStatusToast: true,
+      showChatArchiveFab: true,
     },
     stage1Mock: {
       enabled: false,
@@ -1674,6 +1675,8 @@ export function migrateAndNormalizeConfig(raw) {
         typeof raw?.ui?.showErrorToast === 'boolean' ? raw.ui.showErrorToast : true,
       showLiveStatusToast:
         typeof raw?.ui?.showLiveStatusToast === 'boolean' ? raw.ui.showLiveStatusToast : true,
+      showChatArchiveFab:
+        typeof raw?.ui?.showChatArchiveFab === 'boolean' ? raw.ui.showChatArchiveFab : true,
     },
     stage1Mock: {
       enabled:

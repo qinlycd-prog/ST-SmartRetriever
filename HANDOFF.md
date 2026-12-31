@@ -2,10 +2,29 @@
 
 ## 当前断点
 
-- **分支**：`wip/codex-v2`（基于 `7c99cdd` / `v2.0.2` 继续 `v2.0.3`）；按任务书仅提交本分支，**严禁合并至 `main`**，等待用户手机端 TauriTavern 实机复测并授权。
-- **本轮版本**：`2.0.3`（`manifest.json`、`settings.html`、`README.md`、`TASKS.md`、`HANDOFF.md`、`PLAN.md` 已同步）。
-- **状态**：`v2.0.3` 插件独立记忆书库、左侧「记忆书库」模块与前尘超时分层/自动分批/手动可取消已编码完成，并通过 Node、Headless Chromium（320/360/1280×800）与真实超时门禁 M01–M07。
+- **分支**：`wip/codex-v2`（基于 `6a5732e` / `v2.0.3` 继续 `v2.0.4`）；按任务书仅提交本分支，**严禁合并至 `main`**，等待用户手机端 TauriTavern 实机复测并授权。
+- **本轮版本**：`2.0.4`（`manifest.json`、`settings.html`、`README.md`、`TASKS.md`、`HANDOFF.md`、`PLAN.md` 已同步）。
+- **状态**：`v2.0.4` 右下角「档案」3×2 总览入口与多表跳转重构已编码完成，并通过 Headless Chromium `A01–A05` 与 `A06` 静态审计（本轮为 `dsh` 收尾轮次，交由反重力 Antigravity 接手）。
 - **尚未完成**：原有仓库外 `79/79` 专项与 `152/155` 历史回归套件脚本未落在本工作区，未能复跑；TauriTavern / SillyTavern 真实宿主实机复测仍待用户执行。未影响本轮硬上限：`3,000 tok` 动态总预算、蓝灯独立拆账、前尘 `3+3+4≤10`、零构建栈。
+
+## 本轮改动（v2.0.4）
+
+| 文件 | 实现与边界 |
+| --- | --- |
+| `modules/config.js` | 新增 `ui.showChatArchiveFab`（默认 `true`），彻底解除右下角「档案」入口与势力卡开关的绑定。 |
+| `modules/situationPanel.js` | 重构为「本局档案」3×2 纯净入口总览（`hub`）→ 6 张全高详情页（`status` / `items` / `quests` / `characters` / `factions` / `summaries`）→「← 返回」与「工作台」直达；支持六表就地轻操作（改持有者、内联手改 `userEdited: true`、`user_disabled` 停用/恢复、交接停用）与底部联动操作栏（含 `AbortController` 立即「取消提炼」）；0 次宿主世界书写入。 |
+| `settings.html`、`style.css`、`index.js` | 右下角胶囊改名为「档案」+ 实时楼层徽章；新增 `st_sr_show_chat_archive_fab` 设置项；补充 3×2 宫格、详情页与底部操作栏响应式样式（320/360/1280×800 零横向溢出）；`index.js` 传入 `onOpenWorkspace` 与 `onDraftCreated` 钩子。 |
+| `manifest.json`、`settings.html`、`README.md`、`TASKS.md`、`HANDOFF.md`、`PLAN.md` | 版本升至 `2.0.4`。 |
+
+## 本轮验证（v2.0.4，脚本位于仓库外 `%TEMP%/sr-v204-tests/`）
+
+| 门禁 | 结果 | 实测覆盖 |
+| --- | ---: | --- |
+| `verify-v204-browser.mjs` A01 | PASS | 势力卡关闭时「档案」常驻显示且 3×2 自动隐藏「势力」卡；关闭 `showChatArchiveFab` 立即隐藏。 |
+| `verify-v204-browser.mjs` A02 | PASS | 点击「档案」默认进入 `hub`；6 张卡片均跳至对应全高详情页；「← 返回」回到 `hub`；「工作台」关闭弹窗并打开 `#st_sr_workspace_overlay`。 |
+| `verify-v204-browser.mjs` A03 | PASS | 物品改持有者、纪要内联手改（`userEdited: true`）持久化，0 次宿主世界书写入。 |
+| `verify-v204-browser.mjs` A04 | PASS | 底部联动按钮切换正常；提炼进行中点击「取消提炼」经 `AbortController` 立即中止并提示「已取消提炼」。 |
+| `verify-v204-browser.mjs` A05 | PASS | `320 / 360 / 1280 × 800` 零横向溢出、副标题单行无孤字换行、0 页面/控制台报错；既有 `verify-all-browser.mjs`、`verify-v203-browser.mjs`、`verify-v203-node.mjs` 全绿。 |
 
 ## 本轮改动（v2.0.3）
 

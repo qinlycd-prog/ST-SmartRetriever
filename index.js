@@ -2661,6 +2661,7 @@ function syncFormFromConfig() {
   setCheck('st_sr_ws_enabled_toggle', cfg.enabled);
   setCheck('st_sr_reuse_on_swipe', cfg.reuseOnSwipe);
   setCheck('st_sr_show_inline_card', cfg.ui?.showInlineCard !== false);
+  setCheck('st_sr_show_chat_archive_fab', cfg.ui?.showChatArchiveFab !== false);
   setCheck('st_sr_show_error_toast', cfg.ui?.showErrorToast !== false);
   setCheck('st_sr_show_live_status_toast', cfg.ui?.showLiveStatusToast !== false);
 
@@ -3117,6 +3118,16 @@ function bindPanelControls() {
       }
     },
     { bumpVersion: false, reason: 'toggle_show_inline_card' },
+  );
+  bindCheckbox(
+    'st_sr_show_chat_archive_fab',
+    (d, _ch, v) => {
+      if (!d.ui || typeof d.ui !== 'object') {
+        d.ui = { showInlineCard: true, showErrorToast: true, showLiveStatusToast: true, showChatArchiveFab: true };
+      }
+      d.ui.showChatArchiveFab = v;
+    },
+    { bumpVersion: false, reason: 'toggle_show_chat_archive_fab' },
   );
 
   bindCheckbox(
@@ -6482,7 +6493,16 @@ async function mountSettingsPanelIfPossible() {
     }
 
     const situationRoot = wrapper.querySelector('#st_sr_situation');
-    if (situationRoot instanceof HTMLElement) mountSituationPanel(situationRoot);
+    if (situationRoot instanceof HTMLElement) {
+      mountSituationPanel(situationRoot, {
+        onOpenWorkspace: (panelId, opts) => openWorkspace(panelId, opts),
+        onDraftCreated: (proposal) => {
+          activeMemoryDraft = proposal || null;
+          openWorkspace('memory', { memorySubTab: 'extract' });
+          void renderMemoryManagementUI({ preserveInputs: true, forceFillDraft: true });
+        },
+      });
+    }
 
     const topToastTemplate = wrapper.querySelector('#st_sr_top_status_toast');
     ensureTopStatusToastMounted(topToastTemplate instanceof HTMLElement ? topToastTemplate : null);
