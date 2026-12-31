@@ -1897,7 +1897,7 @@ async function executeWithFailoverAndRetry(config, params) {
         } = createLinkedAbortController(totalController.signal, perAttemptDeadline);
 
         try {
-          const attemptRes = await executeSingleChannelProtocolAttempt(
+          let attemptRes = await executeSingleChannelProtocolAttempt(
             profile,
             {
               systemPrompt: params.systemPrompt,
@@ -1912,7 +1912,18 @@ async function executeWithFailoverAndRetry(config, params) {
             attemptCtrl.signal,
           );
 
-          const elapsedMs = Math.round(performance.now() - startedAt);
+          // 宿主传输层可能在取消后才交付成功响应，计时回调也可能受主线程阻塞。
+          // 在解析模型正文前复核总时限与本次尝试，沿用原有重试和切备策略。
+          const receivedAt = performance.now();
+          if (attemptRes.ok && (attemptCtrl.signal.aborted || receivedAt >= perAttemptDeadline)) {
+            const reason = params.signal?.aborted ? 'aborted'
+              : didTotalTimeout() || receivedAt >= params.deadlineMs ? 'timeout' : 'attempt_timeout';
+            attemptRes = {
+              ok: false, reason, httpStatus: null, finishReason: null,
+              rawPreview: '', resolvedModel: attemptRes.resolvedModel,
+            };
+          }
+          const elapsedMs = Math.round(receivedAt - startedAt);
           const roleTag = candidate.isBackup ? `backup#${chIdx}` : 'primary';
           const modelLabel = attemptRes.resolvedModel || profile.model || 'auto';
           const stepLabel = `${roleTag}:${profile.provider}(${attempt}/${maxAttemptsForChannel})`;
