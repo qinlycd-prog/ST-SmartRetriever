@@ -1302,6 +1302,62 @@ async function executeFollowMainChannelAttempt(getLiveCtx, payload, signal, auth
 }
 
 /**
+ * 判断 Gemini / Vertex 400 响应是否属于 thinkingConfig 字段不被当前模型支持
+ * 仅在已经附带 thinkingConfig 时调用，避免对无关 400 盲目重试。
+ * @param {number} status
+ * @param {any} rawBodyText
+ * @returns {boolean}
+ */
+function isThinkingConfigInvalidArgument(status, rawBodyText) {
+  if (status !== 400) return false;
+  const text = String(rawBodyText || '');
+  return /INVALID[_\s-]?ARGUMENT|thinkingConfig|thinkingBudget|thinking\s+budget/i.test(text);
+}
+
+/**
+ * 发送 Gemini / Vertex JSON 请求；若模型不接受 thinkingConfig 返回 400 INVALID_ARGUMENT，
+ * 自动剥离 generationConfig.thinkingConfig 后仅重试一次（v2.0.2）。
+ * @param {string} endpoint
+ * @param {Record<string, string>} headers
+ * @param {Record<string, any>} reqBody
+ * @param {AbortSignal} signal
+ * @returns {Promise<{ res: any; rawBodyText: string; strippedThinkingConfig: boolean }>}
+ */
+async function fetchGeminiJsonWithThinkingFallback(endpoint, headers, reqBody, signal) {
+  const firstRawBody = JSON.stringify(reqBody);
+  let res = await fetch(endpoint, {
+    method: 'POST',
+    headers,
+    body: firstRawBody,
+    signal,
+  });
+  let rawBodyText = await res.text();
+  let strippedThinkingConfig = false;
+
+  if (
+    reqBody?.generationConfig?.thinkingConfig &&
+    isThinkingConfigInvalidArgument(res.status, rawBodyText)
+  ) {
+    strippedThinkingConfig = true;
+    const generationConfig = { ...reqBody.generationConfig };
+    delete generationConfig.thinkingConfig;
+    const retryBody = {
+      ...reqBody,
+      generationConfig,
+    };
+    res = await fetch(endpoint, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(retryBody),
+      signal,
+    });
+    rawBodyText = await res.text();
+  }
+
+  return { res, rawBodyText, strippedThinkingConfig };
+}
+
+/**
  * 执行单次指定渠道的协议调用（支持 follow_main / vertex_ai / gemini / claude / openai）
  *
  * @param {import('./config.js').ResolvedChannelProfile} profile
@@ -1327,6 +1383,15 @@ async function executeSingleChannelProtocolAttempt(profile, payload, signal) {
     Number(payload.maxOutputTokens || profile.maxOutputTokens) || DEFAULT_MAX_OUTPUT_TOKENS,
   );
   const targetModel = String(profile.model || CHANNEL_PRESETS[profile.provider]?.defaultModel || '').trim();
+  const hasExplicitThinkingBudget =
+    profile.thinkingBudget !== null &&
+    profile.thinkingBudget !== undefined &&
+    Number.isFinite(Number(profile.thinkingBudget));
+  const effectiveThinkingBudget = hasExplicitThinkingBudget
+    ? Number(profile.thinkingBudget)
+    : payload.structuredExtraction === true
+      ? 0
+      : null;
   const getLiveCtx =
     typeof payload.getLiveCtx === 'function'
       ? payload.getLiveCtx
@@ -1392,13 +1457,9 @@ async function executeSingleChannelProtocolAttempt(profile, payload, signal) {
       maxOutputTokens: maxTokens,
       responseMimeType: 'application/json',
     };
-    if (
-      profile.thinkingBudget !== null &&
-      profile.thinkingBudget !== undefined &&
-      Number.isFinite(Number(profile.thinkingBudget))
-    ) {
+    if (effectiveThinkingBudget !== null) {
       generationConfig.thinkingConfig = {
-        thinkingBudget: Number(profile.thinkingBudget),
+        thinkingBudget: effectiveThinkingBudget,
       };
     }
 
@@ -1417,17 +1478,15 @@ async function executeSingleChannelProtocolAttempt(profile, payload, signal) {
     };
 
     try {
-      const res = await fetch(endpoint, {
-        method: 'POST',
-        headers: {
+      const { res, rawBodyText } = await fetchGeminiJsonWithThinkingFallback(
+        endpoint,
+        {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${tokenRes.accessToken}`,
         },
-        body: JSON.stringify(reqBody),
+        reqBody,
         signal,
-      });
-
-      const rawBodyText = await res.text();
+      );
       if (!res.ok) {
         return {
           ok: false,
@@ -1556,13 +1615,9 @@ async function executeSingleChannelProtocolAttempt(profile, payload, signal) {
         responseMimeType: 'application/json',
       };
 
-      if (
-        profile.thinkingBudget !== null &&
-        profile.thinkingBudget !== undefined &&
-        Number.isFinite(Number(profile.thinkingBudget))
-      ) {
+      if (effectiveThinkingBudget !== null) {
         generationConfig.thinkingConfig = {
-          thinkingBudget: Number(profile.thinkingBudget),
+          thinkingBudget: effectiveThinkingBudget,
         };
       }
 
@@ -1612,14 +1667,21 @@ async function executeSingleChannelProtocolAttempt(profile, payload, signal) {
       }
     }
 
-    const res = await fetch(endpoint, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify(reqBody),
-      signal,
-    });
-
-    const rawBodyText = await res.text();
+    let res;
+    let rawBodyText;
+    if (protocol === 'gemini' && reqBody?.generationConfig?.thinkingConfig) {
+      const fetched = await fetchGeminiJsonWithThinkingFallback(endpoint, headers, reqBody, signal);
+      res = fetched.res;
+      rawBodyText = fetched.rawBodyText;
+    } else {
+      res = await fetch(endpoint, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(reqBody),
+        signal,
+      });
+      rawBodyText = await res.text();
+    }
     if (!res.ok) {
       return {
         ok: false,
@@ -1716,6 +1778,8 @@ async function executeSingleChannelProtocolAttempt(profile, payload, signal) {
  *   getLiveCtx?: () => any;
  *   pinnedFollowMainRouteSig?: string;
  *   disableFailover?: boolean;
+ *   perAttemptTimeoutMs?: number;
+ *   structuredExtraction?: boolean;
  *   beforeNetworkSend?: (target: { providerId: string; isBackup: boolean }) => boolean;
  * }} params
  * @returns {Promise<(
@@ -1880,7 +1944,13 @@ async function executeWithFailoverAndRetry(config, params) {
         const hasMoreAttemptsInChannel = attempt < maxAttemptsForChannel;
 
         let perAttemptDeadline = params.deadlineMs;
-        if (hasMoreChannels && remainingNow >= 6500) {
+        const overrideAttemptTimeoutMs = Number(params.perAttemptTimeoutMs);
+        if (Number.isFinite(overrideAttemptTimeoutMs) && overrideAttemptTimeoutMs > 0) {
+          perAttemptDeadline = Math.min(
+            params.deadlineMs,
+            performance.now() + overrideAttemptTimeoutMs,
+          );
+        } else if (hasMoreChannels && remainingNow >= 6500) {
           const sliceMs = Math.max(
             3500,
             Math.floor((remainingNow - minSwitchIntervalMs) / channelsRemaining),
@@ -1907,6 +1977,7 @@ async function executeWithFailoverAndRetry(config, params) {
               getLiveCtx,
               pinnedFollowMainRouteSig,
               isBackup: candidate.isBackup,
+              structuredExtraction: Boolean(params.structuredExtraction),
               beforeNetworkSend: params.beforeNetworkSend,
             },
             attemptCtrl.signal,
@@ -2079,6 +2150,8 @@ async function executeWithFailoverAndRetry(config, params) {
  *   signal: AbortSignal;
  *   deadlineMs: number;
  *   maxOutputTokens?: number;
+ *   perAttemptTimeoutMs?: number;
+ *   structuredExtraction?: boolean;
  *   parseResponse?: (rawText: string) => { ok: true; data: any } | { ok: false; reason: string };
  *   ctx?: any;
  *   getLiveCtx?: () => any;
@@ -2125,6 +2198,8 @@ export async function requestAuxiliarySelection(config, params) {
     signal: params.signal,
     deadlineMs: params.deadlineMs,
     maxOutputTokens: params.maxOutputTokens,
+    perAttemptTimeoutMs: params.perAttemptTimeoutMs,
+    structuredExtraction: Boolean(params.structuredExtraction),
     parseResponse: params.parseResponse,
     ctx: params.ctx,
     getLiveCtx: params.getLiveCtx,

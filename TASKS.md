@@ -48,6 +48,16 @@
 
 ---
 
+## 阶段六：v2.0.2 思考模型截断与超时热修（`wip/codex-v2`，未合并 `main`）
+- [x] **输出上限提升**：`memoryManager.js` 前尘手动/自动提炼 `maxOutputTokens` 至少 `4096`；`liveStateManager.js` 高频实时状态更新至少 `2048`（遵循用户更高配置）
+- [x] **Gemini / Vertex 结构化抽取低思考参数与自动回退**：`apiClient.js` + `liveStateManager.js` + `memoryManager.js`：默认 `generationConfig.thinkingConfig = { thinkingBudget: 0 }`，显式 `thinkingBudget` 仍尊重；`400 INVALID_ARGUMENT` 不支持 `thinkingConfig` 时自动剥离该字段重试一次且最多一次
+- [x] **分触发来源超时策略**：仅 `before_send` 保留 `beforeSendTimeoutMs` 短超时（默认 7s）；`after_reply` / `manual` 单次尝试 30s、总超时 45s；`extractManualSummaryProposal` 手动/自动共用策略并透传 `triggerSource`
+- [x] **MAX_TOKENS 明确提示**：`flowController.buildStructuredErrorInfo`、`memoryManager.extractManualSummaryProposal`、`liveStateManager.updateLiveStateForTurn`、`situationPanel` 与顶部浮条统一提示「辅助模型输出达到长度上限被截断（MAX_TOKENS）」
+- [x] **离线验收**：`verify-v202.mjs`：Vertex/Gemini `thinkingConfig` 注入、显式预算尊重、400 回退仅一次、非支持字段失败不无限重试；`maxOutputTokens` 下限；`MAX_TOKENS` 文案；manual/after_reply >15s（实测 16016ms/16005ms）成功且 `before_send` 实测 7002ms 超时；`verify-node.mjs`、`verify-all-browser.mjs`、核心回归烟测与静态审计全通过
+- [-] **既有外部回归套件**：上轮所述 `79/79` 专项与 `152/155` 历史套件原始脚本仍不在本工作区，未复跑；待保留套件的环境补跑
+
+---
+
 ## 阶段四：`v2.1` 长线容量扩展（按需启动）
 
 > 当前缺少真实长档容量瓶颈记录。先收集长档的候选规模、提示消耗、漏召回和耗时，再判断需要哪种扩展。本轮未引入额外模型或运行时依赖。

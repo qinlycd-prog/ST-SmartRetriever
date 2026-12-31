@@ -45,6 +45,7 @@ const liveStateListeners = new Set();
  * @property {number} checkedFloor
  * @property {number} elapsedMs
  * @property {any} [diagnostics]
+ * @property {string} [userMessage]
  */
 
 /** @type {Set<(ev: LiveStateLifecycleEvent) => void>} */
@@ -720,8 +721,18 @@ export async function updateLiveStateForTurn(getContextFn, spaceId, opts = {}) {
     turnText,
   ].join('\n');
 
-  const timeoutMs = Math.max(3000, Math.min(15000, Number(cfg.memoryConfig?.beforeSendTimeoutMs) || 7000));
-  const deadlineMs = performance.now() + timeoutMs;
+  const isBeforeSend = triggerSource === 'before_send';
+  const beforeSendTimeoutMs = Math.max(
+    3000,
+    Math.min(15000, Number(cfg.memoryConfig?.beforeSendTimeoutMs) || 7000),
+  );
+  // 仅发送前串行更新受短超时约束；回复后异步与手动更新不阻塞发消息，
+  // 单次尝试放宽至 30s、总超时放宽至 45s（v2.0.2）。
+  const totalTimeoutMs = isBeforeSend
+    ? beforeSendTimeoutMs
+    : Math.max(45000, Number(cfg.advanced?.totalTimeoutMs) || 0);
+  const perAttemptTimeoutMs = isBeforeSend ? undefined : 30000;
+  const deadlineMs = performance.now() + totalTimeoutMs;
   const activeProf = getActiveProfile(cfg, getHostAccountHandle(ctx));
 
   emitLiveStateLifecycle({
@@ -740,7 +751,9 @@ export async function updateLiveStateForTurn(getContextFn, spaceId, opts = {}) {
     candidateIds: [],
     signal: opts.signal,
     deadlineMs,
-    maxOutputTokens: Math.min(1200, Number(cfg.advanced?.maxOutputTokens) || 1024),
+    perAttemptTimeoutMs,
+    structuredExtraction: true,
+    maxOutputTokens: Math.max(2048, Number(cfg.advanced?.maxOutputTokens) || 2048),
     parseResponse: extractLiveStatePayload,
     ctx,
     getLiveCtx,
@@ -774,6 +787,9 @@ export async function updateLiveStateForTurn(getContextFn, spaceId, opts = {}) {
     // 严格保留上一份有效快照，绝不清空或污染现有状态！
     const elapsedMs = performance.now() - startedAt;
     const reason = auxRes.reason || 'aux_request_failed';
+    const finishReason = auxRes.diagnostics?.finishReason ?? null;
+    const isMaxTokensTruncated = finishReason === 'MAX_TOKENS';
+    const truncationMessage = '辅助模型输出达到长度上限被截断（MAX_TOKENS）';
     const isTimeout =
       reason === 'timeout' || reason === 'attempt_timeout' || reason === 'deadline_exceeded';
     emitLiveStateLifecycle({
@@ -783,6 +799,7 @@ export async function updateLiveStateForTurn(getContextFn, spaceId, opts = {}) {
       checkedFloor: Number(rec.checkedFloor || 0),
       elapsedMs,
       diagnostics: auxRes.diagnostics,
+      userMessage: isMaxTokensTruncated ? truncationMessage : undefined,
     });
     return {
       ok: false,
@@ -790,6 +807,7 @@ export async function updateLiveStateForTurn(getContextFn, spaceId, opts = {}) {
       checkedFloor: Number(rec.checkedFloor || 0),
       elapsedMs,
       diagnostics: auxRes.diagnostics,
+      userMessage: isMaxTokensTruncated ? truncationMessage : undefined,
     };
   }
 

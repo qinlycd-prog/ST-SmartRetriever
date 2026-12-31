@@ -5765,6 +5765,7 @@ function bindMemoryManagementControls() {
           startFloor: sFloor,
           endFloor: eFloor,
           onlyFillGaps: true,
+          triggerSource: 'manual',
         });
         if (!res.ok || !res.proposal || !String(res.proposal.content || '').trim()) {
           activeMemoryDraft = null;

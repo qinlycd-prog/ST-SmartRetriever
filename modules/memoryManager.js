@@ -1674,6 +1674,7 @@ export async function handleLiveChatMutationForMemory(ctx = getHostContext(), _r
  *   endFloor: number;
  *   onlyFillGaps?: boolean;
  *   signal?: AbortSignal;
+ *   triggerSource?: string;
  * }} params
  * @returns {Promise<(
  *   | { ok: true; proposal: MemorySummaryRecord; characterProposals: Array<Record<string, any>>; questProposals: Array<Record<string, any>>; space: MemorySpaceState; targetRange: [number, number] }
@@ -1683,6 +1684,10 @@ export async function handleLiveChatMutationForMemory(ctx = getHostContext(), _r
 export async function extractManualSummaryProposal(getContextFn, params) {
   const ctx = typeof getContextFn === 'function' ? getContextFn() : getHostContext();
   const cfg = getConfig(getContextFn);
+  const triggerSource =
+    typeof params?.triggerSource === 'string' && params.triggerSource
+      ? params.triggerSource
+      : 'manual';
   const space = await getOrLoadCurrentMemorySpace(ctx);
   if (!space) {
     return {
@@ -1823,8 +1828,21 @@ export async function extractManualSummaryProposal(getContextFn, params) {
     externalSignal.addEventListener('abort', onExternalAbort, { once: true });
   }
 
-  const timeoutMs = Math.max(5000, Number(cfg.advanced?.totalTimeoutMs) || 20000);
+  const isBeforeSend = triggerSource === 'before_send';
+  const beforeSendTimeoutMs = Math.max(
+    3000,
+    Math.min(15000, Number(cfg.memoryConfig?.beforeSendTimeoutMs) || 7000),
+  );
+  // 仅发送前串行整理沿用用户短超时；手动与回复后异步单次 30s、总计 45s（v2.0.2）。
+  const timeoutMs = isBeforeSend
+    ? beforeSendTimeoutMs
+    : Math.max(45000, Number(cfg.advanced?.totalTimeoutMs) || 0);
   const deadlineMs = performance.now() + timeoutMs;
+  const perAttemptTimeoutMs = isBeforeSend ? undefined : 30000;
+  const memoryMaxOutputTokens = Math.max(
+    4096,
+    Number(cfg.advanced?.maxOutputTokens ?? cfg.api?.maxOutputTokens) || 4096,
+  );
 
   try {
     const res = await requestAuxiliarySelection(cfg, {
@@ -1834,7 +1852,9 @@ export async function extractManualSummaryProposal(getContextFn, params) {
       candidateIds: [],
       signal: controller.signal,
       deadlineMs,
-      maxOutputTokens: Math.max(1400, Number(cfg.api?.maxOutputTokens) || 1400),
+      perAttemptTimeoutMs,
+      structuredExtraction: true,
+      maxOutputTokens: memoryMaxOutputTokens,
       parseResponse: extractMemorySummaryPayload,
       ctx,
       getLiveCtx: () => (typeof getContextFn === 'function' ? getContextFn() : getHostContext()),
@@ -1842,10 +1862,13 @@ export async function extractManualSummaryProposal(getContextFn, params) {
 
     if (!res.ok) {
       const reasonCode = res.reason || 'aux_extract_failed';
+      const finishReason = res.diagnostics?.finishReason ?? null;
       let userMessage =
         res.userMessage ||
         `辅助模型提炼纪要失败（${sanitizeDiagnosticText(reasonCode, { maxChars: 80 })}），请检查辅助渠道配置后重试。`;
-      if (reasonCode === 'model_returned_no_new_facts') {
+      if (finishReason === 'MAX_TOKENS') {
+        userMessage = '辅助模型输出达到长度上限被截断（MAX_TOKENS）';
+      } else if (reasonCode === 'model_returned_no_new_facts') {
         userMessage =
           '纪要提炼失败：辅助模型返回了空的 no_new_facts 结果（所选区间存在有效可见对话，不允许交白卷），请重试或更换辅助模型。';
       } else if (reasonCode === 'empty_summary_output' || reasonCode === 'empty_response') {
@@ -1860,6 +1883,7 @@ export async function extractManualSummaryProposal(getContextFn, params) {
         reason: reasonCode,
         userMessage,
         errorSnippet: buildErrorSnippet(reasonCode, res.diagnostics),
+        finishReason,
       };
     }
 
@@ -1890,6 +1914,7 @@ export async function extractManualSummaryProposal(getContextFn, params) {
         userMessage:
           '纪要提炼失败：解析后纪要正文为空，已拒绝生成空草稿。请重试或展开下方脱敏异常片段排查。',
         errorSnippet: buildErrorSnippet(reasonCode, res.diagnostics, JSON.stringify(data)),
+        finishReason: res.diagnostics?.finishReason ?? null,
       };
     }
 
@@ -3176,22 +3201,31 @@ export async function maybeRunAutoMemoryConsolidation(getContextFn, options = {}
     endFloor,
     onlyFillGaps: true,
     signal: options.signal,
+    triggerSource,
   });
   if (!extRes.ok || !extRes.proposal) {
     const reason = extRes.reason || 'auto_extract_failed';
+    const finishReason = extRes.finishReason ?? null;
     emitMemoryConsolidationLifecycle({
       phase: 'error',
       triggerSource,
       reason,
       targetRange: [startFloor, endFloor],
       elapsedMs: performance.now() - startedAt,
-      diagnostics: { provider: activeProf.provider, model: activeProf.model || 'auto' },
+      diagnostics: {
+        provider: activeProf.provider,
+        model: activeProf.model || 'auto',
+        finishReason,
+        userMessage: extRes.userMessage || '',
+      },
     });
     return {
       ok: false,
       triggered: true,
       reason,
       targetRange: [startFloor, endFloor],
+      finishReason,
+      userMessage: extRes.userMessage || '',
     };
   }
 

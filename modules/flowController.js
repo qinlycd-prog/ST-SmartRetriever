@@ -717,7 +717,10 @@ export function buildStructuredErrorInfo(input) {
     if (isTruncatedFinish) {
       category = 'truncated';
       shortLabel = '输出截断';
-      userMessage = `输出达 ${finishReason} 截断`;
+      userMessage =
+        finishReason === 'MAX_TOKENS'
+          ? '辅助模型输出达到长度上限被截断（MAX_TOKENS）'
+          : `输出达 ${finishReason} 截断`;
       hint = '请在高级参数中适当调大「辅助输出预留 (maxOutputTokens)」或精简候选条目。';
     } else if (reason === 'safety_blocked') {
       category = 'parse_error';
@@ -1685,7 +1688,10 @@ registerLiveStateObserver((ev) => {
     emitLiveStatusToast({
       kind: 'livestate',
       phase: 'error',
-      text: '状态更新失败（已跳过）',
+      text:
+        diag.finishReason === 'MAX_TOKENS'
+          ? `状态更新失败：${ev.userMessage || '辅助模型输出达到长度上限被截断（MAX_TOKENS）'}`
+          : '状态更新失败（已跳过）',
       reason: ev.reason,
     });
     return;
@@ -1755,7 +1761,10 @@ registerMemoryConsolidationObserver((ev) => {
     emitLiveStatusToast({
       kind: 'memory',
       phase: 'error',
-      text: '记忆更新失败',
+      text:
+        diag.finishReason === 'MAX_TOKENS'
+          ? `记忆更新失败：${diag.userMessage || '辅助模型输出达到长度上限被截断（MAX_TOKENS）'}`
+          : '记忆更新失败',
       reason: ev.reason,
     });
     return;

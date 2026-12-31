@@ -2,12 +2,36 @@
 
 ## 当前断点
 
-- **分支**：`wip/codex-v2`（基于 `f482d87` / `v2.0.0`）；按任务书仅提交本分支，**严禁合并至 `main`**，等待用户手机端 TauriTavern 实机复测并授权。
-- **本轮版本**：`2.0.1`（`manifest.json`、`settings.html`、`README.md` 已同步）。
-- **状态**：P0 真机热修（Vertex AI 凭证、`after_reply` 事件链、脱敏日志、手动更新按钮可用性）与四项 P1 UI 体验升级均已编码完成，并通过仓库外模拟宿主 Node 验证与 Headless Chromium 验证。
+- **分支**：`wip/codex-v2`（基于 `60a182b` / `v2.0.1` 继续 `v2.0.2` 热修）；按任务书仅提交本分支，**严禁合并至 `main`**，等待用户手机端 TauriTavern 实机复测并授权。
+- **本轮版本**：`2.0.2`（`manifest.json`、`settings.html`、`README.md` 已同步）。
+- **状态**：`v2.0.2` 思考模型截断与超时热修已编码完成并通过仓库外 Node 验证与既有 v2.0.1 Node/Chromium 回归；v2.0.1 的 P0 真机热修与四项 P1 UI 升级仍保留。
 - **尚未完成**：原有仓库外 `79/79` 专项与 `152/155` 历史回归套件脚本未落在本工作区，未能复跑；TauriTavern / SillyTavern 真实宿主实机复测仍待用户执行。未影响本轮硬上限：`3,000 tok` 动态总预算、蓝灯独立拆账、前尘 `3+3+4≤10`、零构建栈。
 
-## 本轮改动（v2.0.1）
+## 本轮改动（v2.0.2）
+
+| 文件 | 实现与边界 |
+| --- | --- |
+| `modules/apiClient.js` | 新增 `structuredExtraction` 参数：仅 Gemini / Vertex 结构化抽取未显式设定 `advanced.thinkingBudget` 时，默认 `generationConfig.thinkingConfig = { thinkingBudget: 0 }`；用户显式思考预算继续生效。新增 `fetchGeminiJsonWithThinkingFallback`：此前已附带 `thinkingConfig` 且响应 `400`（`INVALID_ARGUMENT` / `thinkingConfig` / `thinkingBudget`）时，自动剥离 `generationConfig.thinkingConfig` 重试一次，绝不无限重试，也不影响非 Gemini / Vertex 渠道与未启用思考参数的请求。新增 `perAttemptTimeoutMs` 覆盖：可为单次尝试设定独立时限，同时仍受总 deadline 约束。 |
+| `modules/liveStateManager.js` | 高频实时状态更新 `maxOutputTokens = max(2048, advanced.maxOutputTokens)`；请求带 `structuredExtraction: true`。仅 `triggerSource === 'before_send'` 使用 `beforeSendTimeoutMs` 短超时（默认 7s，3–15s）；`after_reply` 与 `manual` 总超时 `max(45000, advanced.totalTimeoutMs)`、单次尝试 `30000ms`。返回对象与生命周期事件附带截断 `userMessage`。 |
+| `modules/memoryManager.js` | `extractManualSummaryProposal` 新增 `triggerSource`（默认 `manual`，自动整理透传 `before_send` / `after_reply`）；前尘提炼 `maxOutputTokens = max(4096, advanced.maxOutputTokens)` 并带 `structuredExtraction: true`。仅 `before_send` 短超时；`manual`/`after_reply` 总 45000ms、单次 30000ms。`finishReason === 'MAX_TOKENS'` 时返回「辅助模型输出达到长度上限被截断（MAX_TOKENS）」并附 `finishReason`。自动整理失败诊断带回 `finishReason`/`userMessage`。 |
+| `modules/flowController.js` | `buildStructuredErrorInfo` 在 `MAX_TOKENS` 截断时将 `userMessage` 设为「辅助模型输出达到长度上限被截断（MAX_TOKENS）」；高频实时状态与低频整理错误浮条在 `finishReason === 'MAX_TOKENS'` 时展示对应明确文案。 |
+| `modules/situationPanel.js` | 局势面板「手动更新」失败时优先使用 `updateLiveStateForTurn` 返回的 `userMessage`（含 MAX_TOKENS 截断文案），否则回退原「更新失败，已保留上次状态」。 |
+| `index.js` | 手动「提炼纪要」调用显式传 `triggerSource: 'manual'`。 |
+| `manifest.json`、`settings.html`、`README.md`、`TASKS.md`、`HANDOFF.md`、`PLAN.md` | 版本升至 `2.0.2`；补充 v2.0.2 改动、验证证据与遗留缺口。 |
+
+## 本轮验证（v2.0.2，脚本位于仓库外 `%TEMP%/sr-v201-tests/`）
+
+| 门禁 | 结果 | 实测覆盖 |
+| --- | ---: | --- |
+| `verify-v202.mjs` 1A–1E | PASS | Vertex 结构化请求默认 `thinkingConfig: { thinkingBudget: 0 }` 且 `maxOutputTokens` 正确；显式 `advanced.thinkingBudget = 2048` 被尊重；Vertex 首次 400 `INVALID_ARGUMENT`（thinkingConfig 不支持）后第二次请求剥离 `thinkingConfig` 并成功；第二次仍失败时最多只重试 1 次（总调用 2 次）；Gemini 原生渠道同样注入 + 400 回退成功。 |
+| `verify-v202.mjs` 2A–2E | PASS | `advanced.maxOutputTokens=1024` 时，高频实时状态请求实际 `maxOutputTokens >= 2048`、前尘提炼请求实际 `>= 4096`，且均带 `thinkingConfig: 0`；`MAX_TOKENS` JSON 截断时实时状态返回、前尘提炼返回与 `buildStructuredErrorInfo` 的 `userMessage` 均为「辅助模型输出达到长度上限被截断（MAX_TOKENS）」。 |
+| `verify-v202.mjs` 3 | PASS | 真实延迟 16000ms：`manual` 高频状态 + 前尘提炼并行 16016ms 均成功；`after_reply` 高频状态 16005ms 成功；`before_send` 在 9s 网络延迟下 7002ms 严格超时返回，不阻塞主发送。 |
+| v2.0.1 既有 Node 回归 `verify-node.mjs` | PASS | H01/H02/H03/H05 全部 PASS（详见上一轮记录，本轮代码改动后已重新执行） |
+| v2.0.1 既有 Chromium 回归 `verify-all-browser.mjs` | PASS | H03UI/H04/H05/H06 全部 PASS；`320/360/1280 × 800` 三子 Tab 无截断、无横向溢出、0 页面错误 |
+| 静态审计 | PASS | 19 个 JS `node --check` 通过；0 `console.*`；0 `generateQuietPrompt`；CSS 336/336 花括号配平；HTML 273 个唯一 ID 与 JS 引用一致；`git diff --check` 通过 |
+| 历史外部回归套件 | 未复跑（环境缺口） | 本工作区仍没有 `79/79` 专项与 `152/155` 历史套件的原始脚本；已在 `TASKS.md` 保留 `[-]` |
+
+## 上一轮改动（v2.0.1，已提交 `60a182b`）
 
 | 文件 | 实现与边界 |
 | --- | --- |
@@ -21,7 +45,7 @@
 | `index.js` | 内联折叠卡常驻第三 Tab：`前尘 (K)` / `前尘 (0)` / `前尘 (未开)` 与空态说明；支持 `live_state` / `faction` 徽章。工作台「卷宗·世界书」与「卷宗·文档」新增三档分段绑定与角色多选勾选列表（搜索/清空/当前会话徽标/多选保存/编辑作用域），旧单选控件保留为向后兼容隐藏节点。挂载顶部非阻断浮条单例并订阅状态；自动淡出与错误态点击关闭；新增 `showLiveStatusToast` 绑定。 |
 | `settings.html`、`style.css`、`manifest.json`、`README.md`、`TASKS.md`、`HANDOFF.md` | 版本升至 `2.0.1`；新增三档分段按钮、角色多选框、常驻浮条 DOM；三子 Tab 精简为 `手动提炼` \| `已落盘 (N)` \| `实时 & 自动` 并等宽布局；顶部浮条 `pointer-events: none`、错误态 `auto`、安全区适配；同步本交接文档与任务状态。 |
 
-## 本轮验证证据（全部脚本在仓库外 `%TEMP%/sr-v201-tests/`）
+## 上一轮验证证据（v2.0.1，全部脚本在仓库外 `%TEMP%/sr-v201-tests/`）
 
 | 门禁 | 结果 | 覆盖 |
 | --- | ---: | --- |

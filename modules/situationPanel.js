@@ -358,7 +358,7 @@ export function mountSituationPanel(root) {
         disabledEntityIds,
         triggerSource: 'manual',
       });
-      if (!result.ok) return '更新失败，已保留上次状态';
+      if (!result.ok) return result.userMessage || '更新失败，已保留上次状态';
       return result.skipped ? '已是最新状态' : '实时状态已更新';
     });
   });

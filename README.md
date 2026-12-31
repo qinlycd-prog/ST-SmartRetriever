@@ -1,10 +1,18 @@
-# ST-SmartRetriever (v2.0.1)
+# ST-SmartRetriever (v2.0.2)
 
 轻量、零构建、严防串台的 **TauriTavern / SillyTavern** 智能设定检索与动态记忆前端扩展（纯原生 ES Module JS + HTML + CSS）。
 
 在主模型生成回复前，通过独立的**辅助模型接口（Auxiliary API）**（或**跟随酒馆主 API 的同源显式主通道**）对近期干净对话上下文与双层知识库（静态「卷宗」外挂世界书/独立 Markdown 文档 + 动态「前尘」会话专属绿灯记忆书）进行轻量目录路由或全文筛选，并按默认 `cache_first` 策略以 `IN_CHAT @ Depth 1 (scan = false)` 注入主提示词末尾，最大化保留主模型前缀缓存（Prompt Cache）并精准召回长线设定与剧情记忆。
 
 ---
+
+## v2.0.2  思考模型截断与超时精准热修
+
+- **结构化输出上限提升**：前尘手动/自动联合提炼 `maxOutputTokens` 至少 `4096`（遵循用户更高配置）；高频实时状态更新至少 `2048`，避免 `vertex_ai/gemini-3.8-flash` 等思考模型把思考 Token 吃干正文导致 `MAX_TOKENS` JSON 截断。
+- **Gemini / Vertex 结构化抽取低思考参数**：`liveState` 与 `memory` 抽取请求未显式设置 `advanced.thinkingBudget` 时，默认在 `generationConfig.thinkingConfig` 附加 `{ thinkingBudget: 0 }`；用户显式设置的预算仍被尊重。若特定模型返回 `400 INVALID_ARGUMENT` 拒绝 `thinkingConfig`，自动剥离该字段重试一次，不破坏其他模型兼容性。
+- **按触发来源区分超时**：仅 `before_send` 发送前串行更新继续使用 `beforeSendTimeoutMs` 短超时（默认 `7s`，3–15s）；`after_reply` 后台异步与 `manual` 手动更新单次尝试超时放宽至 `30s`、总超时 `45s`，不再被 7.5s/15s 提前掐断。
+- **截断原因明确提示**：辅助模型 `finishReason === 'MAX_TOKENS'` 导致 JSON 截断时，主检索内联卡、手动实时状态更新、前尘提炼与自动整理提示统一明确显示「辅助模型输出达到长度上限被截断（MAX_TOKENS）」。
+- **硬边界不变**：`3,000 tok` 动态总预算、蓝灯独立拆账、前尘 `3+3+4≤10`、零构建栈、0 控制台调用、0 `generateQuietPrompt` 均保持不变。
 
 ## v2.0.1  真机热修与手机端 UI 体验升级
 
