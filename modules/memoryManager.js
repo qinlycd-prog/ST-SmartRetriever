@@ -44,34 +44,65 @@ import {
 } from './storage.js';
 import {
   buildCharacterProposal,
+  buildFactionProposal,
   buildQuestProposal,
   getQuestEvidenceLabel,
   getQuestStatusLabel,
 } from './memoryEntities.js';
+import {
+  formatLiveStateForPrompt,
+  loadLiveStateForSpace,
+  reconcileLiveStateWithVisibleFloors,
+  removeFinishedQuestsFromLiveState,
+  restoreLiveStateRecordFromAnchorPayload,
+  saveLiveStateForSpace,
+  serializeLiveStateAnchorPayload,
+  setLiveStateFactDisabled,
+} from './liveStateManager.js';
 
 export const MEMORY_BOOK_PREFIX = 'SR-Mem-';
 export const MEMORY_META_ENTRY_COMMENT = '__SR_MEM_META__';
+export const MEMORY_STATE_ANCHOR_COMMENT = '[SR-前尘状态锚点]';
 export const MEMORY_META_SCHEMA_VERSION = 1;
 
 const SPACE_RECORD_PREFIX = 'space_';
 
-const MANUAL_SUMMARY_SYSTEM_PROMPT = [
-  '你是精准的剧情纪要整理助手（同时负责实体记忆档案联动整理）。请仅根据用户提供的已完成可见对话区间，在同一次回复中联动提炼：区间剧情纪要（summary）、本区间出场角色动态卡提案（characters）与任务/约定卡提案（quests）。',
-  '硬性要求：',
-  '1. 严格忠实于给定可见对话正文，严禁编造未出现的事实、人物、台词或时间线；保留关键短句承诺与因果转折。',
-  '2. 区间纪要（summary）必须非空：只要区间内存在有效可见对话，哪怕是开局设定、场景引入或日常铺垫，也必须用 1–3 句简洁概括客观事实、时间/地点与人物动向，严禁交白卷，严禁返回空正文，严禁以 no_new_facts: true 跳过提炼。',
-  '3. 角色动态卡（characters，允许空数组 []）：',
-  '   - 严格遵循「出场才建卡」，严禁为本区间未实际出场、仅存在于世界书背景的人物建卡。',
-  '   - 若对应角色已在【已有前尘实体清单】中出现（含换别名如“陆小姐/阿岚”），必须在 entity_id 填入其已有 entityId 以增量更新，严禁重复建卡。',
-  '   - 区分来源 source_origin：在静态卷宗已有设定的角色填 "lorebook"，本档新出场 NPC 填 "new_npc"。',
-  '   - 对 "new_npc"：仅当该角色在本区间有直接发言时，在 quotes 中逐字摘抄 1–2 句最具代表性的原文台词；未直接发言则 quotes 填 []，严禁编造台词！',
-  '   - 对 "lorebook"（卷宗已有角色）：严禁转抄原版世界书的静态人设、背景或既有语料，仅记录本档剧情的动态状态变化；若无重大心态转折或本档标志性新台词，tone 留空且 quotes 填 []。',
-  '4. 任务与约定卡（quests，允许空数组 []）：',
-  '   - 一事一卡；若更新已有任务，在 entity_id 填入已有 entityId。',
-  '   - 必须严格区分证据力度 evidence_level（"计划" / "转述" / "推测" / "已承诺" / "已完成"）与状态 status（"进行中" / "已完成" / "已失效"），严禁把未经证实的口头计划、转述或主观推测直接标为 "已承诺" 或 "已完成"。',
-  '5. 必须仅输出一个合法 JSON 对象（严禁输出额外解释），结构如下：',
-  '{"title":"纪要标题","summary":"1-3句精炼纪要正文（非空）","tags":["关键词1"],"characters":[{"entity_id":"","name":"规范姓名","aliases":[],"source_origin":"new_npc","gender_age":"","identity":"","appearance_intro":"","relationship":"","location":"","recent_status":"","key_experiences":[],"tone":"","quotes":[]}],"quests":[{"entity_id":"","name":"任务名称","description":"","deadline_or_trigger":"","status":"进行中","progress":"","evidence_level":"计划"}]}',
-].join('\n');
+/**
+ * 构建手动/自动区间纪要联合提炼提示词（enableFactionCards 开启时追加势力局势卡字段）
+ * @param {boolean} enableFactionCards
+ * @returns {string}
+ */
+function buildManualSummarySystemPrompt(enableFactionCards) {
+  const factionRule = enableFactionCards
+    ? [
+        '5. 势力与局势卡（factions，允许空数组 []）：',
+        '   - 一势力一卡；若更新已有势力，在 entity_id 填入已有 entityId。',
+        '   - 固定字段：name（势力名）、domain（控制地盘/业务领域）、stance（对主角立场）、recent_moves（最新动向）。',
+      ].join('\n')
+    : '';
+  const schemaJson = enableFactionCards
+    ? '{"title":"纪要标题","summary":"1-3句精炼纪要正文（非空）","tags":["关键词1"],"characters":[{"entity_id":"","name":"规范姓名","aliases":[],"source_origin":"new_npc","gender_age":"","identity":"","appearance_intro":"","relationship":"","location":"","recent_status":"","key_experiences":[],"tone":"","quotes":[]}],"quests":[{"entity_id":"","name":"任务名称","description":"","deadline_or_trigger":"","status":"进行中","progress":"","evidence_level":"计划"}],"factions":[{"entity_id":"","name":"势力名","aliases":[],"domain":"","stance":"","recent_moves":""}]}'
+    : '{"title":"纪要标题","summary":"1-3句精炼纪要正文（非空）","tags":["关键词1"],"characters":[{"entity_id":"","name":"规范姓名","aliases":[],"source_origin":"new_npc","gender_age":"","identity":"","appearance_intro":"","relationship":"","location":"","recent_status":"","key_experiences":[],"tone":"","quotes":[]}],"quests":[{"entity_id":"","name":"任务名称","description":"","deadline_or_trigger":"","status":"进行中","progress":"","evidence_level":"计划"}]}';
+
+  return [
+    '你是精准的剧情纪要整理助手（同时负责实体记忆档案联动整理）。请仅根据用户提供的已完成可见对话区间，在同一次回复中联动提炼：区间剧情纪要（summary）、本区间出场角色动态卡提案（characters）与任务/约定卡提案（quests）。',
+    '硬性要求：',
+    '1. 严格忠实于给定可见对话正文，严禁编造未出现的事实、人物、台词或时间线；保留关键短句承诺与因果转折。',
+    '2. 区间纪要（summary）必须非空：只要区间内存在有效可见对话，哪怕是开局设定、场景引入或日常铺垫，也必须用 1–3 句简洁概括客观事实、时间/地点与人物动向，严禁交白卷，严禁返回空正文，严禁以 no_new_facts: true 跳过提炼。',
+    '3. 角色动态卡（characters，允许空数组 []）：',
+    '   - 严格遵循「出场才建卡」，严禁为本区间未实际出场、仅存在于世界书背景的人物建卡。',
+    '   - 若对应角色已在【已有前尘实体清单】中出现（含换别名如“陆小姐/阿岚”），必须在 entity_id 填入其已有 entityId 以增量更新，严禁重复建卡。',
+    '   - 区分来源 source_origin：在静态卷宗已有设定的角色填 "lorebook"，本档新出场 NPC 填 "new_npc"。',
+    '   - 对 "new_npc"：仅当该角色在本区间有直接发言时，在 quotes 中逐字摘抄 1–2 句最具代表性的原文台词；未直接发言则 quotes 填 []，严禁编造台词！',
+    '   - 对 "lorebook"（卷宗已有角色）：严禁转抄原版世界书的静态人设、背景或既有语料，仅记录本档剧情的动态状态变化；若无重大心态转折或本档标志性新台词，tone 留空且 quotes 填 []。',
+    '4. 任务与约定卡（quests，允许空数组 []）：',
+    '   - 一事一卡；若更新已有任务，在 entity_id 填入已有 entityId。',
+    '   - 必须严格区分证据力度 evidence_level（"计划" / "转述" / "推测" / "已承诺" / "已完成"）与状态 status（"进行中" / "已完成" / "已失效"），严禁把未经证实的口头计划、转述或主观推测直接标为 "已承诺" 或 "已完成"。',
+    ...(factionRule ? [factionRule] : []),
+    `${enableFactionCards ? '6' : '5'}. 必须仅输出一个合法 JSON 对象（严禁输出额外解释），结构如下：`,
+    schemaJson,
+  ].join('\n');
+}
 
 /**
  * @typedef {'user_disabled' | 'source_invalidated' | 'archived' | ''} MemoryDisableReason
@@ -892,7 +923,10 @@ function upsertMemoryRecordIntoWorldbookEntries(nextEntries, spaceId, rec, batch
     rec.disableReason === 'user_disabled' ||
     rec.disableReason === 'source_invalidated' ||
     rec.disableReason === 'archived';
-  const kind = rec.kind === 'character' || rec.kind === 'quest' ? rec.kind : 'summary';
+  const kind =
+    rec.kind === 'character' || rec.kind === 'quest' || rec.kind === 'faction'
+      ? rec.kind
+      : 'summary';
   const effectiveBatchId = batchIdOverride || rec.batchId || rec.lastBatchId || '';
 
   nextEntries[entryKey] = {
@@ -905,13 +939,15 @@ function upsertMemoryRecordIntoWorldbookEntries(nextEntries, spaceId, rec, batch
           ? ['人物', rec.name || rec.title]
           : kind === 'quest'
             ? ['任务', rec.name || rec.title]
-            : ['纪要', `${rec.startFloor}-${rec.endFloor}层`],
+            : kind === 'faction'
+              ? ['势力', rec.name || rec.title]
+              : ['纪要', `${rec.startFloor}-${rec.endFloor}层`],
     keysecondary: [],
     comment: rec.title,
     content: rec.content,
     constant: false, // 严格红线：专属记忆书全员绿灯！
     selective: false,
-    order: kind === 'summary' ? 100 : kind === 'quest' ? 95 : 98,
+    order: kind === 'summary' ? 100 : kind === 'quest' ? 95 : kind === 'faction' ? 96 : 98,
     position: 0,
     disable: isDisabled,
     extensions: {
@@ -938,7 +974,57 @@ function upsertMemoryRecordIntoWorldbookEntries(nextEntries, spaceId, rec, batch
 }
 
 /**
- * 构建带 __SR_MEM_META__ 锚点与最新全员绿灯条目的专属记忆世界书数据结构（支持单条更新与多卡片原子批次）
+ * 在专属记忆书中查找或分配固定状态锚点条目 UID（始终仅保留 1 张覆盖式锚点卡，绝不堆积）
+ * @param {Record<string, any>} entries
+ * @returns {number}
+ */
+function resolveStateAnchorUid(entries) {
+  let maxUid = 0;
+  for (const [k, v] of Object.entries(entries || {})) {
+    if (!v || typeof v !== 'object') continue;
+    const uid = Number(v.uid ?? k) || 0;
+    if (uid > maxUid) maxUid = uid;
+    if (
+      v.extensions?.st_sr_mem?.kind === 'state_anchor' ||
+      v.comment === MEMORY_STATE_ANCHOR_COMMENT
+    ) {
+      return uid > 0 ? uid : 1;
+    }
+  }
+  return maxUid + 1;
+}
+
+/**
+ * 从专属记忆书中提取固定状态锚点卡载荷（用于清缓存或跨设备恢复实时状态表）
+ * @param {{ entries?: Record<string, any> } | null} bookData
+ * @returns {Record<string, any> | null}
+ */
+export function extractStateAnchorPayloadFromBook(bookData) {
+  if (!bookData || !bookData.entries || typeof bookData.entries !== 'object') {
+    return null;
+  }
+  for (const entry of Object.values(bookData.entries)) {
+    if (!entry || typeof entry !== 'object') continue;
+    if (
+      entry.extensions?.st_sr_mem?.kind === 'state_anchor' ||
+      entry.comment === MEMORY_STATE_ANCHOR_COMMENT
+    ) {
+      if (typeof entry.content !== 'string' || !entry.content.trim()) return null;
+      try {
+        const parsed = JSON.parse(entry.content);
+        if (parsed && typeof parsed === 'object' && parsed.srStateAnchor === 1) {
+          return parsed;
+        }
+      } catch {
+        return null;
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * 构建带 __SR_MEM_META__ 锚点与最新全员绿灯条目的专属记忆世界书数据结构（支持单条更新、多卡片原子批次与固定状态锚点覆盖）
  * @param {MemorySpaceState} space
  * @param {{ entries: Record<string, any> } | null} existingBook
  * @param {MemorySummaryRecord | MemoryEntityRecord} targetRecord
@@ -964,6 +1050,39 @@ function buildMemoryWorldbookPayload(space, existingBook, targetRecord) {
   }
   for (const ent of batchEntities) {
     upsertMemoryRecordIntoWorldbookEntries(nextEntries, space.spaceId, ent, batchId);
+  }
+
+  // 覆盖写入固定 1 张状态锚点卡（仅当传入 stateAnchorPayload 时更新，始终仅 1 张绝不堆积，disable: true 避免进入普通检索）
+  const anchorJson =
+    typeof /** @type {any} */ (targetRecord).stateAnchorPayload === 'string'
+      ? /** @type {any} */ (targetRecord).stateAnchorPayload
+      : '';
+  if (anchorJson) {
+    const anchorUid = resolveStateAnchorUid(nextEntries);
+    nextEntries[String(anchorUid)] = {
+      uid: anchorUid,
+      key: [],
+      keysecondary: [],
+      comment: MEMORY_STATE_ANCHOR_COMMENT,
+      content: anchorJson,
+      constant: false,
+      selective: false,
+      order: 1,
+      position: 0,
+      disable: true,
+      extensions: {
+        st_sr_mem: {
+          spaceId: space.spaceId,
+          batchId,
+          kind: 'state_anchor',
+          entityId: 'state_anchor_singleton',
+          revision: 1,
+        },
+      },
+    };
+    if (space.nextUid <= anchorUid) {
+      space.nextUid = anchorUid + 1;
+    }
   }
 
   // 构建 __SR_MEM_META__ 内部归属与版本核验锚点（disable: true, constant: false，绝不进入主提示词）
@@ -1654,7 +1773,7 @@ export async function extractManualSummaryProposal(getContextFn, params) {
 
   try {
     const res = await requestAuxiliarySelection(cfg, {
-      systemPrompt: MANUAL_SUMMARY_SYSTEM_PROMPT,
+      systemPrompt: buildManualSummarySystemPrompt(Boolean(cfg.memoryConfig?.enableFactionCards)),
       userPayload,
       entriesCount: selectedFloors.length,
       candidateIds: [],
@@ -1769,6 +1888,22 @@ export async function extractManualSummaryProposal(getContextFn, params) {
       questProposals.push(builtQuest);
     }
 
+    /** @type {Array<Record<string, any>>} */
+    const factionProposals = [];
+    const seenFactionEntityIds = new Set();
+    if (Boolean(cfg.memoryConfig?.enableFactionCards)) {
+      for (const rawFaction of Array.isArray(data.factions) ? data.factions : []) {
+        const builtFaction = buildFactionProposal(rawFaction, {
+          existingEntities,
+          startFloor,
+          endFloor,
+        });
+        if (!builtFaction || seenFactionEntityIds.has(builtFaction.entityId)) continue;
+        seenFactionEntityIds.add(builtFaction.entityId);
+        factionProposals.push(builtFaction);
+      }
+    }
+
     const now = new Date().toISOString();
     const rand = Math.random().toString(36).slice(2, 8);
     const batchId = `mb_${Date.now()}_${rand}`;
@@ -1796,12 +1931,20 @@ export async function extractManualSummaryProposal(getContextFn, params) {
       userEdited: false,
       manualConflict: false,
       noNewFacts: false,
-      entityProposals: [...characterProposals, ...questProposals],
+      entityProposals: [...characterProposals, ...questProposals, ...factionProposals],
       createdAt: now,
       updatedAt: now,
     };
 
-    return { ok: true, proposal, characterProposals, questProposals, space, targetRange };
+    return {
+      ok: true,
+      proposal,
+      characterProposals,
+      questProposals,
+      factionProposals,
+      space,
+      targetRange,
+    };
   } finally {
     if (externalSignal) {
       externalSignal.removeEventListener('abort', onExternalAbort);
@@ -2277,7 +2420,15 @@ export async function commitMemorySummaryProposal(getContextFn, proposalInput, o
       }
     }
 
-    // 确认缺失 -> 构造全员绿灯多卡片世界书数据并一次性安全写入（防 ST 另书延迟保存踩踏）
+    // 确认缺失 -> 顺手附带固定 1 张实时状态锚点卡（防清缓存/换设备丢失），构造全员绿灯多卡片世界书数据并一次性安全写入
+    try {
+      const liveStateRec = await loadLiveStateForSpace(space.spaceId, liveCtx);
+      if (liveStateRec && Number(liveStateRec.checkedFloor || 0) > 0) {
+        /** @type {any} */ (pending).stateAnchorPayload = serializeLiveStateAnchorPayload(liveStateRec);
+      }
+    } catch {
+      // 锚点序列化异常不阻断主记忆批次写入
+    }
     const nextBookData = buildMemoryWorldbookPayload(space, existingPersistent, pending);
     const saveRes = await saveHostLorebookSafe(targetBookName, nextBookData, {
       ctx: liveCtx,
@@ -2333,8 +2484,18 @@ export async function commitMemorySummaryProposal(getContextFn, proposalInput, o
       };
     }
 
-    // 真实核验通过 -> 正式确认全批次、推进非连续区间与连续水位、开放联合召回！
+    // 真实核验通过 -> 正式确认全批次、推进非连续区间与连续水位、打通任务归档移出高频列表、开放联合召回！
     const committedEntities = applyConfirmedBatchToSpace(space, pending, postCheck);
+    const finishedQuestIds = committedEntities
+      .filter((e) => e.kind === 'quest' && (e.questStatus === 'completed' || e.questStatus === 'failed'))
+      .map((e) => e.entityId);
+    if (finishedQuestIds.length > 0) {
+      try {
+        await removeFinishedQuestsFromLiveState(space.spaceId, finishedQuestIds, liveCtx);
+      } catch {
+        // ignore
+      }
+    }
     await persistSpaceState(space);
 
     return {
@@ -2447,6 +2608,13 @@ export async function setMemoryEntryUserDisabled(getContextFn, entryId, disabled
   recomputeSpaceRangesAndWatermark(space);
   // 立即先落本地状态（即使世界书写入失败，下一次发送前也立即拦截旧事实！）
   await persistSpaceState(space, { bumpVersion: true });
+  if (/** @type {any} */ (target).entityId) {
+    try {
+      await setLiveStateFactDisabled(space.spaceId, /** @type {any} */ (target).entityId, disabled, ctx);
+    } catch {
+      // ignore
+    }
+  }
 
   // 尽最大努力同步 disable 状态到专属世界书
   if (!/** @type {any} */ (target).noNewFacts && space.bookName) {
@@ -2575,11 +2743,13 @@ export async function loadActiveMemoryForRetrieval(ctx, config, options = {}) {
     )
     .sort((a, b) => (a.endFloor !== b.endFloor ? a.endFloor - b.endFloor : a.startFloor - b.startFloor));
 
+  const enableFactionCards = Boolean(config?.memoryConfig?.enableFactionCards);
   const activeEntities = space.entities
     .filter(
       (ent) =>
         ent.status === 'confirmed' &&
         !ent.disableReason &&
+        !(ent.kind === 'faction' && !enableFactionCards) &&
         typeof ent.content === 'string' &&
         ent.content.trim().length > 0,
     )
@@ -2596,7 +2766,48 @@ export async function loadActiveMemoryForRetrieval(ctx, config, options = {}) {
       return (b.lastEndFloor || 0) - (a.lastEndFloor || 0);
     });
 
-  if (activeRecords.length === 0 && activeEntities.length === 0) {
+  // 4.5 同步校验并格式化高频实时状态表（0 额外模型调用瞬时回退 + 跨层 user_disabled 隔离 + 空库从锚点卡自愈恢复）
+  const disabledEntityIds = new Set(
+    space.entities
+      .filter((ent) => ent.disableReason === 'user_disabled' && ent.entityId)
+      .map((ent) => ent.entityId),
+  );
+  let liveStateBlock = null;
+  try {
+    const preLive = await loadLiveStateForSpace(space.spaceId, ctx);
+    if (
+      Number(preLive?.checkedFloor || 0) === 0 &&
+      !preLive?.currentState?.timeAndPlace?.scene &&
+      space.bookName
+    ) {
+      const probe = await readHostLorebookPersistent(space.bookName, { ctx });
+      const bookData =
+        probe?.ok && probe.found && probe.data
+          ? probe.data
+          : await readHostLorebook(space.bookName);
+      const anchorPayload = extractStateAnchorPayloadFromBook(bookData);
+      if (anchorPayload) {
+        const restored = restoreLiveStateRecordFromAnchorPayload(space.spaceId, anchorPayload);
+        await saveLiveStateForSpace(restored, ctx);
+      }
+    }
+    const liveRecon = await reconcileLiveStateWithVisibleFloors(space.spaceId, ctx, {
+      disabledEntityIds,
+    });
+    const formattedLive = formatLiveStateForPrompt(liveRecon.rec, { disabledEntityIds });
+    if (formattedLive.hasContent) {
+      liveStateBlock = {
+        checkedFloor: formattedLive.checkedFloor,
+        text: formattedLive.text,
+        previewText: formattedLive.previewText,
+        estimatedTokens: formattedLive.estimatedTokens,
+      };
+    }
+  } catch {
+    liveStateBlock = null;
+  }
+
+  if (activeRecords.length === 0 && activeEntities.length === 0 && !liveStateBlock) {
     return {
       spaceId: space.spaceId,
       bookName: space.bookName,
@@ -2605,12 +2816,13 @@ export async function loadActiveMemoryForRetrieval(ctx, config, options = {}) {
       memorySpaceSig: `${space.spaceId}:empty`,
       recentDirectEntries: Object.freeze([]),
       onDemandEntries: Object.freeze([]),
+      liveStateBlock: null,
     };
   }
 
   // 5. 近期衔接分流 (§2.4.2 & V38 / V48)：
   //    - 仅取 endFloor <= currentFloor - recentWindowFloors 的最近 <= 3 条纪要直发并移出辅助目录
-  //    - 跨越窗口边界的纪要、更早历史纪要以及全部有效角色卡/任务卡进入按需候选目录
+  //    - 跨越窗口边界的纪要、更早历史纪要以及全部有效角色卡/任务卡/势力卡进入按需候选目录
   const liveFloors = getVisibleChatFloors(ctx);
   const currentFloor = liveFloors.length;
   const recentWindowFloors = Math.max(0, Number(config.memoryConfig?.recentWindowFloors ?? 10));
@@ -2709,6 +2921,7 @@ export async function loadActiveMemoryForRetrieval(ctx, config, options = {}) {
       spaceId: space.spaceId,
       currentFloor,
       windowCutoff,
+      liveState: liveStateBlock ? `${liveStateBlock.checkedFloor}:${liveStateBlock.text}` : '',
       recent: recentPicked.map((r) => `${r.entryId}@${r.contentHash}`),
       onDemand: onDemandSummaries.map((r) => `${r.entryId}@${r.contentHash}`),
       entities: activeEntities.map(
@@ -2725,6 +2938,7 @@ export async function loadActiveMemoryForRetrieval(ctx, config, options = {}) {
     memorySpaceSig,
     recentDirectEntries,
     onDemandEntries,
+    liveStateBlock,
   };
 }
 
@@ -2778,5 +2992,97 @@ export async function inspectCurrentMemorySpaceForUI(ctx = getHostContext()) {
     suggestedRange,
     nativeBindConflict,
     nativeBindConflictLabel,
+  };
+}
+
+/**
+ * 低频长久自动整理入口（v2.0 Batch 2 §2.4.1）：
+ * - 按「自连续水位起累计已完成可见楼层 >= autoSummarizeEveryNTurns（默认 6）」与「区间累计有效可见字符 >= autoSummarizeMinChars（默认 600）」联合判断
+ * - 短句保护铁律：字数阈值仅决定何时启动后台自动整理，绝不在整理区间内跳过任何短句（如「我答应」「钥匙给你」）
+ * - after_reply 模式下默认跳过最新 1 轮防 Swipe 浪费；复用 saveHostLorebookSafe、前台优先延后与独立持久化核验
+ *
+ * @param {() => any} getContextFn
+ * @param {{ signal?: AbortSignal; skipNewestTurns?: number }} [options]
+ * @returns {Promise<{ ok: boolean; triggered: boolean; reason: string; targetRange?: [number, number]; status?: string }>}
+ */
+export async function maybeRunAutoMemoryConsolidation(getContextFn, options = {}) {
+  if (typeof options.isForegroundBusy === 'function' && options.isForegroundBusy()) {
+    return { ok: false, triggered: false, reason: 'deferred_foreground_busy' };
+  }
+  const ctx = typeof getContextFn === 'function' ? getContextFn() : getHostContext();
+  if (!ctx) return { ok: false, triggered: false, reason: 'missing_context' };
+
+  const cfg = getConfig(() => ctx);
+  if (!cfg.memoryConfig?.enabled) {
+    return { ok: false, triggered: false, reason: 'memory_disabled' };
+  }
+
+  const space = await getOrLoadCurrentMemorySpace(ctx);
+  if (!space) return { ok: false, triggered: false, reason: 'space_unavailable' };
+  if (space.bindingStatus === 'needs_confirm') {
+    return { ok: false, triggered: false, reason: 'binding_needs_confirm' };
+  }
+  if (space.pendingBatch) {
+    return { ok: false, triggered: false, reason: 'pending_batch_exists' };
+  }
+
+  const visibleFloors = getVisibleChatFloors(ctx);
+  const skipNewest = Math.max(0, Number(options.skipNewestTurns ?? 0));
+  const eligibleEnd = visibleFloors.length - skipNewest;
+  const startFloor = Math.max(1, (space.lastSummarizedFloor || 0) + 1);
+  if (eligibleEnd < startFloor) {
+    return { ok: false, triggered: false, reason: 'no_new_eligible_floors' };
+  }
+
+  const everyNTurns = Math.max(3, Math.min(20, Number(cfg.memoryConfig?.autoSummarizeEveryNTurns ?? 6)));
+  const minChars = Math.max(100, Math.min(5000, Number(cfg.memoryConfig?.autoSummarizeMinChars ?? 600)));
+
+  const candidateFloors = visibleFloors.filter((f) => f.floor >= startFloor && f.floor <= eligibleEnd);
+  if (candidateFloors.length < everyNTurns) {
+    return { ok: false, triggered: false, reason: 'below_turn_threshold' };
+  }
+
+  let totalChars = 0;
+  for (const f of candidateFloors) {
+    totalChars += Array.from(f.text || '').length;
+  }
+  if (totalChars < minChars) {
+    return { ok: false, triggered: false, reason: 'below_char_threshold' };
+  }
+
+  const endFloor = candidateFloors[candidateFloors.length - 1].floor;
+  const extRes = await extractManualSummaryProposal(getContextFn, {
+    startFloor,
+    endFloor,
+    onlyFillGaps: true,
+    signal: options.signal,
+  });
+  if (!extRes.ok || !extRes.proposal) {
+    return {
+      ok: false,
+      triggered: true,
+      reason: extRes.reason || 'auto_extract_failed',
+      targetRange: [startFloor, endFloor],
+    };
+  }
+
+  const entitySelections = Array.isArray(extRes.proposal.entityProposals)
+    ? extRes.proposal.entityProposals.map((ep) => ({
+        entityId: ep.entityId,
+        selected: true,
+      }))
+    : [];
+
+  const commitRes = await commitMemorySummaryProposal(getContextFn, extRes.proposal, {
+    signal: options.signal,
+    entitySelections,
+  });
+
+  return {
+    ok: commitRes.ok,
+    triggered: true,
+    reason: commitRes.reason || (commitRes.ok ? 'auto_consolidated' : 'auto_commit_failed'),
+    status: commitRes.status,
+    targetRange: [startFloor, endFloor],
   };
 }

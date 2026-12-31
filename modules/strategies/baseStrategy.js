@@ -294,7 +294,7 @@ export function validateAndMapModelSelection(
     seenSourceKeys.add(matched.sourceKey);
     if (matched.source === 'memory') {
       const mKind = matched.meta?.memoryKind;
-      if (mKind === 'character' || mKind === 'quest') {
+      if (mKind === 'character' || mKind === 'quest' || mKind === 'faction') {
         if (memoryEntityCount < memoryEntityLimit) {
           memoryEntityCount += 1;
           ranked.push(Object.freeze({ sourceKey: matched.sourceKey, version: matched.version }));

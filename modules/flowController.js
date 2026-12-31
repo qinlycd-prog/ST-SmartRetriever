@@ -63,12 +63,192 @@ import { createFullContextStrategyA } from './strategies/fullContextA.js';
 import { createFuzzySearchStrategyB } from './strategies/fuzzySearchB.js';
 import { createVectorHybridStrategyC } from './strategies/vectorHybridC.js';
 import {
+  getOrLoadCurrentMemorySpace,
   handleLiveChatMutationForMemory,
+  maybeRunAutoMemoryConsolidation,
   registerForegroundBusyChecker,
 } from './memoryManager.js';
+import {
+  reconcileLiveStateWithVisibleFloors,
+  updateLiveStateForTurn,
+} from './liveStateManager.js';
 
 let inFlightForegroundCount = 0;
 registerForegroundBusyChecker(() => inFlightForegroundCount > 0);
+
+/** @type {ReturnType<typeof setTimeout> | null} */
+let afterReplyDebounceTimer = null;
+/** @type {AbortController | null} */
+let afterReplyAbortController = null;
+let afterReplyOpSeq = 0;
+
+/**
+ * 立即取消尚未执行或在途的回复后异步更新任务（Swipe / 删楼 / 编辑 / 切聊 / 停止生成时必调）
+ */
+export function cancelAfterReplyBackgroundTasks() {
+  afterReplyOpSeq += 1;
+  if (afterReplyDebounceTimer !== null) {
+    clearTimeout(afterReplyDebounceTimer);
+    afterReplyDebounceTimer = null;
+  }
+  if (afterReplyAbortController) {
+    try {
+      afterReplyAbortController.abort(new DOMException('Background update superseded', 'AbortError'));
+    } catch {
+      // ignore
+    }
+    afterReplyAbortController = null;
+  }
+}
+
+/**
+ * 立即同步执行实时状态表 0-AI 瞬时回退（用于删楼/Swipe/编辑/切聊）
+ */
+function triggerLiveStateReconcileAsync() {
+  const ctx = getHostContext();
+  if (!ctx) return;
+  void (async () => {
+    try {
+      const space = await getOrLoadCurrentMemorySpace(ctx);
+      if (space?.spaceId) {
+        const disabledIds = new Set(
+          (space.entities || [])
+            .filter((e) => e.disableReason === 'user_disabled' && e.entityId)
+            .map((e) => e.entityId),
+        );
+        await reconcileLiveStateWithVisibleFloors(space.spaceId, ctx, { disabledEntityIds: disabledIds });
+      }
+    } catch {
+      // ignore
+    }
+  })();
+}
+
+/**
+ * 调度回复后防抖异步双频更新（默认 3.5s 防抖，遇 Swipe/切聊/新发送立即取消或丢弃）
+ */
+export function scheduleAfterReplyDualFrequencyTasks() {
+  const ctx = getHostContext();
+  if (!ctx) return;
+  const cfg = getConfig(() => ctx);
+  if (!cfg.enabled || !cfg.memoryConfig?.enabled) return;
+
+  const liveMode = cfg.memoryConfig?.liveStateTriggerMode || 'off';
+  const autoMode = cfg.memoryConfig?.autoMemoryTriggerMode || 'off';
+  if (liveMode !== 'after_reply' && autoMode !== 'after_reply') return;
+
+  cancelAfterReplyBackgroundTasks();
+  const myOpSeq = afterReplyOpSeq;
+  const scheduledSession = getSessionIdentity(ctx);
+  const debounceMs = Math.max(2000, Math.min(15000, Number(cfg.memoryConfig?.afterReplyDebounceMs ?? 3500)));
+
+  afterReplyDebounceTimer = setTimeout(() => {
+    afterReplyDebounceTimer = null;
+    if (myOpSeq !== afterReplyOpSeq) return;
+    const liveCtx = getHostContext();
+    if (!liveCtx) return;
+    const liveSession = getSessionIdentity(liveCtx);
+    if (liveSession.chatId !== scheduledSession.chatId) return;
+
+    const controller = new AbortController();
+    afterReplyAbortController = controller;
+
+    void (async () => {
+      try {
+        const liveCfg = getConfig(() => liveCtx);
+        if (!liveCfg.enabled || !liveCfg.memoryConfig?.enabled) return;
+        const space = await getOrLoadCurrentMemorySpace(liveCtx);
+        if (!space?.spaceId || myOpSeq !== afterReplyOpSeq || controller.signal.aborted) return;
+
+        const disabledIds = new Set(
+          (space.entities || [])
+            .filter((e) => e.disableReason === 'user_disabled' && e.entityId)
+            .map((e) => e.entityId),
+        );
+
+        if (liveCfg.memoryConfig?.liveStateTriggerMode === 'after_reply') {
+          await updateLiveStateForTurn(getHostContext, space.spaceId, {
+            signal: controller.signal,
+            disabledEntityIds: disabledIds,
+          });
+        }
+        if (
+          myOpSeq === afterReplyOpSeq &&
+          !controller.signal.aborted &&
+          liveCfg.memoryConfig?.autoMemoryTriggerMode === 'after_reply'
+        ) {
+          await maybeRunAutoMemoryConsolidation(getHostContext, {
+            signal: controller.signal,
+            skipNewestTurns: 1,
+          });
+        }
+      } catch {
+        // 后台异步异常静默隔离，绝不干扰前台
+      } finally {
+        if (afterReplyAbortController === controller) {
+          afterReplyAbortController = null;
+        }
+      }
+    })();
+  }, debounceMs);
+}
+
+/**
+ * 发送前串行双频更新（带可配超时护栏，默认 7s；超时/报错立即跳过并进入联合召回与主回复，绝不卡死发送）
+ * @param {Record<string, any>} configSnapshot
+ * @param {any} ctx
+ */
+export async function runBeforeSendDualFrequencyUpdates(configSnapshot, ctx) {
+  if (!configSnapshot?.memoryConfig?.enabled) return;
+  const liveMode = configSnapshot.memoryConfig?.liveStateTriggerMode || 'off';
+  const autoMode = configSnapshot.memoryConfig?.autoMemoryTriggerMode || 'off';
+  if (liveMode !== 'before_send' && autoMode !== 'before_send') return;
+
+  const timeoutMs = Math.max(3000, Math.min(15000, Number(configSnapshot.memoryConfig?.beforeSendTimeoutMs ?? 7000)));
+  const controller = new AbortController();
+  let timerId = null;
+
+  const timeoutPromise = new Promise((resolve) => {
+    timerId = setTimeout(() => {
+      try {
+        controller.abort(new DOMException('Before-send update timeout', 'AbortError'));
+      } catch {
+        // ignore
+      }
+      resolve('timeout');
+    }, timeoutMs);
+  });
+
+  const workPromise = (async () => {
+    const space = await getOrLoadCurrentMemorySpace(ctx);
+    if (!space?.spaceId || controller.signal.aborted) return;
+    const disabledIds = new Set(
+      (space.entities || [])
+        .filter((e) => e.disableReason === 'user_disabled' && e.entityId)
+        .map((e) => e.entityId),
+    );
+    if (liveMode === 'before_send') {
+      await updateLiveStateForTurn(() => ctx, space.spaceId, {
+        signal: controller.signal,
+        disabledEntityIds: disabledIds,
+      });
+    }
+    if (!controller.signal.aborted && autoMode === 'before_send') {
+      await maybeRunAutoMemoryConsolidation(() => ctx, {
+        signal: controller.signal,
+        skipNewestTurns: 0,
+      });
+    }
+  })();
+
+  try {
+    await Promise.race([workPromise, timeoutPromise]);
+  } catch {
+    // 强制护栏：任何超时或 429/网络异常立即放行，绝不阻塞主生成
+  } finally {
+    if (timerId !== null) clearTimeout(timerId);
+  }
+}
 
 const MAX_DEBUG_HISTORY = 12;
 const RETRIEVAL_CACHE_TTL_MS = 15 * 60 * 1000; // 15 分钟 TTL（不低于 10 分钟，单会话短时阅读后重生成可稳定复用）
@@ -1698,28 +1878,34 @@ export function bindFlowLifecycleHandlers() {
         }
       }
       releaseConsumedPromptKey('generation_ended');
+      scheduleAfterReplyDualFrequencyTasks();
     };
 
     const onGenerationStopped = () => {
+      cancelAfterReplyBackgroundTasks();
       invalidateAllInFlightAndClearKey('generation_stopped', { clearPreview: false });
     };
 
     const onChatChanged = () => {
+      cancelAfterReplyBackgroundTasks();
       invalidateAllInFlightAndClearKey('chat_changed', {
         clearPreview: true,
         clearCache: true,
       });
       void handleLiveChatMutationForMemory(getHostContext(), 'chat_changed');
+      triggerLiveStateReconcileAsync();
     };
 
     const onMessageEdited = (editedPayload) => {
       // P1-04 (用例 20) & v1.6.5 §1.3 & v2.0 Batch 1A (V37)：编辑消息时同步清除对应楼层旧折叠卡、隔离失效前尘纪要并使旧任务与缓存失效
+      cancelAfterReplyBackgroundTasks();
       handleInlineCardMessageEdited(editedPayload);
       invalidateAllInFlightAndClearKey('message_edited', {
         clearPreview: false,
         clearCache: true,
       });
       void handleLiveChatMutationForMemory(getHostContext(), 'message_edited');
+      triggerLiveStateReconcileAsync();
     };
 
     const onWorldInfoUpdated = (/** @type {any} */ bookName) => {
@@ -1771,6 +1957,7 @@ export function bindFlowLifecycleHandlers() {
     const onMessageDeleted = (deletedPayload) => {
       // v1.6.5 §1.2 & v2.0 Batch 1A (V37)：删楼仍须取消在途任务、清理宿主提示键与对应楼层折叠卡，
       // 立即核查隔离来源失效的前尘纪要，并将主缓存转存为短期「待重生成候选快照」
+      cancelAfterReplyBackgroundTasks();
       handleInlineCardMessageDeleted(deletedPayload);
       if (activeTaskGuard || activeInjection) {
         invalidateAllInFlightAndClearKey('message_deleted', {
@@ -1780,6 +1967,13 @@ export function bindFlowLifecycleHandlers() {
       }
       stashRetrievalCacheForPendingRegen();
       void handleLiveChatMutationForMemory(getHostContext(), 'message_deleted');
+      triggerLiveStateReconcileAsync();
+    };
+
+    const onMessageSwiped = () => {
+      cancelAfterReplyBackgroundTasks();
+      void handleLiveChatMutationForMemory(getHostContext(), 'message_swiped');
+      triggerLiveStateReconcileAsync();
     };
 
     if (eventTypes.CHAT_COMPLETION_PROMPT_READY) {
@@ -1806,6 +2000,9 @@ export function bindFlowLifecycleHandlers() {
     if (eventTypes.MESSAGE_DELETED) {
       eventSource.on(eventTypes.MESSAGE_DELETED, onMessageDeleted);
     }
+    if (eventTypes.MESSAGE_SWIPED) {
+      eventSource.on(eventTypes.MESSAGE_SWIPED, onMessageSwiped);
+    }
     if (eventTypes.WORLDINFO_UPDATED) {
       eventSource.on(eventTypes.WORLDINFO_UPDATED, onWorldInfoUpdated);
     }
@@ -1831,9 +2028,10 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
 
   const startedAt = performance.now();
 
-  // ================= 1. 入口即重置（双提示键同清） =================
+  // ================= 1. 入口即重置（双提示键同清 + 取消待执行后台异步更新） =================
   const mySeq = ++currentGenSeq;
   activeInjection = null;
+  cancelAfterReplyBackgroundTasks();
   cancelActiveInFlightTask('superseded_by_new_interceptor_call');
   clearAllHostPromptKeysSync();
 
@@ -1905,6 +2103,13 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
       });
     }
     return;
+  }
+
+  if (turnCheck.normalizedType === 'normal') {
+    await runBeforeSendDualFrequencyUpdates(configSnapshot, ctx);
+    if (mySeq !== currentGenSeq) {
+      return;
+    }
   }
 
   // v1.6.4：本轮私密聊天文本列表（用于错误诊断严格脱敏）、用户消息估算 Token 与内联折叠卡挂载目标楼层
@@ -2466,6 +2671,7 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
     const entries = sourceRes.entries;
     const constantEntries = sourceRes.constantEntries ?? Object.freeze([]);
     const recentMemoryEntries = sourceRes.recentMemoryEntries ?? Object.freeze([]);
+    const liveStateBlock = sourceRes.liveStateBlock ?? null;
     const memorySpaceSig = sourceRes.memorySpaceSig ?? '';
     const memoryBookName = sourceRes.memoryBookName ?? '';
     const memoryBudgetCap = Number(configSnapshot.memoryConfig?.memoryBudgetCap) || 1500;
@@ -2492,8 +2698,13 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
     loadedUnconfirmedAccountPaused = unconfirmedAccountPaused;
     loadedSkippedRestrictedCount = skippedRestrictedCount;
 
-    // 零绿灯候选、零蓝灯直通且零近期前尘：提前收口（不发任何辅助请求）
-    if (entries.length === 0 && constantEntries.length === 0 && recentMemoryEntries.length === 0) {
+    // 零绿灯候选、零蓝灯直通、零近期前尘且零实时状态：提前收口（不发任何辅助请求）
+    if (
+      entries.length === 0 &&
+      constantEntries.length === 0 &&
+      recentMemoryEntries.length === 0 &&
+      !liveStateBlock?.text
+    ) {
       settled = true;
       clearPendingRegenCache();
       const elapsedMs = performance.now() - startedAt;
@@ -2544,8 +2755,11 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
       return;
     }
 
-    // v1.7.0 §2.3.3 (V29) & v2.0 Batch 1A：零辅助请求快路径（有效按需候选为 0，仅存在蓝灯直通或近期衔接前尘纪要）
-    if (entries.length === 0 && (constantEntries.length > 0 || recentMemoryEntries.length > 0)) {
+    // v1.7.0 §2.3.3 (V29) & v2.0 Batch 1A/2：零辅助请求快路径（有效按需候选为 0，仅存在蓝灯直通、近期衔接或实时状态表）
+    if (
+      entries.length === 0 &&
+      (constantEntries.length > 0 || recentMemoryEntries.length > 0 || Boolean(liveStateBlock?.text))
+    ) {
       const { liveBindings, filteredConstants, effectiveYielded } = filterByLiveHostBindingsSync(
         [],
         constantEntries,
@@ -2558,6 +2772,7 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
         entries: Object.freeze([]),
         constantEntries: filteredConstants,
         recentMemoryEntries,
+        liveStateBlock,
         mainInjectBudget: Number(configSnapshot.retrieval?.mainInjectBudget) || 3000,
         lorebookBudgetCap,
         memoryBudgetCap,
@@ -3090,6 +3305,7 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
             entries: liveGreenEntries,
             constantEntries: liveConstantEntries,
             recentMemoryEntries,
+            liveStateBlock,
             mainInjectBudget: Number(configSnapshot.retrieval?.mainInjectBudget) || 3000,
             lorebookBudgetCap,
             memoryBudgetCap,

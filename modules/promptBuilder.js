@@ -67,10 +67,12 @@ export function guardClosingTagBreakout(raw) {
  * 按给定摘要与词条列表渲染最终的 <retrieved_context> 块
  * @param {string} cleanSummary
  * @param {ReadonlyArray<{ title: string; content: string; source?: string }>} resolvedEntries
+ * @param {string} [liveStateText]
  * @returns {string}
  */
-function renderRetrievedContextBlock(cleanSummary, resolvedEntries) {
-  if (!cleanSummary && resolvedEntries.length === 0) {
+function renderRetrievedContextBlock(cleanSummary, resolvedEntries, liveStateText = '') {
+  const cleanLiveState = typeof liveStateText === 'string' ? liveStateText.trim() : '';
+  if (!cleanSummary && resolvedEntries.length === 0 && !cleanLiveState) {
     return '';
   }
 
@@ -80,6 +82,14 @@ function renderRetrievedContextBlock(cleanSummary, resolvedEntries) {
   if (cleanSummary) {
     lines.push('### 本轮相关设定浓缩');
     lines.push(cleanSummary);
+  }
+
+  if (cleanLiveState) {
+    if (lines.length > 1) {
+      lines.push('');
+    }
+    lines.push('### 前尘实时状态');
+    lines.push(cleanLiveState);
   }
 
   const staticEntries = resolvedEntries.filter((e) => e.source !== 'memory');
@@ -367,7 +377,9 @@ export function buildRetrievedContextPrompt(params) {
         continue;
       }
       const mKind =
-        found.meta?.memoryKind === 'character' || found.meta?.memoryKind === 'quest'
+        found.meta?.memoryKind === 'character' ||
+        found.meta?.memoryKind === 'quest' ||
+        found.meta?.memoryKind === 'faction'
           ? found.meta.memoryKind
           : 'summary';
       if (mKind === 'summary') {
@@ -606,14 +618,36 @@ export function buildRetrievedContextPrompt(params) {
   const keptMemoryEntries = [];
   let droppedByBudgetCount = 0;
 
+  const liveStateRawText =
+    params.liveStateBlock && typeof params.liveStateBlock.text === 'string'
+      ? params.liveStateBlock.text.trim()
+      : '';
+  let activeLiveStateText = '';
+  if (liveStateRawText) {
+    const lsGuard = guardClosingTagBreakout(liveStateRawText);
+    if (lsGuard.escaped) {
+      notes.push('escaped_closing_tag_in_entry');
+    }
+    const lsOnlyTokens = estimateTokensConservative(
+      renderRetrievedContextBlock('', [], lsGuard.text),
+    );
+    if (lsOnlyTokens <= effectiveMemoryCap && lsOnlyTokens <= budget) {
+      activeLiveStateText = lsGuard.text;
+    } else {
+      notes.push('live_state_skipped_over_budget');
+    }
+  }
+
   // 2A. 优先装入近期衔接前尘纪要（<=3条，受前尘上限与动态总上限约束）
   for (const mEntry of preparedRecentMemories) {
     if (keptMemoryEntries.length >= MAX_TOTAL_MEMORY_PER_TURN) break;
     const candMemOnly = [...keptMemoryEntries, mEntry];
     const candAllDynamic = [...keptGreenEntries, ...candMemOnly];
     if (
-      estimateTokensConservative(renderRetrievedContextBlock('', candMemOnly)) <= effectiveMemoryCap &&
-      estimateTokensConservative(renderRetrievedContextBlock('', candAllDynamic)) <= budget
+      estimateTokensConservative(renderRetrievedContextBlock('', candMemOnly, activeLiveStateText)) <=
+        effectiveMemoryCap &&
+      estimateTokensConservative(renderRetrievedContextBlock('', candAllDynamic, activeLiveStateText)) <=
+        budget
     ) {
       keptMemoryEntries.push(mEntry);
     } else {
@@ -633,12 +667,13 @@ export function buildRetrievedContextPrompt(params) {
   for (const entry of dedupedStaticEntries) {
     const candStaticOnly = [...keptGreenEntries, entry];
     const candAllDynamic = [...candStaticOnly, ...keptMemoryEntries];
-    const fitsStaticCap = hasAnyMemoryCandidates
+    const fitsStaticCap = hasAnyMemoryCandidates || Boolean(activeLiveStateText)
       ? estimateTokensConservative(renderRetrievedContextBlock('', candStaticOnly)) <= effectiveLorebookCap
       : true;
     if (
       fitsStaticCap &&
-      estimateTokensConservative(renderRetrievedContextBlock('', candAllDynamic)) <= budget
+      estimateTokensConservative(renderRetrievedContextBlock('', candAllDynamic, activeLiveStateText)) <=
+        budget
     ) {
       keptGreenEntries.push(entry);
     } else {
@@ -660,8 +695,10 @@ export function buildRetrievedContextPrompt(params) {
     const candMemOnly = [...keptMemoryEntries, mEntry];
     const candAllDynamic = [...keptGreenEntries, ...candMemOnly];
     if (
-      estimateTokensConservative(renderRetrievedContextBlock('', candMemOnly)) <= effectiveMemoryCap &&
-      estimateTokensConservative(renderRetrievedContextBlock('', candAllDynamic)) <= budget
+      estimateTokensConservative(renderRetrievedContextBlock('', candMemOnly, activeLiveStateText)) <=
+        effectiveMemoryCap &&
+      estimateTokensConservative(renderRetrievedContextBlock('', candAllDynamic, activeLiveStateText)) <=
+        budget
     ) {
       keptMemoryEntries.push(mEntry);
     } else {
@@ -680,8 +717,8 @@ export function buildRetrievedContextPrompt(params) {
   const keptDynamicEntries = [...keptGreenEntries, ...keptMemoryEntries];
   const keptDirectEntries = [...keptConstantEntries, ...keptDynamicEntries];
 
-  // 若全部直注原文均超出预算（且无蓝灯透传、无原生触发词），直接返回 budget_skipped
-  if (hadDirectEntries && keptDirectEntries.length === 0) {
+  // 若全部直注原文均超出预算（且无蓝灯透传、无原生触发词、无实时状态），直接返回 budget_skipped
+  if (hadDirectEntries && keptDirectEntries.length === 0 && !activeLiveStateText) {
     notes.push('all_entries_dropped_by_budget');
     if (!triggerPrompt) {
       /** @type {SummaryStatus} */
@@ -734,7 +771,11 @@ export function buildRetrievedContextPrompt(params) {
     if (sumGuard.escaped) {
       notes.push('escaped_closing_tag_in_summary');
     }
-    const candidateDynamicWithSummary = renderRetrievedContextBlock(sumGuard.text, keptDynamicEntries);
+    const candidateDynamicWithSummary = renderRetrievedContextBlock(
+      sumGuard.text,
+      keptDynamicEntries,
+      activeLiveStateText,
+    );
     if (estimateTokensConservative(candidateDynamicWithSummary) <= budget) {
       activeSummary = sumGuard.text;
     } else {
@@ -745,8 +786,8 @@ export function buildRetrievedContextPrompt(params) {
   }
 
   const finalPrompt =
-    keptDirectEntries.length > 0
-      ? renderRetrievedContextBlock(activeSummary, keptDirectEntries)
+    keptDirectEntries.length > 0 || activeLiveStateText
+      ? renderRetrievedContextBlock(activeSummary, keptDirectEntries, activeLiveStateText)
       : '';
 
   if (!finalPrompt && !triggerPrompt) {
@@ -795,7 +836,7 @@ export function buildRetrievedContextPrompt(params) {
   let constantTokens = 0;
   let dynamicTokens = directBlockTokens;
   if (keptConstantEntries.length > 0) {
-    if (keptDynamicEntries.length === 0 && !activeSummary) {
+    if (keptDynamicEntries.length === 0 && !activeSummary && !activeLiveStateText) {
       constantTokens = directBlockTokens;
       dynamicTokens = 0;
     } else {
@@ -809,13 +850,13 @@ export function buildRetrievedContextPrompt(params) {
 
   let memoryTokens = 0;
   let lorebookDynamicTokens = dynamicTokens;
-  if (keptMemoryEntries.length > 0) {
+  if (keptMemoryEntries.length > 0 || activeLiveStateText) {
     if (keptGreenEntries.length === 0 && !activeSummary) {
       memoryTokens = dynamicTokens;
       lorebookDynamicTokens = 0;
     } else {
       const pureMemTokens = estimateTokensConservative(
-        renderRetrievedContextBlock('', keptMemoryEntries),
+        renderRetrievedContextBlock('', keptMemoryEntries, activeLiveStateText),
       );
       memoryTokens = Math.min(dynamicTokens, pureMemTokens);
       lorebookDynamicTokens = Math.max(0, dynamicTokens - memoryTokens);
@@ -833,26 +874,46 @@ export function buildRetrievedContextPrompt(params) {
     ...keptConstantEntries.map((e) => e.title),
     ...nativeTriggeredTitles,
     ...keptGreenEntries.map((e) => e.title),
+    ...(activeLiveStateText
+      ? [`实时状态（已核对至第 ${Number(params.liveStateBlock?.checkedFloor || 0)} 楼）`]
+      : []),
     ...keptMemoryEntries.map((e) => e.title),
   ];
 
   /** @type {IncludedCardEntry[]} */
-  const memoryCardEntries = keptMemoryEntries.map((e) =>
-    Object.freeze({
-      title: e.title,
-      content: e.content,
-      source: /** @type {const} */ ('memory'),
-      estimatedTokens: estimateTokensConservative(e.content),
-      nativeTriggered: false,
-      passthroughConstant: false,
-      memoryKind: e.memoryKind,
-      memoryMode: e.memoryMode,
-      ...(e.sourceOrigin ? { sourceOrigin: e.sourceOrigin } : {}),
-      ...(e.questStatus ? { questStatus: e.questStatus } : {}),
-      ...(e.evidenceLevel ? { evidenceLevel: e.evidenceLevel } : {}),
-      ...(e.floorRange ? { floorRange: e.floorRange } : {}),
-    }),
-  );
+  const memoryCardEntries = [
+    ...(activeLiveStateText
+      ? [
+          Object.freeze({
+            title: `实时状态（已核对至第 ${Number(params.liveStateBlock?.checkedFloor || 0)} 楼）`,
+            content: params.liveStateBlock?.previewText || activeLiveStateText,
+            source: /** @type {const} */ ('memory'),
+            estimatedTokens: estimateTokensConservative(activeLiveStateText),
+            nativeTriggered: false,
+            passthroughConstant: false,
+            memoryKind: /** @type {const} */ ('live_state'),
+            memoryMode: /** @type {const} */ ('live_state'),
+            checkedFloor: Number(params.liveStateBlock?.checkedFloor || 0),
+          }),
+        ]
+      : []),
+    ...keptMemoryEntries.map((e) =>
+      Object.freeze({
+        title: e.title,
+        content: e.content,
+        source: /** @type {const} */ ('memory'),
+        estimatedTokens: estimateTokensConservative(e.content),
+        nativeTriggered: false,
+        passthroughConstant: false,
+        memoryKind: e.memoryKind,
+        memoryMode: e.memoryMode,
+        ...(e.sourceOrigin ? { sourceOrigin: e.sourceOrigin } : {}),
+        ...(e.questStatus ? { questStatus: e.questStatus } : {}),
+        ...(e.evidenceLevel ? { evidenceLevel: e.evidenceLevel } : {}),
+        ...(e.floorRange ? { floorRange: e.floorRange } : {}),
+      }),
+    ),
+  ];
 
   /** @type {IncludedCardEntry[]} */
   const includedEntries = [

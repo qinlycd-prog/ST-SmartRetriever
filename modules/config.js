@@ -771,6 +771,13 @@ export function createDefaultConfig() {
       maxRecentSummaries: 3,
       maxOnDemandSummaries: 3,
       maxOnDemandEntities: 4,
+      liveStateTriggerMode: 'off',
+      autoMemoryTriggerMode: 'off',
+      beforeSendTimeoutMs: 7000,
+      afterReplyDebounceMs: 3500,
+      autoSummarizeEveryNTurns: 6,
+      autoSummarizeMinChars: 600,
+      enableFactionCards: false,
       knownSpaceBooks: {},
     },
     dataSources: {
@@ -1452,6 +1459,37 @@ export function migrateAndNormalizeConfig(raw) {
         4,
         defaults.memoryConfig.maxOnDemandEntities,
       ),
+      liveStateTriggerMode: ['off', 'before_send', 'after_reply'].includes(memRaw.liveStateTriggerMode)
+        ? memRaw.liveStateTriggerMode
+        : defaults.memoryConfig.liveStateTriggerMode,
+      autoMemoryTriggerMode: ['off', 'before_send', 'after_reply'].includes(memRaw.autoMemoryTriggerMode)
+        ? memRaw.autoMemoryTriggerMode
+        : defaults.memoryConfig.autoMemoryTriggerMode,
+      beforeSendTimeoutMs: clampInt(
+        memRaw.beforeSendTimeoutMs,
+        3000,
+        15000,
+        defaults.memoryConfig.beforeSendTimeoutMs,
+      ),
+      afterReplyDebounceMs: clampInt(
+        memRaw.afterReplyDebounceMs,
+        2000,
+        15000,
+        defaults.memoryConfig.afterReplyDebounceMs,
+      ),
+      autoSummarizeEveryNTurns: clampInt(
+        memRaw.autoSummarizeEveryNTurns,
+        3,
+        20,
+        defaults.memoryConfig.autoSummarizeEveryNTurns,
+      ),
+      autoSummarizeMinChars: clampInt(
+        memRaw.autoSummarizeMinChars,
+        100,
+        5000,
+        defaults.memoryConfig.autoSummarizeMinChars,
+      ),
+      enableFactionCards: Boolean(memRaw.enableFactionCards),
       knownSpaceBooks: (() => {
         /** @type {Record<string, string>} */
         const out = {};
@@ -2228,6 +2266,8 @@ export function getRetrievalConfigFingerprint(cfg, runtimeRoute = {}) {
     memoryRecentWindowFloors: Number(cfg.memoryConfig?.recentWindowFloors ?? 10),
     memoryMaxRecent: Number(cfg.memoryConfig?.maxRecentSummaries ?? 3),
     memoryMaxOnDemand: Number(cfg.memoryConfig?.maxOnDemandSummaries ?? 3),
+    memoryMaxEntities: Number(cfg.memoryConfig?.maxOnDemandEntities ?? 4),
+    memoryEnableFactionCards: Boolean(cfg.memoryConfig?.enableFactionCards),
     memorySpaceSig: typeof runtimeRoute.memorySpaceSig === 'string' ? runtimeRoute.memorySpaceSig : '',
     mockEnabled: Boolean(cfg.stage1Mock?.enabled),
     mockScenario: cfg.stage1Mock?.enabled ? cfg.stage1Mock?.scenario : 'off',

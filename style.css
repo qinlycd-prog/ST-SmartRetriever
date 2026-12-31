@@ -2189,3 +2189,62 @@
     padding: 9px 9px;
   }
 }
+
+/* ==================== v2.0 Batch 2 双频实时状态 & 势力样式 ==================== */
+.st-sr-ws-radio-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+
+.st-sr-ws-radio-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin: 0;
+  padding: 4px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--SmartThemeBorderColor, rgba(255, 255, 255, 0.16));
+  background: rgba(255, 255, 255, 0.04);
+  font-size: 0.8em;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.st-sr-ls-preview-box {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 7px 9px;
+  border-radius: 7px;
+  border: 1px solid var(--SmartThemeBorderColor, rgba(56, 189, 248, 0.3));
+  background: rgba(56, 189, 248, 0.06);
+  font-size: 0.82em;
+  line-height: 1.45;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+
+.st-sr-mem-badge.is-faction {
+  border-color: rgba(251, 146, 60, 0.6);
+  background: rgba(251, 146, 60, 0.16);
+}
+
+.st-sr-ic-source-tag[data-memory-kind="live_state"] {
+  border-color: rgba(56, 189, 248, 0.7);
+  background: rgba(56, 189, 248, 0.2);
+}
+
+.st-sr-ic-source-tag[data-memory-kind="faction"] {
+  border-color: rgba(251, 146, 60, 0.65);
+  background: rgba(251, 146, 60, 0.18);
+}
+
+@media (max-width: 420px) {
+  .st-sr-ws-subtab {
+    padding: 5px 4px;
+    font-size: 0.76em;
+  }
+}

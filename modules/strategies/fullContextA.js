@@ -29,6 +29,8 @@ export function formatIndexCandidateLine(entry, previewChars = 80) {
       const statusTag =
         qs === 'completed' ? '[已完成]' : qs === 'failed' ? '[已失效]' : '[进行中]';
       sourcePrefix = `[前尘·任务]${statusTag} `;
+    } else if (mKind === 'faction') {
+      sourcePrefix = '[前尘·势力] ';
     } else {
       sourcePrefix = '[前尘·纪要] ';
     }
@@ -60,10 +62,18 @@ export function buildStrategyAUserPayload(context, entries, maxEntries, modeOpts
   const inputMode = modeOpts.retrievalInputMode === 'full' ? 'full' : 'index';
   const previewChars = Number(modeOpts.indexPreviewChars) || 80;
   const hasMemorySummaries = entries.some(
-    (e) => e.source === 'memory' && e.meta?.memoryKind !== 'character' && e.meta?.memoryKind !== 'quest',
+    (e) =>
+      e.source === 'memory' &&
+      e.meta?.memoryKind !== 'character' &&
+      e.meta?.memoryKind !== 'quest' &&
+      e.meta?.memoryKind !== 'faction',
   );
   const hasMemoryEntities = entries.some(
-    (e) => e.source === 'memory' && (e.meta?.memoryKind === 'character' || e.meta?.memoryKind === 'quest'),
+    (e) =>
+      e.source === 'memory' &&
+      (e.meta?.memoryKind === 'character' ||
+        e.meta?.memoryKind === 'quest' ||
+        e.meta?.memoryKind === 'faction'),
   );
   const maxMemoryEntries = Math.min(3, Math.max(0, Number(modeOpts.maxMemoryEntries ?? 3)));
   const maxMemoryEntities = Math.min(4, Math.max(0, Number(modeOpts.maxMemoryEntities ?? 4)));
@@ -278,8 +288,8 @@ function prepareAuxPayloadWithMemoryDegradation(context, entries, config, auxTok
     if (item.memoryKind === 'character' && item.endFloor >= recentCharCutoff && item.endFloor > 0) {
       return 3; // 次高优：近期出场角色
     }
-    if (item.memoryKind === 'quest' || item.memoryKind === 'character') {
-      return 2; // 中低优：已归档旧任务 与 远期未出场角色
+    if (item.memoryKind === 'quest' || item.memoryKind === 'character' || item.memoryKind === 'faction') {
+      return 2; // 中低优：已归档旧任务、势力与远期未出场角色
     }
     return 1; // 最低优（最先裁减）：旧历史纪要
   };

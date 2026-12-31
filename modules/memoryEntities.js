@@ -91,14 +91,14 @@ export function normalizeForQuoteEvidence(raw) {
 }
 
 /**
- * 计算不可变稳定 entityId（char_<hash> / quest_<hash>）
- * @param {'character' | 'quest'} kind
+ * 计算不可变稳定 entityId（char_<hash> / quest_<hash> / faction_<hash>）
+ * @param {'character' | 'quest' | 'faction'} kind
  * @param {string} canonicalName
  * @returns {string}
  */
 export function computeStableEntityId(kind, canonicalName) {
   const norm = normalizeEntityNameKey(canonicalName) || String(canonicalName || '').trim().toLowerCase();
-  const prefix = kind === 'quest' ? 'quest' : 'char';
+  const prefix = kind === 'quest' ? 'quest' : kind === 'faction' ? 'faction' : 'char';
   const h = hashStringFNV1a(`sr_ent_v2::${prefix}::${norm}`).padStart(8, '0').slice(0, 8);
   return `${prefix}_${h}`;
 }
@@ -842,6 +842,118 @@ export function buildQuestProposal(rawQuest, ctxInfo) {
     suggestedContent: mergedContent,
     fields,
     tags: cleanStringList(['任务', statusLabel, getQuestEvidenceLabel(evidenceLevel), canonicalName, ...mergedAliases], 8, 30),
+    hasUnverifiedQuotes: false,
+    userEdited: Boolean(existing?.userEdited),
+    userEditedConflict,
+    selected: true,
+    startFloor: ctxInfo.startFloor,
+    endFloor: ctxInfo.endFloor,
+  };
+}
+
+/**
+ * 格式化势力局势卡固定 4 字段文本（v2.0 Batch 2 §2.4.2）
+ * @param {Record<string, any>} fields
+ * @returns {string}
+ */
+export function formatFactionCardContent(fields) {
+  const name = String(fields.name || '未命名势力').trim();
+  const domain = String(fields.domain || '').trim() || '未知';
+  const stance = String(fields.stance || '').trim() || '中立/待观察';
+  const recentMoves = String(fields.recentMoves || '').trim() || '暂无新动向';
+  return [
+    `势力名：${name}`,
+    `控制地盘/业务领域：${domain}`,
+    `对主角立场：${stance}`,
+    `最新动向：${recentMoves}`,
+  ].join('\n');
+}
+
+/**
+ * 构建单个势力局势卡提案（含稳定 faction_<hash>、增量合并与 userEdited 写保护 v2.0 Batch 2 §2.4.2）
+ * @param {Record<string, any>} rawFaction
+ * @param {{
+ *   existingEntities: ReadonlyArray<Record<string, any>>;
+ *   startFloor: number;
+ *   endFloor: number;
+ * }} ctxInfo
+ */
+export function buildFactionProposal(rawFaction, ctxInfo) {
+  if (!rawFaction || typeof rawFaction !== 'object') return null;
+  const rawName = String(
+    rawFaction.name || rawFaction.faction_name || rawFaction.title || '',
+  ).trim();
+  if (!rawName) return null;
+
+  const incomingAliases = cleanStringList(rawFaction.aliases, 6, 30);
+  const existing = matchExistingEntity(ctxInfo.existingEntities, 'faction', {
+    entityId: rawFaction.entity_id || rawFaction.entityId,
+    name: rawName,
+    aliases: incomingAliases,
+  });
+
+  const canonicalName = existing?.name || rawName;
+  const mergedAliases = cleanStringList(
+    [...(existing?.aliases || []), rawName, ...incomingAliases].filter(
+      (a) => normalizeEntityNameKey(a) !== normalizeEntityNameKey(canonicalName),
+    ),
+    6,
+    30,
+  );
+
+  const prevFields = existing?.fields || {};
+  const pick = (/** @type {any[]} */ ...vals) => {
+    for (const v of vals) {
+      if (typeof v === 'string' && v.trim()) return v.trim();
+    }
+    return '';
+  };
+
+  const domain = pick(
+    rawFaction.domain,
+    rawFaction.territory,
+    rawFaction.business,
+    rawFaction.control_area,
+    prevFields.domain,
+  );
+  const stance = pick(
+    rawFaction.stance,
+    rawFaction.attitude,
+    rawFaction.stance_to_protagonist,
+    prevFields.stance,
+  );
+  const recentMoves = pick(
+    rawFaction.recent_moves,
+    rawFaction.recentMoves,
+    rawFaction.latest_moves,
+    rawFaction.moves,
+    prevFields.recentMoves,
+  );
+
+  const fields = {
+    name: canonicalName,
+    domain,
+    stance,
+    recentMoves,
+  };
+  const mergedContent = formatFactionCardContent(fields);
+  const entityId = existing?.entityId || computeStableEntityId('faction', canonicalName);
+  const title = `势力 · ${canonicalName}`;
+  const userEditedConflict = Boolean(existing?.userEdited);
+
+  return {
+    kind: /** @type {const} */ ('faction'),
+    action: existing ? /** @type {const} */ ('update') : /** @type {const} */ ('create'),
+    entityId,
+    existingEntryId: existing?.entryId || '',
+    existingUid: existing?.uid || 0,
+    name: canonicalName,
+    aliases: mergedAliases,
+    title: userEditedConflict ? existing.title : title,
+    content: userEditedConflict ? existing.content : mergedContent,
+    suggestedContent: mergedContent,
+    fields,
+    tags: cleanStringList(['势力', canonicalName, stance, ...mergedAliases], 8, 30),
     hasUnverifiedQuotes: false,
     userEdited: Boolean(existing?.userEdited),
     userEditedConflict,

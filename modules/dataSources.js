@@ -2273,6 +2273,7 @@ export async function loadCandidateEntries(config, turnMeta, options) {
   let memoryBookName = '';
   let memoryNativeBindConflict = false;
   let memoryNativeBindConflictLabel = '';
+  let memLiveStateBlock = null;
 
   if (memoryEnabled) {
     if (options.signal.aborted) {
@@ -2300,6 +2301,7 @@ export async function loadCandidateEntries(config, turnMeta, options) {
       memoryBookName = memLoad.bookName || '';
       memoryNativeBindConflict = Boolean(memLoad.nativeBindConflict);
       memoryNativeBindConflictLabel = memLoad.nativeBindConflictLabel || '';
+      memLiveStateBlock = memLoad.liveStateBlock || null;
 
       for (const recentMem of memLoad.recentDirectEntries || []) {
         if (!recentMem || typeof recentMem.content !== 'string' || !recentMem.content.trim()) continue;
@@ -2423,5 +2425,6 @@ export async function loadCandidateEntries(config, turnMeta, options) {
     memoryBookName,
     memoryNativeBindConflict,
     memoryNativeBindConflictLabel,
+    liveStateBlock: memLiveStateBlock,
   };
 }

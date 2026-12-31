@@ -481,6 +481,15 @@ export function extractMemorySummaryPayload(rawText) {
       .filter((/** @type {any} */ q) => q && typeof q === 'object' && !Array.isArray(q))
       .slice(0, 16);
 
+    const rawFactions =
+      (Array.isArray(rawParsed.factions) && rawParsed.factions) ||
+      (Array.isArray(rawParsed.faction_cards) && rawParsed.faction_cards) ||
+      (Array.isArray(rawParsed.factionCards) && rawParsed.factionCards) ||
+      [];
+    const factions = rawFactions
+      .filter((/** @type {any} */ f) => f && typeof f === 'object' && !Array.isArray(f))
+      .slice(0, 12);
+
     return {
       ok: true,
       rawPreview: '',
@@ -490,6 +499,7 @@ export function extractMemorySummaryPayload(rawText) {
         tags: cleanTags,
         characters,
         quests,
+        factions,
         no_new_facts: false,
         parseMode: 'json',
       },
@@ -558,6 +568,7 @@ export function extractMemorySummaryPayload(rawText) {
       tags: [],
       characters: [],
       quests: [],
+      factions: [],
       no_new_facts: false,
       parseMode: 'plain_text',
     },
@@ -691,5 +702,118 @@ export function extractTextAndFinishReason(protocol, body) {
     text,
     finishReason,
     safetyBlocked: finishReason === 'content_filter',
+  };
+}
+
+/**
+ * 高频实时状态表独立 Flash 响应解析器（v2.0 Batch 2 §2.1）：
+ * 仅接受含有效 5 区块结构（timeAndPlace / protagonist / keyItems / activeQuests / situationFocus）的 JSON 对象；
+ * 解析失败时返回 { ok: false }，由调用方保留上一份有效快照，绝不覆盖清空现态。
+ *
+ * @param {string} rawText
+ * @returns {(
+ *   | {
+ *       ok: true;
+ *       data: {
+ *         timeAndPlace: { currentDateTime: string; timeElapsed: string; region: string; scene: string };
+ *         protagonist: { nameAndRole: string; age: string; condition: string; recentStatus: string };
+ *         keyItems: Array<Record<string, any>>;
+ *         activeQuests: Array<Record<string, any>>;
+ *         situationFocus: string;
+ *         factEvents: Array<Record<string, any>>;
+ *       };
+ *     }
+ *   | { ok: false; reason: 'empty_response' | 'invalid_json' | 'invalid_live_state_shape' }
+ * )}
+ */
+export function extractLiveStatePayload(rawText) {
+  if (typeof rawText !== 'string' || !rawText.trim()) {
+    return { ok: false, reason: 'empty_response' };
+  }
+  const cleanedWithoutThink = stripThinkingBlocks(rawText);
+  if (!cleanedWithoutThink) {
+    return { ok: false, reason: 'empty_response' };
+  }
+
+  let candidateText = cleanedWithoutThink;
+  const fenceMatch = cleanedWithoutThink.match(/```(?:json[a-z0-9_-]*)?\s*([\s\S]*?)\s*```/i);
+  if (fenceMatch && fenceMatch[1].trim()) {
+    candidateText = fenceMatch[1].trim();
+  }
+
+  let parsed = tryParseJsonObjectFromText(candidateText);
+  if (!parsed && candidateText !== cleanedWithoutThink) {
+    parsed = tryParseJsonObjectFromText(cleanedWithoutThink);
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return { ok: false, reason: 'invalid_json' };
+  }
+
+  const hasAnyBlock =
+    (parsed.timeAndPlace && typeof parsed.timeAndPlace === 'object') ||
+    (parsed.time_and_place && typeof parsed.time_and_place === 'object') ||
+    (parsed.protagonist && typeof parsed.protagonist === 'object') ||
+    Array.isArray(parsed.keyItems) ||
+    Array.isArray(parsed.key_items) ||
+    Array.isArray(parsed.activeQuests) ||
+    Array.isArray(parsed.active_quests) ||
+    typeof parsed.situationFocus === 'string' ||
+    typeof parsed.situation_focus === 'string';
+
+  if (!hasAnyBlock) {
+    return { ok: false, reason: 'invalid_live_state_shape' };
+  }
+
+  const tpRaw =
+    (parsed.timeAndPlace && typeof parsed.timeAndPlace === 'object' ? parsed.timeAndPlace : null) ||
+    (parsed.time_and_place && typeof parsed.time_and_place === 'object' ? parsed.time_and_place : null) ||
+    {};
+  const proRaw =
+    (parsed.protagonist && typeof parsed.protagonist === 'object' ? parsed.protagonist : null) || {};
+
+  const itemsRaw = Array.isArray(parsed.keyItems)
+    ? parsed.keyItems
+    : Array.isArray(parsed.key_items)
+      ? parsed.key_items
+      : [];
+  const questsRaw = Array.isArray(parsed.activeQuests)
+    ? parsed.activeQuests
+    : Array.isArray(parsed.active_quests)
+      ? parsed.active_quests
+      : [];
+  const eventsRaw = Array.isArray(parsed.factEvents)
+    ? parsed.factEvents
+    : Array.isArray(parsed.fact_events)
+      ? parsed.fact_events
+      : [];
+
+  return {
+    ok: true,
+    data: {
+      timeAndPlace: {
+        currentDateTime: normalizeTextFieldValue(tpRaw.currentDateTime ?? tpRaw.current_date_time ?? tpRaw.dateTime ?? ''),
+        timeElapsed: normalizeTextFieldValue(tpRaw.timeElapsed ?? tpRaw.time_elapsed ?? ''),
+        region: normalizeTextFieldValue(tpRaw.region ?? tpRaw.area ?? ''),
+        scene: normalizeTextFieldValue(tpRaw.scene ?? tpRaw.location ?? ''),
+      },
+      protagonist: {
+        nameAndRole: normalizeTextFieldValue(proRaw.nameAndRole ?? proRaw.name_and_role ?? proRaw.name ?? ''),
+        age: normalizeTextFieldValue(proRaw.age ?? ''),
+        condition: normalizeTextFieldValue(proRaw.condition ?? proRaw.status ?? ''),
+        recentStatus: normalizeTextFieldValue(proRaw.recentStatus ?? proRaw.recent_status ?? ''),
+      },
+      keyItems: itemsRaw
+        .filter((/** @type {any} */ it) => it && typeof it === 'object' && !Array.isArray(it))
+        .slice(0, 20),
+      activeQuests: questsRaw
+        .filter((/** @type {any} */ q) => q && typeof q === 'object' && !Array.isArray(q))
+        .slice(0, 15),
+      situationFocus: normalizeTextFieldValue(
+        parsed.situationFocus ?? parsed.situation_focus ?? '',
+      ),
+      factEvents: eventsRaw
+        .filter((/** @type {any} */ e) => e && typeof e === 'object' && !Array.isArray(e))
+        .slice(0, 24),
+    },
   };
 }

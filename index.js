@@ -80,6 +80,12 @@ import {
   subscribeMemoryState,
 } from './modules/memoryManager.js';
 import {
+  loadLiveStateForSpace,
+  setLiveStateFactDisabled,
+  subscribeLiveState,
+  updateLiveStateOverrideManual,
+} from './modules/liveStateManager.js';
+import {
   clearVertexTokenCache,
   fetchModelsForProfile,
   testAuxiliaryConnection,
@@ -139,7 +145,7 @@ const WORKSPACE_SIDEBAR_PREF_KEY = 'st_sr_ws_sidebar_collapsed';
 let workspaceOpen = false;
 /** @type {'overview' | 'lorebook' | 'documents' | 'memory' | 'retrieval' | 'api_debug'} */
 let activeWorkspacePanel = 'overview';
-/** @type {'extract' | 'cards'} */
+/** @type {'extract' | 'cards' | 'livestate'} */
 let activeMemorySubTab = 'extract';
 let desktopSidebarCollapsed = false;
 let mobileSidebarOpen = false;
@@ -2209,6 +2215,21 @@ function syncFormFromConfig() {
   setVal('st_sr_mem_max_ondemand', cfg.memoryConfig?.maxOnDemandSummaries ?? 3);
   setVal('st_sr_mem_max_entities', cfg.memoryConfig?.maxOnDemandEntities ?? 4);
 
+  const lsMode = cfg.memoryConfig?.liveStateTriggerMode || 'off';
+  setCheck('st_sr_ls_mode_off', lsMode === 'off');
+  setCheck('st_sr_ls_mode_before', lsMode === 'before_send');
+  setCheck('st_sr_ls_mode_after', lsMode === 'after_reply');
+  setVal('st_sr_ls_before_timeout', Math.round((cfg.memoryConfig?.beforeSendTimeoutMs ?? 7000) / 1000));
+  setVal('st_sr_ls_after_debounce', Number(((cfg.memoryConfig?.afterReplyDebounceMs ?? 3500) / 1000).toFixed(1)));
+
+  const autoMode = cfg.memoryConfig?.autoMemoryTriggerMode || 'off';
+  setCheck('st_sr_mem_auto_mode_off', autoMode === 'off');
+  setCheck('st_sr_mem_auto_mode_before', autoMode === 'before_send');
+  setCheck('st_sr_mem_auto_mode_after', autoMode === 'after_reply');
+  setVal('st_sr_mem_auto_every_n', cfg.memoryConfig?.autoSummarizeEveryNTurns ?? 6);
+  setVal('st_sr_mem_auto_min_chars', cfg.memoryConfig?.autoSummarizeMinChars ?? 600);
+  setCheck('st_sr_mem_enable_factions', Boolean(cfg.memoryConfig?.enableFactionCards));
+
   setCheck('st_sr_mock_enabled', cfg.stage1Mock?.enabled);
   setVal('st_sr_mock_scenario', cfg.stage1Mock?.scenario || 'ok');
   setVal('st_sr_mock_read_delay', cfg.stage1Mock?.readDelayMs ?? 60);
@@ -3636,6 +3657,99 @@ function bindPanelControls() {
     { bumpVersion: true, reason: 'memory_max_entities_changed' },
   );
 
+  // v2.0 Batch 2: 高频实时状态表触发时机 & 低频自动整理触发时机
+  const bindRadioGroup = (groupName, setter, reason) => {
+    const radios = queryPanelAll(`input[type="radio"][name="${groupName}"]`);
+    for (const radio of radios) {
+      const r = /** @type {HTMLInputElement} */ (radio);
+      r.addEventListener('change', () => {
+        if (!r.checked) return;
+        mutateConfig(getHostContext, (d) => {
+          if (!d.memoryConfig || typeof d.memoryConfig !== 'object') {
+            d.memoryConfig = {};
+          }
+          setter(d, r.value);
+        }, { bumpVersion: true, reason });
+        syncWorkspaceSummaryAndBadges();
+      });
+    }
+  };
+
+  bindRadioGroup(
+    'st_sr_ls_trigger_mode',
+    (d, v) => {
+      d.memoryConfig.liveStateTriggerMode =
+        v === 'before_send' || v === 'after_reply' ? v : 'off';
+    },
+    'live_state_trigger_mode_changed',
+  );
+
+  bindRadioGroup(
+    'st_sr_mem_auto_trigger_mode',
+    (d, v) => {
+      d.memoryConfig.autoMemoryTriggerMode =
+        v === 'before_send' || v === 'after_reply' ? v : 'off';
+    },
+    'auto_memory_trigger_mode_changed',
+  );
+
+  bindValue(
+    'st_sr_ls_before_timeout',
+    (d, _ch, v) => {
+      if (!d.memoryConfig || typeof d.memoryConfig !== 'object') {
+        d.memoryConfig = {};
+      }
+      const sec = Math.max(3, Math.min(15, Number(v) || 7));
+      d.memoryConfig.beforeSendTimeoutMs = Math.round(sec * 1000);
+    },
+    { bumpVersion: true, reason: 'live_state_before_timeout_changed' },
+  );
+
+  bindValue(
+    'st_sr_ls_after_debounce',
+    (d, _ch, v) => {
+      if (!d.memoryConfig || typeof d.memoryConfig !== 'object') {
+        d.memoryConfig = {};
+      }
+      const sec = Math.max(2, Math.min(15, Number(v) || 3.5));
+      d.memoryConfig.afterReplyDebounceMs = Math.round(sec * 1000);
+    },
+    { bumpVersion: true, reason: 'live_state_after_debounce_changed' },
+  );
+
+  bindValue(
+    'st_sr_mem_auto_every_n',
+    (d, _ch, v) => {
+      if (!d.memoryConfig || typeof d.memoryConfig !== 'object') {
+        d.memoryConfig = {};
+      }
+      d.memoryConfig.autoSummarizeEveryNTurns = Math.max(3, Math.min(20, Math.floor(Number(v) || 6)));
+    },
+    { bumpVersion: true, reason: 'auto_summarize_every_n_changed' },
+  );
+
+  bindValue(
+    'st_sr_mem_auto_min_chars',
+    (d, _ch, v) => {
+      if (!d.memoryConfig || typeof d.memoryConfig !== 'object') {
+        d.memoryConfig = {};
+      }
+      d.memoryConfig.autoSummarizeMinChars = Math.max(100, Math.min(5000, Math.floor(Number(v) || 600)));
+    },
+    { bumpVersion: true, reason: 'auto_summarize_min_chars_changed' },
+  );
+
+  bindValue(
+    'st_sr_mem_enable_factions',
+    (d, ch) => {
+      if (!d.memoryConfig || typeof d.memoryConfig !== 'object') {
+        d.memoryConfig = {};
+      }
+      d.memoryConfig.enableFactionCards = Boolean(ch);
+    },
+    { bumpVersion: true, reason: 'enable_faction_cards_toggled' },
+  );
+
   bindMemoryManagementControls();
   bindRedactedConfigTransferControls();
   bindWorkspaceShellControls();
@@ -3643,7 +3757,7 @@ function bindPanelControls() {
 
 /** @type {import('./modules/memoryManager.js').MemorySummaryRecord | null} */
 let activeMemoryDraft = null;
-/** @type {'all' | 'summary' | 'character' | 'quest'} */
+/** @type {'all' | 'summary' | 'character' | 'quest' | 'faction'} */
 let activeMemoryFilter = 'all';
 let memoryOpInProgress = false;
 let memoryRenderGen = 0;
@@ -3680,15 +3794,26 @@ function setMemoryErrorSnippetUI(snippetText = '') {
 function renderEntityProposalGroupUI(detailsEl, summaryEl, listEl, items, kind, readOnly) {
   if (!detailsEl || !summaryEl || !listEl) return;
   listEl.replaceChildren();
+  const emptyTitle =
+    kind === 'character'
+      ? '角色动态卡提案（0）'
+      : kind === 'faction'
+        ? '势力局势卡提案（0）'
+        : '任务与约定卡提案（0）';
   if (!Array.isArray(items) || items.length === 0) {
     detailsEl.open = false;
     detailsEl.hidden = true;
-    summaryEl.textContent = kind === 'character' ? '角色动态卡提案（0）' : '任务与约定卡提案（0）';
+    summaryEl.textContent = emptyTitle;
     return;
   }
 
   const warnCount = items.filter((i) => i.hasUnverifiedQuotes).length;
-  const baseLabel = kind === 'character' ? '角色动态卡提案' : '任务与约定卡提案';
+  const baseLabel =
+    kind === 'character'
+      ? '角色动态卡提案'
+      : kind === 'faction'
+        ? '势力局势卡提案'
+        : '任务与约定卡提案';
   summaryEl.textContent =
     warnCount > 0
       ? `${baseLabel}（${items.length} · 含 ${warnCount} 条待核实原话）`
@@ -3726,9 +3851,11 @@ function renderEntityProposalGroupUI(detailsEl, summaryEl, listEl, items, kind, 
     head.appendChild(actionBadge);
 
     const typeBadge = document.createElement('span');
-    typeBadge.className = `st-sr-mem-badge ${kind === 'character' ? 'is-character' : 'is-quest'}`;
+    typeBadge.className = `st-sr-mem-badge ${kind === 'character' ? 'is-character' : kind === 'faction' ? 'is-faction' : 'is-quest'}`;
     if (kind === 'character') {
       typeBadge.textContent = item.sourceOrigin === 'lorebook' ? '卷宗已有' : '新NPC';
+    } else if (kind === 'faction') {
+      typeBadge.textContent = '势力';
     } else {
       typeBadge.textContent =
         item.questStatus === 'completed'
@@ -3798,6 +3925,9 @@ async function renderMemoryManagementUI(opts = {}) {
   const questsDetails = /** @type {HTMLDetailsElement | null} */ (queryPanelEl('st_sr_mem_draft_quests_details'));
   const questsSummary = queryPanelEl('st_sr_mem_draft_quests_summary');
   const questsList = queryPanelEl('st_sr_mem_draft_quests_list');
+  const factionsDetails = /** @type {HTMLDetailsElement | null} */ (queryPanelEl('st_sr_mem_draft_factions_details'));
+  const factionsSummary = queryPanelEl('st_sr_mem_draft_factions_summary');
+  const factionsList = queryPanelEl('st_sr_mem_draft_factions_list');
   const commitBtn = /** @type {HTMLButtonElement | null} */ (queryPanelEl('st_sr_mem_commit_btn'));
   const retryBtn = /** @type {HTMLButtonElement | null} */ (queryPanelEl('st_sr_mem_retry_btn'));
   const filterBar = queryPanelEl('st_sr_mem_filter_bar');
@@ -3896,8 +4026,10 @@ async function renderMemoryManagementUI(opts = {}) {
             : [];
         const charItems = proposalSource.filter((x) => x && x.kind === 'character');
         const questItems = proposalSource.filter((x) => x && x.kind === 'quest');
+        const factionItems = proposalSource.filter((x) => x && x.kind === 'faction');
         renderEntityProposalGroupUI(charsDetails, charsSummary, charsList, charItems, 'character', isRetryPending);
         renderEntityProposalGroupUI(questsDetails, questsSummary, questsList, questItems, 'quest', isRetryPending);
+        renderEntityProposalGroupUI(factionsDetails, factionsSummary, factionsList, factionItems, 'faction', isRetryPending);
       }
       draftContentArea.readOnly = Boolean(shownDraft.noNewFacts || isRetryPending);
       retryBtn.hidden = !isRetryPending;
@@ -3910,6 +4042,7 @@ async function renderMemoryManagementUI(opts = {}) {
       draftContentArea.readOnly = false;
       renderEntityProposalGroupUI(charsDetails, charsSummary, charsList, [], 'character', false);
       renderEntityProposalGroupUI(questsDetails, questsSummary, questsList, [], 'quest', false);
+      renderEntityProposalGroupUI(factionsDetails, factionsSummary, factionsList, [], 'faction', false);
       retryBtn.hidden = true;
       commitBtn.hidden = false;
     }
@@ -3932,7 +4065,9 @@ async function renderMemoryManagementUI(opts = {}) {
       .map((e) => ({ ...e, _cardKind: /** @type {const} */ ('summary') }));
     const entityCards = (space.entities || []).map((e) => ({
       ...e,
-      _cardKind: /** @type {'character' | 'quest'} */ (e.kind === 'quest' ? 'quest' : 'character'),
+      _cardKind: /** @type {'character' | 'quest' | 'faction'} */ (
+        e.kind === 'quest' ? 'quest' : e.kind === 'faction' ? 'faction' : 'character'
+      ),
     }));
     const allCards = [...summaryCards, ...entityCards];
     const filteredCards =
@@ -3961,12 +4096,22 @@ async function renderMemoryManagementUI(opts = {}) {
         titleWrap.textContent = rec.title;
 
         const badge = document.createElement('span');
-        badge.className = `st-sr-mem-badge ${rec._cardKind === 'character' ? 'is-character' : rec._cardKind === 'quest' ? 'is-quest' : ''}`;
+        badge.className = `st-sr-mem-badge ${
+          rec._cardKind === 'character'
+            ? 'is-character'
+            : rec._cardKind === 'quest'
+              ? 'is-quest'
+              : rec._cardKind === 'faction'
+                ? 'is-faction'
+                : ''
+        }`;
         if (rec._cardKind === 'character') {
           badge.textContent = /** @type {any} */ (rec).sourceOrigin === 'new_npc' ? '人物·新NPC' : '人物';
         } else if (rec._cardKind === 'quest') {
           const qs = /** @type {any} */ (rec).questStatus;
           badge.textContent = qs === 'completed' ? '任务·已完成' : qs === 'failed' ? '任务·已失效' : '任务·进行中';
+        } else if (rec._cardKind === 'faction') {
+          badge.textContent = '势力';
         } else {
           badge.textContent = '纪要';
         }
@@ -4020,7 +4165,217 @@ async function renderMemoryManagementUI(opts = {}) {
       }
     }
   }
+  void renderLiveStatePreviewUI(space);
   syncWorkspaceSummaryAndBadges();
+}
+
+/**
+ * 渲染「实时状态 & 自动」子 Tab 中的 5 区块实时状态表预览与单条停用/手改微调控件 (v2.0 Batch 2)
+ * @param {{ spaceId?: string } | null} [spaceOpt]
+ */
+async function renderLiveStatePreviewUI(spaceOpt = null) {
+  if (!mountedPanelRoot) return;
+  const floorBadge = queryPanelEl('st_sr_ls_checked_floor');
+  const previewBox = queryPanelEl('st_sr_ls_preview_box');
+  const itemsList = queryPanelEl('st_sr_ls_items_list');
+  if (!floorBadge && !previewBox && !itemsList) return;
+
+  const ctx = getHostContext();
+  const spaceId =
+    spaceOpt && typeof spaceOpt.spaceId === 'string' && spaceOpt.spaceId
+      ? spaceOpt.spaceId
+      : latestMemoryUiInfo?.space?.spaceId || '';
+
+  if (!spaceId) {
+    if (floorBadge) floorBadge.textContent = '已核对至第 0 楼';
+    if (previewBox) {
+      previewBox.replaceChildren();
+      const hint = document.createElement('div');
+      hint.className = 'st-sr-hint';
+      hint.textContent = '（当前会话暂无可用记忆空间，无法加载实时状态表）';
+      previewBox.appendChild(hint);
+    }
+    if (itemsList) itemsList.replaceChildren();
+    return;
+  }
+
+  const record = await loadLiveStateForSpace(spaceId, ctx);
+  if (!mountedPanelRoot) return;
+
+  const checkedFloor = Math.max(0, Number(record?.checkedFloor || 0));
+  if (floorBadge) {
+    floorBadge.textContent = `已核对至第 ${checkedFloor} 楼`;
+  }
+
+  const cur = record?.currentState || {
+    timeAndPlace: '',
+    protagonist: '',
+    keyItems: [],
+    activeQuests: [],
+    situationFocus: '',
+  };
+
+  if (previewBox) {
+    previewBox.replaceChildren();
+    const hasAny =
+      Boolean(cur.timeAndPlace) ||
+      Boolean(cur.protagonist) ||
+      (Array.isArray(cur.keyItems) && cur.keyItems.length > 0) ||
+      (Array.isArray(cur.activeQuests) && cur.activeQuests.length > 0) ||
+      Boolean(cur.situationFocus);
+
+    if (!hasAny) {
+      const hint = document.createElement('div');
+      hint.className = 'st-sr-hint';
+      hint.textContent = '（尚无实时状态快照，开启下方自动触发或发送消息后更新）';
+      previewBox.appendChild(hint);
+    } else {
+      const blocks = [
+        { label: '时间地点', text: cur.timeAndPlace || '（待补充）' },
+        { label: '主角状态', text: cur.protagonist || '（待补充）' },
+        {
+          label: '关键物品归属',
+          text:
+            Array.isArray(cur.keyItems) && cur.keyItems.length > 0
+              ? cur.keyItems
+                  .map((it) => `${it.name}：${it.userDisabled ? '未知（已停用）' : it.holder || '未知'}${it.status ? `（${it.status}）` : ''}`)
+                  .join('；')
+              : '（暂无记录）',
+        },
+        {
+          label: '进行中任务/约定',
+          text:
+            Array.isArray(cur.activeQuests) && cur.activeQuests.length > 0
+              ? cur.activeQuests
+                  .map((q) => `${q.title}${q.deadline ? `（期限：${q.deadline}）` : ''}${q.userDisabled ? ' [已停用]' : ''}`)
+                  .join('；')
+              : '（暂无进行中任务）',
+        },
+        { label: '当前局势焦点', text: cur.situationFocus || '（待补充）' },
+      ];
+      for (const blk of blocks) {
+        const row = document.createElement('div');
+        row.className = 'st-sr-ls-block-row';
+        const lab = document.createElement('span');
+        lab.className = 'st-sr-ls-block-label';
+        lab.textContent = `${blk.label}：`;
+        const val = document.createElement('span');
+        val.className = 'st-sr-ls-block-value';
+        val.textContent = blk.text;
+        row.appendChild(lab);
+        row.appendChild(val);
+        previewBox.appendChild(row);
+      }
+    }
+  }
+
+  if (itemsList) {
+    itemsList.replaceChildren();
+    const keyItems = Array.isArray(cur.keyItems) ? cur.keyItems : [];
+    const activeQuests = Array.isArray(cur.activeQuests) ? cur.activeQuests : [];
+    if (keyItems.length === 0 && activeQuests.length === 0) {
+      return;
+    }
+
+    for (const item of keyItems) {
+      const row = document.createElement('div');
+      row.className = 'st-sr-mem-entry-item';
+      row.dataset.lsTargetId = item.itemId;
+
+      const head = document.createElement('div');
+      head.className = 'st-sr-mem-entry-head';
+
+      const titleWrap = document.createElement('span');
+      titleWrap.className = 'st-sr-mem-entry-title';
+      titleWrap.textContent = `${item.name} · 持有者：${item.userDisabled ? '未知' : item.holder || '未知'}`;
+
+      const badge = document.createElement('span');
+      badge.className = 'st-sr-mem-badge';
+      badge.textContent = item.userDisabled ? '已停用' : item.userEdited ? '已手改' : '物品';
+
+      const editBtn = document.createElement('button');
+      editBtn.type = 'button';
+      editBtn.className = 'menu_button st-sr-chip';
+      editBtn.textContent = '改持有者';
+
+      const toggleBtn = document.createElement('button');
+      toggleBtn.type = 'button';
+      toggleBtn.className = 'menu_button st-sr-chip';
+      toggleBtn.textContent = item.userDisabled ? '重新启用' : '手动停用';
+      toggleBtn.addEventListener('click', async () => {
+        await setLiveStateFactDisabled(spaceId, item.itemId, !item.userDisabled, getHostContext);
+        await renderLiveStatePreviewUI({ spaceId });
+      });
+
+      const editWrap = document.createElement('div');
+      editWrap.className = 'st-sr-action-row';
+      editWrap.hidden = true;
+      const holderInput = document.createElement('input');
+      holderInput.type = 'text';
+      holderInput.className = 'text_pole';
+      holderInput.value = String(item.holder || '');
+      holderInput.placeholder = '输入新持有者';
+      const saveBtn = document.createElement('button');
+      saveBtn.type = 'button';
+      saveBtn.className = 'menu_button st-sr-chip';
+      saveBtn.textContent = '保存';
+      saveBtn.addEventListener('click', async () => {
+        await updateLiveStateOverrideManual(
+          spaceId,
+          item.itemId,
+          { holder: holderInput.value.trim() || '未知' },
+          getHostContext,
+        );
+        await renderLiveStatePreviewUI({ spaceId });
+      });
+      editWrap.appendChild(holderInput);
+      editWrap.appendChild(saveBtn);
+
+      editBtn.addEventListener('click', () => {
+        editWrap.hidden = !editWrap.hidden;
+      });
+
+      head.appendChild(titleWrap);
+      head.appendChild(badge);
+      head.appendChild(editBtn);
+      head.appendChild(toggleBtn);
+      row.appendChild(head);
+      row.appendChild(editWrap);
+      itemsList.appendChild(row);
+    }
+
+    for (const q of activeQuests) {
+      const row = document.createElement('div');
+      row.className = 'st-sr-mem-entry-item';
+      row.dataset.lsTargetId = q.entityId;
+
+      const head = document.createElement('div');
+      head.className = 'st-sr-mem-entry-head';
+
+      const titleWrap = document.createElement('span');
+      titleWrap.className = 'st-sr-mem-entry-title';
+      titleWrap.textContent = `${q.title}${q.deadline ? `（${q.deadline}）` : ''}`;
+
+      const badge = document.createElement('span');
+      badge.className = 'st-sr-mem-badge is-quest';
+      badge.textContent = q.userDisabled ? '已停用' : '进行中任务';
+
+      const toggleBtn = document.createElement('button');
+      toggleBtn.type = 'button';
+      toggleBtn.className = 'menu_button st-sr-chip';
+      toggleBtn.textContent = q.userDisabled ? '重新启用' : '手动停用';
+      toggleBtn.addEventListener('click', async () => {
+        await setLiveStateFactDisabled(spaceId, q.entityId, !q.userDisabled, getHostContext);
+        await renderLiveStatePreviewUI({ spaceId });
+      });
+
+      head.appendChild(titleWrap);
+      head.appendChild(badge);
+      head.appendChild(toggleBtn);
+      row.appendChild(head);
+      itemsList.appendChild(row);
+    }
+  }
 }
 
 /**
@@ -4239,11 +4594,11 @@ function setWorkspacePanel(panelId) {
 }
 
 /**
- * 切换「前尘·记忆」模块内的二级子 Tab（手动提炼 | 已落盘卡片）
- * @param {'extract' | 'cards'} tabId
+ * 切换「前尘·记忆」模块内的二级子 Tab（手动提炼 | 已落盘卡片 | 实时状态 & 自动）
+ * @param {'extract' | 'cards' | 'livestate'} tabId
  */
 function setMemorySubTab(tabId) {
-  activeMemorySubTab = tabId === 'cards' ? 'cards' : 'extract';
+  activeMemorySubTab = tabId === 'cards' ? 'cards' : tabId === 'livestate' ? 'livestate' : 'extract';
   const tabs = queryPanelAll('.st-sr-ws-subtab[data-mem-subtab]');
   for (const tab of tabs) {
     const el = /** @type {HTMLElement} */ (tab);
@@ -4261,7 +4616,7 @@ function setMemorySubTab(tabId) {
 /**
  * 打开顶层全屏工作台并锁定底层页面滚动（隐藏保活，保留未落盘草稿）
  * @param {'overview' | 'lorebook' | 'documents' | 'memory' | 'retrieval' | 'api_debug'} [targetPanel]
- * @param {{ memorySubTab?: 'extract' | 'cards' }} [opts]
+ * @param {{ memorySubTab?: 'extract' | 'cards' | 'livestate' }} [opts]
  */
 function openWorkspace(targetPanel, opts = {}) {
   if (!mountedWorkspaceRoot || typeof document === 'undefined') return;
@@ -4395,7 +4750,7 @@ function bindWorkspaceShellControls() {
   for (const tab of subtabs) {
     tab.addEventListener('click', () => {
       const target = /** @type {HTMLElement} */ (tab).dataset.memSubtab;
-      if (target === 'extract' || target === 'cards') {
+      if (target === 'extract' || target === 'cards' || target === 'livestate') {
         setMemorySubTab(target);
       }
     });
@@ -4664,7 +5019,8 @@ function bindMemoryManagementControls() {
           nextFilter === 'all' ||
           nextFilter === 'summary' ||
           nextFilter === 'character' ||
-          nextFilter === 'quest'
+          nextFilter === 'quest' ||
+          nextFilter === 'faction'
         ) {
           activeMemoryFilter = nextFilter;
           void renderMemoryManagementUI({ preserveInputs: true });
@@ -4862,6 +5218,9 @@ async function mountSettingsPanelIfPossible() {
     subscribeCooldownState(renderFailoverPanelUI);
     subscribeMemoryState(() => {
       void renderMemoryManagementUI({ preserveInputs: true });
+    });
+    subscribeLiveState(() => {
+      void renderLiveStatePreviewUI();
     });
   } catch {
     // 静默隔离 UI 面板加载错误，不影响拦截器核心功能

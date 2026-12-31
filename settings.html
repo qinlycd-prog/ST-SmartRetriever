@@ -1,7 +1,7 @@
 <div id="st_smart_retriever_settings" class="st-sr-root">
   <div class="inline-drawer">
     <div class="inline-drawer-toggle inline-drawer-header">
-      <b>ST-SmartRetriever 智能设定检索 (v2.0.0-alpha.4)</b>
+      <b>ST-SmartRetriever 智能设定检索 (v2.0.0-beta.1)</b>
       <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
     </div>
 
@@ -11,7 +11,7 @@
         <div class="st-sr-entry-head">
           <div class="st-sr-entry-brand">
             <span class="st-sr-entry-title">ST-SmartRetriever</span>
-            <span id="st_sr_drawer_version_badge" class="st-sr-badge st-sr-badge-accent">v2.0.0-alpha.4</span>
+            <span id="st_sr_drawer_version_badge" class="st-sr-badge st-sr-badge-accent">v2.0.0-beta.1</span>
           </div>
           <label class="checkbox_label st-sr-entry-switch" for="st_sr_enabled" title="启用/暂停 ST-SmartRetriever 生成前检索">
             <input id="st_sr_enabled" type="checkbox" />
@@ -78,7 +78,7 @@
           </svg>
         </button>
         <span class="st-sr-ws-brand-title">ST-SmartRetriever</span>
-        <span id="st_sr_ws_version_badge" class="st-sr-badge st-sr-badge-accent">v2.0.0-alpha.4</span>
+        <span id="st_sr_ws_version_badge" class="st-sr-badge st-sr-badge-accent">v2.0.0-beta.1</span>
       </div>
 
       <div class="st-sr-ws-topbar-right">
@@ -524,7 +524,7 @@
                 </div>
               </div>
 
-              <!-- 二级子 Tab：手动提炼 | 已落盘卡片 (N) -->
+              <!-- 二级子 Tab：手动提炼 | 已落盘卡片 (N) | 实时状态 & 自动 -->
               <div id="st_sr_mem_subtabs" class="st-sr-ws-subtabs" role="tablist" aria-label="前尘记忆子视图">
                 <button
                   id="st_sr_mem_subtab_extract"
@@ -545,6 +545,16 @@
                   data-mem-subtab="cards"
                 >
                   已落盘卡片 (0)
+                </button>
+                <button
+                  id="st_sr_mem_subtab_livestate"
+                  type="button"
+                  class="st-sr-ws-subtab"
+                  role="tab"
+                  aria-selected="false"
+                  data-mem-subtab="livestate"
+                >
+                  实时状态 & 自动
                 </button>
               </div>
 
@@ -601,6 +611,12 @@
                     </summary>
                     <div id="st_sr_mem_draft_quests_list" class="st-sr-mem-proposal-list"></div>
                   </details>
+                  <details id="st_sr_mem_draft_factions_details" class="st-sr-mem-proposal-details" hidden>
+                    <summary id="st_sr_mem_draft_factions_summary" class="st-sr-ic-snippet-summary">
+                      势力局势卡提案（0）
+                    </summary>
+                    <div id="st_sr_mem_draft_factions_list" class="st-sr-mem-proposal-list"></div>
+                  </details>
                   <div class="st-sr-mem-actions">
                     <button id="st_sr_mem_commit_btn" type="button" class="menu_button st-sr-btn">
                       确认落盘
@@ -623,10 +639,85 @@
                     <button id="st_sr_mem_filter_summary" type="button" class="menu_button st-sr-chip st-sr-mem-filter-btn" data-mem-filter="summary">纪要</button>
                     <button id="st_sr_mem_filter_character" type="button" class="menu_button st-sr-chip st-sr-mem-filter-btn" data-mem-filter="character">人物</button>
                     <button id="st_sr_mem_filter_quest" type="button" class="menu_button st-sr-chip st-sr-mem-filter-btn" data-mem-filter="quest">任务</button>
+                    <button id="st_sr_mem_filter_faction" type="button" class="menu_button st-sr-chip st-sr-mem-filter-btn" data-mem-filter="faction">势力</button>
                   </div>
                   <div id="st_sr_mem_entries_list" class="st-sr-mem-entries-list">
                     <div class="st-sr-hint">（尚无已落盘前尘卡片）</div>
                   </div>
+                </div>
+              </div>
+
+              <!-- 子 Tab 3：实时状态 & 自动（v2.0 Batch 2 双频配置与 5 区块预览） -->
+              <div id="st_sr_mem_subpanel_livestate" class="st-sr-ws-subpanel" role="tabpanel" data-mem-subpanel="livestate" hidden>
+                <div class="st-sr-subsection">
+                  <div class="st-sr-label-bar">
+                    <span class="st-sr-debug-subtitle">高频实时状态表（本机 20 楼环形快照）</span>
+                    <span id="st_sr_ls_checked_floor" class="st-sr-badge">已核对至第 0 楼</span>
+                  </div>
+                  <div id="st_sr_ls_preview_box" class="st-sr-ls-preview-box">
+                    <div class="st-sr-hint">（尚无实时状态快照，开启下方自动触发或发送消息后更新）</div>
+                  </div>
+                  <div id="st_sr_ls_items_list" class="st-sr-mem-entries-list"></div>
+                </div>
+
+                <div class="st-sr-subsection">
+                  <div class="st-sr-debug-subtitle">高频实时状态表触发时机</div>
+                  <div id="st_sr_ls_trigger_group" class="st-sr-ws-radio-row" role="radiogroup" aria-label="实时状态表触发时机">
+                    <label class="checkbox_label st-sr-ws-radio-pill" for="st_sr_ls_mode_off">
+                      <input id="st_sr_ls_mode_off" type="radio" name="st_sr_ls_trigger_mode" value="off" checked />
+                      <span>关闭</span>
+                    </label>
+                    <label class="checkbox_label st-sr-ws-radio-pill" for="st_sr_ls_mode_before">
+                      <input id="st_sr_ls_mode_before" type="radio" name="st_sr_ls_trigger_mode" value="before_send" />
+                      <span>发送前串行</span>
+                    </label>
+                    <label class="checkbox_label st-sr-ws-radio-pill" for="st_sr_ls_mode_after">
+                      <input id="st_sr_ls_mode_after" type="radio" name="st_sr_ls_trigger_mode" value="after_reply" />
+                      <span>回复后异步</span>
+                    </label>
+                  </div>
+                  <div class="st-sr-grid-2">
+                    <div class="st-sr-field">
+                      <label for="st_sr_ls_before_timeout">发送前超时上限（秒，3–15，默认 7）</label>
+                      <input id="st_sr_ls_before_timeout" type="number" class="text_pole" min="3" max="15" step="1" value="7" />
+                    </div>
+                    <div class="st-sr-field">
+                      <label for="st_sr_ls_after_debounce">回复后防抖延迟（秒，2–15，默认 3.5）</label>
+                      <input id="st_sr_ls_after_debounce" type="number" class="text_pole" min="2" max="15" step="0.5" value="3.5" />
+                    </div>
+                  </div>
+                </div>
+
+                <div class="st-sr-subsection">
+                  <div class="st-sr-debug-subtitle">低频前尘记忆书自动整理</div>
+                  <div id="st_sr_mem_auto_trigger_group" class="st-sr-ws-radio-row" role="radiogroup" aria-label="低频自动整理触发时机">
+                    <label class="checkbox_label st-sr-ws-radio-pill" for="st_sr_mem_auto_mode_off">
+                      <input id="st_sr_mem_auto_mode_off" type="radio" name="st_sr_mem_auto_trigger_mode" value="off" checked />
+                      <span>仅手动</span>
+                    </label>
+                    <label class="checkbox_label st-sr-ws-radio-pill" for="st_sr_mem_auto_mode_before">
+                      <input id="st_sr_mem_auto_mode_before" type="radio" name="st_sr_mem_auto_trigger_mode" value="before_send" />
+                      <span>发送前串行</span>
+                    </label>
+                    <label class="checkbox_label st-sr-ws-radio-pill" for="st_sr_mem_auto_mode_after">
+                      <input id="st_sr_mem_auto_mode_after" type="radio" name="st_sr_mem_auto_trigger_mode" value="after_reply" />
+                      <span>回复后异步</span>
+                    </label>
+                  </div>
+                  <div class="st-sr-grid-2">
+                    <div class="st-sr-field">
+                      <label for="st_sr_mem_auto_every_n">每 N 轮触发（3–20，默认 6）</label>
+                      <input id="st_sr_mem_auto_every_n" type="number" class="text_pole" min="3" max="20" step="1" value="6" />
+                    </div>
+                    <div class="st-sr-field">
+                      <label for="st_sr_mem_auto_min_chars">最低累计字数阈值（默认 600）</label>
+                      <input id="st_sr_mem_auto_min_chars" type="number" class="text_pole" min="100" max="5000" step="50" value="600" />
+                    </div>
+                  </div>
+                  <label class="checkbox_label st-sr-check-row" for="st_sr_mem_enable_factions">
+                    <input id="st_sr_mem_enable_factions" type="checkbox" />
+                    <span>启用「势力局势卡」（民国/权谋/商战按需开启，日常向保持关闭省预算）</span>
+                  </label>
                 </div>
               </div>
             </div>
