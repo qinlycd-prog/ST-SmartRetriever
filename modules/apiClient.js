@@ -1981,7 +1981,10 @@ async function executeWithFailoverAndRetry(config, params) {
             break;
           }
 
-          const parsed = extractJsonPayload(attemptRes.text);
+          const parsed =
+            typeof params.parseResponse === 'function'
+              ? params.parseResponse(attemptRes.text)
+              : extractJsonPayload(attemptRes.text);
           if (!parsed.ok) {
             traceSteps.push(`${stepLabel}->${parsed.reason}`);
             lastReason = parsed.reason;
@@ -2064,6 +2067,8 @@ async function executeWithFailoverAndRetry(config, params) {
  *   candidateIds: ReadonlyArray<string>;
  *   signal: AbortSignal;
  *   deadlineMs: number;
+ *   maxOutputTokens?: number;
+ *   parseResponse?: (rawText: string) => { ok: true; data: any } | { ok: false; reason: string };
  *   ctx?: any;
  *   getLiveCtx?: () => any;
  *   pinnedFollowMainRouteSig?: string;
@@ -2108,6 +2113,8 @@ export async function requestAuxiliarySelection(config, params) {
     userPayload: params.userPayload,
     signal: params.signal,
     deadlineMs: params.deadlineMs,
+    maxOutputTokens: params.maxOutputTokens,
+    parseResponse: params.parseResponse,
     ctx: params.ctx,
     getLiveCtx: params.getLiveCtx,
     pinnedFollowMainRouteSig: params.pinnedFollowMainRouteSig,

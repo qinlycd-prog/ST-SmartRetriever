@@ -101,6 +101,52 @@ export function sanitizeDiagnosticText(rawInput, options = {}) {
         scrubbed = scrubbed.replace(new RegExp(escapeRegExpLiteral(needle), 'g'), '[REDACTED_CHAT]');
       }
     }
+
+    // 针对无标点连续中文长句的局部复述（如模型回显 6+ 字私密片段），合并重叠命中区间一次性脱敏
+    if (/[\u4e00-\u9fff]/.test(scrubbed)) {
+      /** @type {Set<string>} */
+      const cjkWindows = new Set();
+      for (const needle of sortedNeedles) {
+        if (!/[\u4e00-\u9fff]/.test(needle)) continue;
+        const chars = Array.from(needle);
+        if (chars.length < 6) continue;
+        const maxStarts = Math.min(chars.length - 5, 48);
+        for (let i = 0; i < maxStarts && cjkWindows.size < 200; i += 1) {
+          cjkWindows.add(chars.slice(i, i + 6).join(''));
+        }
+      }
+      if (cjkWindows.size > 0) {
+        /** @type {Array<[number, number]>} */
+        const spans = [];
+        for (const win of cjkWindows) {
+          let idx = scrubbed.indexOf(win);
+          while (idx !== -1) {
+            spans.push([idx, idx + win.length]);
+            idx = scrubbed.indexOf(win, idx + 1);
+          }
+        }
+        if (spans.length > 0) {
+          spans.sort((a, b) => a[0] - b[0] || b[1] - a[1]);
+          /** @type {Array<[number, number]>} */
+          const merged = [spans[0]];
+          for (let i = 1; i < spans.length; i += 1) {
+            const prev = merged[merged.length - 1];
+            if (spans[i][0] <= prev[1]) {
+              if (spans[i][1] > prev[1]) prev[1] = spans[i][1];
+            } else {
+              merged.push(spans[i]);
+            }
+          }
+          let rebuilt = '';
+          let cursor = 0;
+          for (const [s, e] of merged) {
+            rebuilt += scrubbed.slice(cursor, s) + '[REDACTED_CHAT]';
+            cursor = e;
+          }
+          scrubbed = rebuilt + scrubbed.slice(cursor);
+        }
+      }
+    }
   }
 
   if (options.preserveNewlines) {
@@ -151,43 +197,116 @@ export function buildSanitizedRawPreview(rawInput, maxChars = RAW_PREVIEW_MAX_CH
  *   | { ok: false; reason: 'empty_response' | 'invalid_json'; rawPreview: string }
  * )}
  */
+/**
+ * 将字符串或字符串数组归一化为非空文本
+ * @param {any} val
+ * @returns {string}
+ */
+function normalizeTextFieldValue(val) {
+  if (typeof val === 'string') {
+    return val.trim();
+  }
+  if (Array.isArray(val)) {
+    return val
+      .map((item) => (typeof item === 'string' ? item.trim() : ''))
+      .filter(Boolean)
+      .join('\n')
+      .trim();
+  }
+  return '';
+}
+
+/**
+ * 剥离思考块（<think> / <thinking>）
+ * @param {string} rawText
+ * @returns {string}
+ */
+function stripThinkingBlocks(rawText) {
+  return rawText
+    .trim()
+    .replace(/<think>[\s\S]*?<\/think>/gi, '')
+    .replace(/<thinking>[\s\S]*?<\/thinking>/gi, '')
+    .trim();
+}
+
+/**
+ * 尝试从文本中提取并解析首个完整 JSON 对象
+ * @param {string} text
+ * @returns {Record<string, any> | null}
+ */
+function tryParseJsonObjectFromText(text) {
+  if (!text) return null;
+  try {
+    const direct = JSON.parse(text);
+    if (direct && typeof direct === 'object' && !Array.isArray(direct)) {
+      return direct;
+    }
+  } catch {
+    // fall through to brace slice
+  }
+
+  const firstBrace = text.indexOf('{');
+  const lastBrace = text.lastIndexOf('}');
+  if (firstBrace !== -1 && lastBrace > firstBrace) {
+    try {
+      const sliced = JSON.parse(text.slice(firstBrace, lastBrace + 1));
+      if (sliced && typeof sliced === 'object' && !Array.isArray(sliced)) {
+        return sliced;
+      }
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+/**
+ * 严格 JSON 提取器 (v1.5.1 P1-06 & v2.0.0-alpha.2)
+ * - 剥离思考块与代码块围栏后尝试 JSON.parse()；失败时定位首个 `{` 到最后一个 `}` 再次解析
+ * - 如实传递 top_ids 类型与原始摘要码点长度，绝不在解析层截断超长摘要
+ * - 额外保留 title / heading / content / text / body / tags / no_new_facts 供手动纪要解析复用
+ * - 不在返回诊断对象中携带未受信任的原始模型返回文本（rawPreview 恒为空串，遵循 P1-05）
+ *
+ * @param {string} rawText
+ * @returns {(
+ *   | {
+ *       ok: true;
+ *       data: {
+ *         summary: string;
+ *         top_ids: any;
+ *         topIdsIsArray: boolean;
+ *         summaryCharLength: number;
+ *         title?: string;
+ *         content?: string;
+ *         text?: string;
+ *         body?: string;
+ *         no_new_facts?: boolean;
+ *         tags?: string[];
+ *       };
+ *       rawPreview: string;
+ *     }
+ *   | { ok: false; reason: 'empty_response' | 'invalid_json'; rawPreview: string }
+ * )}
+ */
 export function extractJsonPayload(rawText) {
   if (typeof rawText !== 'string' || !rawText.trim()) {
     return { ok: false, reason: 'empty_response', rawPreview: '' };
   }
 
-  let cleaned = rawText
-    .trim()
-    .replace(/<think>[\s\S]*?<\/think>/gi, '')
-    .replace(/<thinking>[\s\S]*?<\/thinking>/gi, '')
-    .trim();
-
-  if (!cleaned) {
+  const cleanedWithoutThink = stripThinkingBlocks(rawText);
+  if (!cleanedWithoutThink) {
     return { ok: false, reason: 'empty_response', rawPreview: '' };
   }
 
-  const fenceMatch = cleaned.match(/```(?:json)?\s*([\s\S]*?)\s*```/i);
+  let candidateText = cleanedWithoutThink;
+  const fenceMatch = cleanedWithoutThink.match(/```(?:json[a-z0-9_-]*)?\s*([\s\S]*?)\s*```/i);
   if (fenceMatch && fenceMatch[1].trim()) {
-    cleaned = fenceMatch[1].trim();
+    candidateText = fenceMatch[1].trim();
   }
 
-  /** @type {any} */
-  let parsed = null;
-  try {
-    parsed = JSON.parse(cleaned);
-  } catch {
-    const firstBrace = cleaned.indexOf('{');
-    const lastBrace = cleaned.lastIndexOf('}');
-    if (firstBrace !== -1 && lastBrace > firstBrace) {
-      const candidateSlice = cleaned.slice(firstBrace, lastBrace + 1);
-      try {
-        parsed = JSON.parse(candidateSlice);
-      } catch {
-        return { ok: false, reason: 'invalid_json', rawPreview: '' };
-      }
-    } else {
-      return { ok: false, reason: 'invalid_json', rawPreview: '' };
-    }
+  let parsed = tryParseJsonObjectFromText(candidateText);
+  if (!parsed && candidateText !== cleanedWithoutThink) {
+    parsed = tryParseJsonObjectFromText(cleanedWithoutThink);
   }
 
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
@@ -198,10 +317,23 @@ export function extractJsonPayload(rawText) {
   const rawSummary =
     typeof parsed.summary === 'string'
       ? parsed.summary.trim()
-      : parsed.summary !== null && parsed.summary !== undefined
-        ? String(parsed.summary).trim()
-        : '';
+      : Array.isArray(parsed.summary)
+        ? normalizeTextFieldValue(parsed.summary)
+        : parsed.summary !== null && parsed.summary !== undefined
+          ? String(parsed.summary).trim()
+          : '';
   const summaryCharLength = Array.from(rawSummary).length;
+
+  const altTitle =
+    normalizeTextFieldValue(parsed.title) ||
+    normalizeTextFieldValue(parsed.heading) ||
+    normalizeTextFieldValue(parsed.subject);
+  const altContent = normalizeTextFieldValue(parsed.content);
+  const altText = normalizeTextFieldValue(parsed.text);
+  const altBody =
+    normalizeTextFieldValue(parsed.body) ||
+    normalizeTextFieldValue(parsed.recap) ||
+    normalizeTextFieldValue(parsed.memo);
 
   // 如实传递 top_ids 类型校验结果，绝不悄悄把非数组伪装成合法结果
   const topIdsIsArray = Array.isArray(parsed.top_ids);
@@ -214,7 +346,10 @@ export function extractJsonPayload(rawText) {
       top_ids: topIdsIsArray ? parsed.top_ids : parsed.top_ids,
       topIdsIsArray,
       summaryCharLength,
-      ...(typeof parsed.title === 'string' ? { title: parsed.title.trim() } : {}),
+      ...(altTitle ? { title: altTitle } : {}),
+      ...(altContent ? { content: altContent } : {}),
+      ...(altText ? { text: altText } : {}),
+      ...(altBody ? { body: altBody } : {}),
       ...(typeof parsed.no_new_facts === 'boolean' ? { no_new_facts: parsed.no_new_facts } : {}),
       ...(Array.isArray(parsed.tags)
         ? {
@@ -224,6 +359,135 @@ export function extractJsonPayload(rawText) {
               .slice(0, 12),
           }
         : {}),
+    },
+  };
+}
+
+/**
+ * 手动区间纪要专用响应解析器 (v2.0.0-alpha.2)：
+ * 1. 优先解析 JSON（兼容代码块包裹 JSON 及 summary / content / text / body 字段别名）
+ * 2. 若 JSON 解析成功但正文为空（含模型返回 no_new_facts: true 交白卷），明确判定失败，绝不回落为把原始 JSON 当正文
+ * 3. 若模型输出非 JSON 纯文本纪要，剥离思考块与外层围栏后按纯文本纪要兜底提取标题与正文；
+ *    若疑似截断/损坏 JSON 语法或仍无有效文本内容，判定失败
+ *
+ * @param {string} rawText
+ * @returns {(
+ *   | {
+ *       ok: true;
+ *       data: {
+ *         title: string;
+ *         summary: string;
+ *         tags: string[];
+ *         no_new_facts: false;
+ *         parseMode: 'json' | 'plain_text';
+ *       };
+ *       rawPreview: string;
+ *     }
+ *   | {
+ *       ok: false;
+ *       reason: 'empty_response' | 'invalid_json' | 'empty_summary_output' | 'model_returned_no_new_facts';
+ *       rawPreview: string;
+ *     }
+ * )}
+ */
+export function extractMemorySummaryPayload(rawText) {
+  if (typeof rawText !== 'string' || !rawText.trim()) {
+    return { ok: false, reason: 'empty_response', rawPreview: '' };
+  }
+
+  const jsonRes = extractJsonPayload(rawText);
+  if (jsonRes.ok) {
+    const d = jsonRes.data;
+    const bodyText = (d.summary || d.content || d.text || d.body || '').trim();
+    if (!bodyText || !/[\p{L}\p{N}]/u.test(bodyText)) {
+      return {
+        ok: false,
+        reason: d.no_new_facts ? 'model_returned_no_new_facts' : 'empty_summary_output',
+        rawPreview: '',
+      };
+    }
+    return {
+      ok: true,
+      rawPreview: '',
+      data: {
+        title: (d.title || '').trim(),
+        summary: bodyText,
+        tags: Array.isArray(d.tags) ? d.tags : [],
+        no_new_facts: false,
+        parseMode: 'json',
+      },
+    };
+  }
+
+  if (jsonRes.reason === 'empty_response') {
+    return { ok: false, reason: 'empty_response', rawPreview: '' };
+  }
+
+  // 非 JSON 响应：尝试纯文本纪要兜底
+  let plain = stripThinkingBlocks(rawText);
+  if (!plain) {
+    return { ok: false, reason: 'empty_response', rawPreview: '' };
+  }
+
+  // 若整体被单个代码块包裹，剥离外层围栏
+  const wholeFence = plain.match(/^```(?:[a-z0-9_-]*)\s*\r?\n?([\s\S]*?)\r?\n?```$/i);
+  if (wholeFence && wholeFence[1].trim()) {
+    plain = wholeFence[1].trim();
+  }
+
+  // 严禁将损坏或截断的 JSON 语法原文直接塞进纪要正文框
+  if (
+    /^\s*\{[\s\S]*?"(?:summary|content|text|body|title|heading|no_new_facts|tags)"\s*:/i.test(plain) ||
+    /^\s*[\[{][\s\S]*[\]}]\s*$/.test(plain)
+  ) {
+    return { ok: false, reason: 'invalid_json', rawPreview: '' };
+  }
+
+  if (/^(?:null|undefined|none|n\/a|无|无新剧情|无新增事实|空)$/i.test(plain.trim())) {
+    return { ok: false, reason: 'empty_summary_output', rawPreview: '' };
+  }
+
+  const lines = plain
+    .split(/\r?\n/)
+    .map((line) => line.trimEnd());
+  const firstNonEmptyIdx = lines.findIndex((line) => line.trim().length > 0);
+  if (firstNonEmptyIdx === -1) {
+    return { ok: false, reason: 'empty_summary_output', rawPreview: '' };
+  }
+
+  const firstLine = lines[firstNonEmptyIdx].trim();
+  const restLines = lines.slice(firstNonEmptyIdx + 1);
+  const restText = restLines.join('\n').trim();
+
+  let plainTitle = '';
+  let plainBody = plain.trim();
+
+  const mdHeadingMatch = firstLine.match(/^#{1,6}\s+(.+)$/);
+  const labeledTitleMatch = firstLine.match(/^(?:纪要)?标题\s*[:：]\s*(.+)$/);
+  if ((mdHeadingMatch || labeledTitleMatch) && restText) {
+    plainTitle = (mdHeadingMatch ? mdHeadingMatch[1] : labeledTitleMatch?.[1] || '').trim();
+    plainBody = restText
+      .replace(/^(?:纪要)?(?:正文|摘要|内容|纪要)\s*[:：]\s*/i, '')
+      .trim();
+  } else {
+    plainBody = plainBody
+      .replace(/^(?:纪要)?(?:正文|摘要|内容|纪要)\s*[:：]\s*/i, '')
+      .trim();
+  }
+
+  if (!plainBody || !/[\p{L}\p{N}]/u.test(plainBody)) {
+    return { ok: false, reason: 'empty_summary_output', rawPreview: '' };
+  }
+
+  return {
+    ok: true,
+    rawPreview: '',
+    data: {
+      title: plainTitle,
+      summary: plainBody,
+      tags: [],
+      no_new_facts: false,
+      parseMode: 'plain_text',
     },
   };
 }

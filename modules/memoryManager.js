@@ -29,7 +29,11 @@ import {
   saveHostLorebookSafe,
 } from './hostAdapter.js';
 import { requestAuxiliarySelection } from './apiClient.js';
-import { sanitizeDiagnosticText } from './parser.js';
+import {
+  ERROR_RAW_SNIPPET_MAX_CHARS,
+  extractMemorySummaryPayload,
+  sanitizeDiagnosticText,
+} from './parser.js';
 import {
   bumpDataVersion,
   loadMemoryRecord,
@@ -48,9 +52,9 @@ const MANUAL_SUMMARY_SYSTEM_PROMPT = [
   '要求：',
   '1. 严格忠实于给定对话正文，严禁编造未出现的事实、人物、台词或时间线；保留关键短句承诺与因果转折。',
   '2. 尽量标注时间节点、关键地点、出场人物动向与重要事件结果。',
-  '3. 若该区间内确无实质剧情推进或新增信息，允许返回 {"no_new_facts": true, "title": "", "summary": "", "tags": []}。',
+  '3. 只要所给区间内存在有效可见对话，哪怕是开局设定、场景引入或日常铺垫，也必须简洁概括已发生的客观事实、场景状态与人物动向，严禁交白卷，严禁返回空正文或以 no_new_facts: true 跳过总结。',
   '4. 必须仅输出合法 JSON 对象，格式如下（严禁输出额外解释）：',
-  '{"no_new_facts": false, "title": "纪要标题", "summary": "带时点标注的精炼纪要正文", "tags": ["关键词1", "关键词2"]}',
+  '{"title": "纪要标题", "summary": "带时点标注的精炼纪要正文（非空）", "tags": ["关键词1", "关键词2"]}',
 ].join('\n');
 
 /**
@@ -1121,7 +1125,7 @@ export async function handleLiveChatMutationForMemory(ctx = getHostContext(), _r
  * }} params
  * @returns {Promise<(
  *   | { ok: true; proposal: MemorySummaryRecord; space: MemorySpaceState; targetRange: [number, number] }
- *   | { ok: false; reason: string; userMessage: string }
+ *   | { ok: false; reason: string; userMessage: string; errorSnippet?: string }
  * )>}
  */
 export async function extractManualSummaryProposal(getContextFn, params) {
@@ -1151,12 +1155,21 @@ export async function extractManualSummaryProposal(getContextFn, params) {
     return {
       ok: false,
       reason: 'no_visible_floors',
-      userMessage: '当前聊天没有可用于整理纪要的可见对话楼层。',
+      userMessage: '当前聊天没有可用于整理纪要的有效可见对话，无法提炼。',
     };
   }
 
-  const reqStart = Math.max(1, Math.min(visibleFloors.length, Math.floor(Number(params.startFloor) || 1)));
-  const reqEnd = Math.max(reqStart, Math.min(visibleFloors.length, Math.floor(Number(params.endFloor) || visibleFloors.length)));
+  const rawStart = Math.max(1, Math.floor(Number(params.startFloor) || 1));
+  const rawEnd = Math.max(rawStart, Math.floor(Number(params.endFloor) || visibleFloors.length));
+  if (rawStart > visibleFloors.length) {
+    return {
+      ok: false,
+      reason: 'empty_selected_floors',
+      userMessage: `所选 ${rawStart}–${rawEnd} 楼区间内有效可见消息为 0 条（当前共 ${visibleFloors.length} 条可见消息），无法提炼。`,
+    };
+  }
+  const reqStart = rawStart;
+  const reqEnd = Math.min(visibleFloors.length, rawEnd);
 
   /** @type {[number, number]} */
   let targetRange = [reqStart, reqEnd];
@@ -1178,9 +1191,30 @@ export async function extractManualSummaryProposal(getContextFn, params) {
     return {
       ok: false,
       reason: 'empty_selected_floors',
-      userMessage: '所选楼层区间内没有有效可见对话。',
+      userMessage: '所选楼层区间内有效可见消息为 0 条，无法提炼。',
     };
   }
+
+  const privateTexts = selectedFloors.map((f) => f.text);
+
+  const buildErrorSnippet = (
+    /** @type {string} */ reasonCode,
+    /** @type {Record<string, any> | undefined} */ diag,
+    /** @type {string} */ rawTextSample = '',
+  ) => {
+    const d = diag || {};
+    const header = `[reason=${reasonCode || 'unknown'} | provider=${d.provider || '-'} | model=${d.model || '-'} | status=${d.httpStatus ?? '-'} | finish=${d.finishReason || '-'}]`;
+    const bodySource =
+      (typeof rawTextSample === 'string' && rawTextSample.trim()) ||
+      (typeof d.rawSnippet === 'string' && d.rawSnippet.trim()) ||
+      '';
+    const combined = bodySource ? `${header}\n${bodySource}` : `${header}${d.attemptInfo ? ` | ${d.attemptInfo}` : ''}`;
+    return sanitizeDiagnosticText(combined, {
+      maxChars: ERROR_RAW_SNIPPET_MAX_CHARS,
+      preserveNewlines: true,
+      privateTexts,
+    });
+  };
 
   const { snapshot: sourceFloorsSnapshot, fingerprint: sourceFingerprint } =
     computeFloorRangeSourceFingerprint(visibleFloors, startFloor, endFloor);
@@ -1226,32 +1260,64 @@ export async function extractManualSummaryProposal(getContextFn, params) {
       candidateIds: [],
       signal: controller.signal,
       deadlineMs,
+      parseResponse: extractMemorySummaryPayload,
       ctx,
       getLiveCtx: () => (typeof getContextFn === 'function' ? getContextFn() : getHostContext()),
     });
 
     if (!res.ok) {
+      const reasonCode = res.reason || 'aux_extract_failed';
+      let userMessage =
+        res.userMessage ||
+        `辅助模型提炼纪要失败（${sanitizeDiagnosticText(reasonCode, { maxChars: 80 })}），请检查辅助渠道配置后重试。`;
+      if (reasonCode === 'model_returned_no_new_facts') {
+        userMessage =
+          '纪要提炼失败：辅助模型返回了空的 no_new_facts 结果（所选区间存在有效可见对话，不允许交白卷），请重试或更换辅助模型。';
+      } else if (reasonCode === 'empty_summary_output' || reasonCode === 'empty_response') {
+        userMessage =
+          '纪要提炼失败：辅助模型返回正文为空，已拒绝生成空草稿。请重试或展开下方脱敏异常片段排查。';
+      } else if (reasonCode === 'invalid_json') {
+        userMessage =
+          '纪要提炼失败：辅助模型返回格式异常且无法提取有效纪要正文，请重试或展开下方脱敏异常片段排查。';
+      }
       return {
         ok: false,
-        reason: res.reason || 'aux_extract_failed',
-        userMessage: `辅助模型提炼纪要失败（${sanitizeDiagnosticText(res.reason || 'unknown', { maxChars: 80 })}），请检查辅助渠道配置后重试。`,
+        reason: reasonCode,
+        userMessage,
+        errorSnippet: buildErrorSnippet(reasonCode, res.diagnostics),
       };
     }
 
     const data = res.data || {};
-    const noNewFacts = Boolean(data.no_new_facts) || (!String(data.summary || '').trim());
+    const rawBodyCandidate =
+      (typeof data.summary === 'string' && data.summary) ||
+      (typeof data.content === 'string' && data.content) ||
+      (typeof data.text === 'string' && data.text) ||
+      (typeof data.body === 'string' && data.body) ||
+      '';
 
     // 脱敏清洗可能意外回显的凭证特征（保留用户剧情正文，仅清洗密钥/私钥/JWT/Cookie）
     const cleanModelTitle = sanitizeDiagnosticText(data.title || '', {
       maxChars: 80,
       preserveNewlines: false,
     });
-    const cleanSummary = noNewFacts
-      ? ''
-      : sanitizeDiagnosticText(data.summary || '', {
-          maxChars: 2400,
-          preserveNewlines: true,
-        });
+    const cleanSummary = sanitizeDiagnosticText(rawBodyCandidate, {
+      maxChars: 2400,
+      preserveNewlines: true,
+    });
+
+    // 严禁空正文假成功：解析与清洗后若正文仍为空，必须判定提炼失败并附脱敏异常片段（<= 500 字）
+    if (!cleanSummary || !cleanSummary.trim()) {
+      const reasonCode = data.no_new_facts ? 'model_returned_no_new_facts' : 'empty_summary_output';
+      return {
+        ok: false,
+        reason: reasonCode,
+        userMessage:
+          '纪要提炼失败：解析后纪要正文为空，已拒绝生成空草稿。请重试或展开下方脱敏异常片段排查。',
+        errorSnippet: buildErrorSnippet(reasonCode, res.diagnostics, JSON.stringify(data)),
+      };
+    }
+
     const finalTitle =
       cleanModelTitle && cleanModelTitle.includes(`${startFloor}`) && cleanModelTitle.includes(`${endFloor}`)
         ? cleanModelTitle
@@ -1296,7 +1362,7 @@ export async function extractManualSummaryProposal(getContextFn, params) {
       disableReason: '',
       userEdited: false,
       manualConflict: false,
-      noNewFacts,
+      noNewFacts: false,
       createdAt: now,
       updatedAt: now,
     };
@@ -1363,6 +1429,15 @@ export async function commitMemorySummaryProposal(getContextFn, proposalInput, o
         typeof options.editedContent === 'string' ? options.editedContent : proposalInput.content,
         { maxChars: 3000, preserveNewlines: true },
       );
+
+  if (!proposalInput.noNewFacts && !cleanContent.trim()) {
+    return {
+      ok: false,
+      status: 'error',
+      reason: 'empty_summary_content',
+      userMessage: '纪要正文不能为空，请补充内容后再点击「确认落盘」。',
+    };
+  }
 
   const editedByUser =
     Boolean(proposalInput.userEdited) ||

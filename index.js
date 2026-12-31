@@ -3507,9 +3507,30 @@ let memoryOpInProgress = false;
 let memoryRenderGen = 0;
 
 /**
- * 渲染设置面板「前尘记忆管理（手动区间纪要）」区块 (v2.0 Batch 1A §2.3.2 & V41)
+ * 展示或隐藏「前尘记忆管理」区块的脱敏异常片段折叠详情（默认折叠，最多 500 字）
+ * @param {string} [snippetText]
+ */
+function setMemoryErrorSnippetUI(snippetText = '') {
+  const detailsEl = /** @type {HTMLDetailsElement | null} */ (queryPanelEl('st_sr_mem_error_details'));
+  const preEl = queryPanelEl('st_sr_mem_error_snippet');
+  if (!detailsEl || !preEl) return;
+  const clean = typeof snippetText === 'string' ? snippetText.trim() : '';
+  if (!clean) {
+    preEl.textContent = '';
+    detailsEl.open = false;
+    detailsEl.hidden = true;
+    return;
+  }
+  preEl.textContent = clean;
+  detailsEl.open = false;
+  detailsEl.hidden = false;
+}
+
+/**
+ * 渲染设置面板「前尘记忆管理（手动区间纪要）」区块 (v2.0 Batch 1A §2.3.2 & v2.0.0-alpha.2)
  * - 纯 DOM 渲染，零 innerHTML，360px 移动端零横向溢出
- * @param {{ preserveInputs?: boolean }} [opts]
+ * - 按 draftBatchId 精准识别新草稿与在编草稿：新草稿必然回填标题与正文，后续重渲染不清空用户手改内容
+ * @param {{ preserveInputs?: boolean; forceFillDraft?: boolean }} [opts]
  */
 async function renderMemoryManagementUI(opts = {}) {
   if (!mountedPanelRoot) return;
@@ -3542,6 +3563,10 @@ async function renderMemoryManagementUI(opts = {}) {
       unavailableHint.hidden = false;
     }
     if (workspaceEl) workspaceEl.hidden = true;
+    if (draftBox) {
+      draftBox.hidden = true;
+      delete draftBox.dataset.draftBatchId;
+    }
     return;
   }
 
@@ -3594,12 +3619,17 @@ async function renderMemoryManagementUI(opts = {}) {
   const shownDraft = activePending || activeMemoryDraft;
   if (draftBox && draftTitleInput && draftContentArea && commitBtn && retryBtn) {
     if (shownDraft) {
+      const draftKey = String(shownDraft.batchId || shownDraft.entryId || '');
+      const isNewDraft = !draftKey || draftBox.dataset.draftBatchId !== draftKey;
       draftBox.hidden = false;
-      if (!opts.preserveInputs || activePending) {
+      if (opts.forceFillDraft || isNewDraft || !opts.preserveInputs) {
         draftTitleInput.value = shownDraft.title || '';
         draftContentArea.value = shownDraft.noNewFacts
           ? '（本区间经核查无新增剧情事实，确认后将推进区间记录）'
           : shownDraft.content || '';
+        if (draftKey) {
+          draftBox.dataset.draftBatchId = draftKey;
+        }
       }
       draftContentArea.readOnly = Boolean(shownDraft.noNewFacts);
       const isRetryPending = Boolean(
@@ -3612,6 +3642,10 @@ async function renderMemoryManagementUI(opts = {}) {
       commitBtn.hidden = isRetryPending;
     } else {
       draftBox.hidden = true;
+      delete draftBox.dataset.draftBatchId;
+      draftTitleInput.value = '';
+      draftContentArea.value = '';
+      draftContentArea.readOnly = false;
       retryBtn.hidden = true;
       commitBtn.hidden = false;
     }
@@ -3728,6 +3762,7 @@ function bindMemoryManagementControls() {
       if (memoryOpInProgress) return;
       memoryOpInProgress = true;
       extractBtn.disabled = true;
+      setMemoryErrorSnippetUI('');
       setFeedback('正在调用辅助模型提炼所选区间纪要（仅取材授权可见对话）...');
       try {
         const sFloor = Number(startInput?.value) || 1;
@@ -3737,17 +3772,21 @@ function bindMemoryManagementControls() {
           endFloor: eFloor,
           onlyFillGaps: true,
         });
-        if (!res.ok) {
-          setFeedback(res.userMessage);
+        if (!res.ok || !res.proposal || !String(res.proposal.content || '').trim()) {
+          activeMemoryDraft = null;
+          setFeedback(
+            res?.userMessage || '纪要提炼失败：解析后纪要正文为空，已拒绝生成空草稿。',
+          );
+          setMemoryErrorSnippetUI(res?.errorSnippet || '');
+          await renderMemoryManagementUI({ preserveInputs: true });
           return;
         }
         activeMemoryDraft = res.proposal;
+        setMemoryErrorSnippetUI('');
         setFeedback(
-          res.proposal.noNewFacts
-            ? `已核查 ${res.targetRange[0]}–${res.targetRange[1]} 层：无新增剧情事实，点「确认落盘」即可推进水位。`
-            : `已提炼 ${res.targetRange[0]}–${res.targetRange[1]} 层纪要草稿，可在下方手改后点击「确认落盘」。`,
+          `已提炼 ${res.targetRange[0]}–${res.targetRange[1]} 层纪要草稿，可在下方手改后点击「确认落盘」。`,
         );
-        await renderMemoryManagementUI({ preserveInputs: true });
+        await renderMemoryManagementUI({ preserveInputs: true, forceFillDraft: true });
       } finally {
         memoryOpInProgress = false;
         extractBtn.disabled = false;
@@ -3771,6 +3810,7 @@ function bindMemoryManagementControls() {
         setFeedback(res.userMessage);
         if (res.ok) {
           activeMemoryDraft = null;
+          setMemoryErrorSnippetUI('');
           if (startInput) delete startInput.dataset.userEdited;
           if (endInput) delete endInput.dataset.userEdited;
           await renderLorebookChecklistUI({ forceHostRefresh: false });
@@ -3794,6 +3834,7 @@ function bindMemoryManagementControls() {
         setFeedback(res.userMessage);
         if (res.ok) {
           activeMemoryDraft = null;
+          setMemoryErrorSnippetUI('');
           if (startInput) delete startInput.dataset.userEdited;
           if (endInput) delete endInput.dataset.userEdited;
           await renderLorebookChecklistUI({ forceHostRefresh: false });
@@ -3809,6 +3850,7 @@ function bindMemoryManagementControls() {
   if (discardBtn) {
     discardBtn.addEventListener('click', async () => {
       activeMemoryDraft = null;
+      setMemoryErrorSnippetUI('');
       await discardPendingMemoryBatch(getHostContext);
       setFeedback('已放弃待核对草稿。');
       await renderMemoryManagementUI({ preserveInputs: true });
@@ -3916,6 +3958,7 @@ async function initExtension() {
         if (memEndEl) delete memEndEl.dataset.userEdited;
         const memFbEl = queryPanelEl('st_sr_mem_feedback');
         if (memFbEl) memFbEl.textContent = '';
+        setMemoryErrorSnippetUI('');
         syncImportScopeSelectorUI({ resetSelection: true });
         renderMarkdownDocsListUI();
         const testStatus = queryPanelEl('st_sr_test_conn_status');

@@ -1,8 +1,20 @@
-# ST-SmartRetriever (v2.0.0-alpha.1)
+# ST-SmartRetriever (v2.0.0-alpha.2)
 
 轻量、零构建、严防串台的 **TauriTavern / SillyTavern** 智能设定检索与动态记忆前端扩展（纯原生 ES Module JS + HTML + CSS）。
 
 在主模型生成回复前，通过独立的**辅助模型接口（Auxiliary API）**（或**跟随酒馆主 API 的同源显式主通道**）对近期干净对话上下文与双层知识库（静态「卷宗」外挂世界书/独立 Markdown 文档 + 动态「前尘」会话专属绿灯记忆书）进行轻量目录路由或全文筛选，并按默认 `cache_first` 策略以 `IN_CHAT @ Depth 1 (scan = false)` 注入主提示词末尾，最大化保留主模型前缀缓存（Prompt Cache）并精准召回长线设定与剧情记忆。
+
+---
+
+## v2.0.0-alpha.2（手动区间纪要解析与草稿回填专项修复）
+
+1. **区间纪要不再允许交白卷**：
+   - 更新手动纪要系统提示词，明确要求只要所选区间存在有效可见对话（包括开局设定、场景交代或日常铺垫），必须简洁概括已发生的客观事实与人物动向，严禁以 `no_new_facts: true` 返回空草稿；仅当选区内有效可见消息为 `0` 条时直接提示无法提炼（`0` 次辅助请求）。
+2. **多格式响应兼容与草稿回填稳态修复**：
+   - 扩展 `extractJsonPayload` 并新增 `extractMemorySummaryPayload`，全面兼容 `summary` / `content` / `text` / `body` 及 `title` / `heading` 字段别名、Markdown 代码块包裹 JSON、`<think>` 思考块剥离与非 JSON 纯文本纪要兜底。
+   - 修复 `renderMemoryManagementUI` 在 `preserveInputs: true` 重渲染时漏填新提取草稿的缺陷：按 `draftBatchId` 精准追踪新草稿并强制回填「纪要标题」与「纪要正文预览」，同时在后续 `SETTINGS_UPDATED` / `WORLDINFO_UPDATED` 等重渲染中完整保留用户的手改内容不清空。
+3. **严禁空正文假成功与可折叠脱敏异常片段**：
+   - 解析或脱敏清洗后若正文仍为空，一律判定提炼失败、隐藏草稿框并展示明确报错信息，同时在设置面板 3C 区块提供默认折叠的脱敏异常片段（`≤ 500` 字，自动清洗密钥、私钥、JWT、Cookie 与私密对话回显），绝不再出现“已提炼草稿”配空框。
 
 ---
 

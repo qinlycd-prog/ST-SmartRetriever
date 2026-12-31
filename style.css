@@ -1011,6 +1011,10 @@
   min-width: 0;
 }
 
+.st-sr-ic-snippet-details[hidden] {
+  display: none !important;
+}
+
 .st-sr-ic-snippet-summary {
   cursor: pointer;
   font-size: 0.8em;
