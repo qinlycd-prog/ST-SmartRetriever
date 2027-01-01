@@ -57,6 +57,10 @@ import {
   estimateTokensConservative,
 } from './promptBuilder.js';
 import {
+  recordMainInjectionSnapshot,
+  switchInspectorSession,
+} from './debugInspector.js';
+import {
   ERROR_RAW_SNIPPET_MAX_CHARS,
   sanitizeDiagnosticText,
 } from './parser.js';
@@ -2375,13 +2379,15 @@ export function bindFlowLifecycleHandlers() {
     const onChatChanged = () => {
       lastHandledReplySig = '';
       sessionHasGenerationEvidence = false;
-      chatChangedInitialFloorsFp = computeVisibleFloorsFingerprint(getHostContext());
+      const nextCtx = getHostContext();
+      switchInspectorSession(getActiveMemorySpaceId(nextCtx));
+      chatChangedInitialFloorsFp = computeVisibleFloorsFingerprint(nextCtx);
       cancelAfterReplyBackgroundTasks();
       invalidateAllInFlightAndClearKey('chat_changed', {
         clearPreview: true,
         clearCache: true,
       });
-      void handleLiveChatMutationForMemory(getHostContext(), 'chat_changed');
+      void handleLiveChatMutationForMemory(nextCtx, 'chat_changed');
       triggerLiveStateReconcileAsync();
     };
 
@@ -4041,6 +4047,39 @@ export async function executeGenerateInterceptor(rawChat, _contextSize, _hostAbo
 
       const liveChatRef = getHostContext()?.chat ?? ctx.chat;
       const liveChatLen = Array.isArray(liveChatRef) ? liveChatRef.length : 0;
+      const hitItemsForInspector = [];
+      for (const e of built.includedEntries || []) {
+        hitItemsForInspector.push({
+          type: e.isConstant ? '蓝灯常驻' : e.sourceType === 'markdown' ? '文档' : '世界书',
+          code: String(e.id || ''),
+          title: String(e.title || ''),
+          source: String(e.sourceName || ''),
+        });
+      }
+      for (const m of built.memoryEntries || []) {
+        hitItemsForInspector.push({
+          type: m.isRecent ? '前尘·近期纪要' : m.memoryKind === 'entity' ? '前尘·实体卡' : '前尘·按需纪要',
+          code: String(m.id || m.code || ''),
+          title: String(m.title || ''),
+          source: '独立记忆书库',
+        });
+      }
+      if (liveStateBlock?.text) {
+        hitItemsForInspector.unshift({
+          type: '高频实时状态',
+          code: `LIVE-${Number(liveStateBlock.checkedFloor || 0)}F`,
+          title: `实时状态表（已核对至第 ${Number(liveStateBlock.checkedFloor || 0)} 楼）`,
+          source: '本机实时层',
+        });
+      }
+      recordMainInjectionSnapshot(getActiveMemorySpaceId(getHostContext() || ctx), {
+        promptText: built.prompt,
+        triggerPromptText: built.triggerPrompt,
+        hitItems: hitItemsForInspector,
+        liveStateIncluded: Boolean(liveStateBlock?.text),
+        estimatedTokens: built.estimatedTokens,
+        injectionMode,
+      });
       activeInjection = {
         seq: mySeq,
         prompt: built.prompt,

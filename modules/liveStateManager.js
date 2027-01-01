@@ -26,12 +26,47 @@ import {
   normalizeQuestStatus,
 } from './memoryEntities.js';
 import { getActiveMemorySpaceId, getVisibleChatFloors } from './memoryManager.js';
+import { recordLiveStateCallSnapshot } from './debugInspector.js';
 
 export const LIVE_STATE_RECORD_PREFIX = 'livestate_';
 export const MAX_LIVE_STATE_SNAPSHOTS = 20;
 
+export const LIVE_STATE_PROMPT_PLACEHOLDERS = Object.freeze([
+  { token: '{{questMaxMain}}', desc: '活跃主线软上限（默认 3）' },
+  { token: '{{questMaxSide}}', desc: '活跃支线软上限（默认 6，0 显示“不限”）' },
+  { token: '{{questSideLimitRule}}', desc: '活跃支线规则完整描述' },
+  { token: '{{archiveRecordRule}}', desc: '每轮 AR 存档开关对应的规则说明' },
+]);
+
+export const DEFAULT_LIVE_STATE_SYSTEM_PROMPT_TEMPLATE = [
+  '你是精准的剧情实时状态表更新助手。请仅根据【上一份实时状态表】与【最新已完成可见对话】，输出更新后的紧凑实时状态表 JSON。',
+  '硬性要求：',
+  '1. 跨预设防污染与忠实正文：忽略任何外部预设附带的思维链、选项、吐槽、自带任务编号（如 MQ.I_、SQ.1_）或外部 Log 块，仅依据真实剧情正文与对话提取；严禁编造未出现的事实、物品或台词。',
+  '2. 关键物品（keyItems）：仅记录关键剧情物品/凭证/重要财产；字段含 name、holder、status、origin（来历：何时何地如何获得）、features（特征：外观与介绍）、usage（用途：实际作用或剧情影响）；若发生持有权转交，在 factEvents 记录 {"item_name":"物品名","attr":"holder","value":"新持有人"}。',
+  '3. 任务系统规则（activeQuests，活跃主线上限 {{questMaxMain}} 条；{{questSideLimitRule}}）：',
+  '   - 仅影响主角命运或大局的长期核心目标才归 type:"main"（主线默认 1–2 条、宁缺毋滥），日常事务、单次社交或局部麻烦一律归 type:"side"。',
+  '   - 动作协议 action：更新进度/完成用 "update"，转搁置用 "shelve"，恢复搁置任务用 "reactivate"，新建用 "create"（新建时 code 留空，由代码自动编号；更新/搁置/复活必须填原 code）。',
+  '   - 防重硬约束：新建任何任务前必须先核对【上一份实时状态表】与【搁置中任务轻量索引】；只要新剧情属于某条搁置任务的延续或同一线索，严禁 "create"，必须使用 "reactivate" 恢复原编号并续写进度！',
+  '   - 4 个标准字段：description（任务目标与背景）、nature（2–8 字领域短标签如「军务 / 整编」，严禁写「主线任务/支线任务」）、deadline（明确时限，无明确时限统一写「长期」）、progress（当前最新进度）；status 取 "进行中" / "搁置中" / "已完成"。',
+  '{{archiveRecordRule}}',
+  '5. 仅输出一个合法纯 JSON 对象（严禁额外解释），格式如下：',
+  '{"timeAndPlace":{"currentDateTime":"","timeElapsed":"","region":"","scene":""},"protagonist":{"nameAndRole":"","age":"","condition":"","recentStatus":""},"keyItems":[{"itemId":"","name":"","holder":"","status":"","origin":"","features":"","usage":""}],"activeQuests":[{"entityId":"","code":"","type":"side","action":"update","title":"","description":"","nature":"","deadline":"长期","status":"进行中","progress":""}],"situationFocus":"","factEvents":[{"item_name":"","attr":"holder","value":""}],"archiveRecord":{"timeSpan":"","summary":"","keyDialogue":""}}',
+].join('\n');
+
 /**
- * 动态构建高频实时状态表更新提示词（v2.0.10 S1-S4：跨预设防污染、可配任务上限与原号复活、AR 顺风车存档、物品 3 字段）
+ * 安全渲染提示词动态占位符（回调替换防止 $ 符号转义副作用）
+ * @param {string} template
+ * @param {Record<string, string | number>} vars
+ * @returns {string}
+ */
+function renderPromptTemplate(template, vars) {
+  return String(template || '').replace(/\{\{([a-zA-Z0-9_]+)\}\}/g, (match, key) =>
+    Object.prototype.hasOwnProperty.call(vars, key) ? String(vars[key]) : match,
+  );
+}
+
+/**
+ * 动态构建高频实时状态表更新提示词（v2.0.11 P4：支持自定义覆盖模板与占位符安全渲染，未自定义时自动跟随内置默认）
  * @param {Record<string, any>} [cfg]
  * @returns {string}
  */
@@ -42,27 +77,25 @@ export function buildLiveStateSystemPrompt(cfg = {}) {
   const arEveryN = Number.isFinite(Number(cfg?.memoryConfig?.archiveRecordEveryNTurns))
     ? Math.max(0, Math.min(20, Math.floor(Number(cfg.memoryConfig.archiveRecordEveryNTurns))))
     : 1;
-  const sideLimitDesc =
+  const questSideLimitRule =
     maxSide === 0
       ? '不限制活跃支线数量，但仍应避免琐碎重复'
       : `活跃支线软上限 ${maxSide} 条（超限时优先合并相近支线或将长期无进展的转入 action:"shelve" 搁置）`;
-
-  return [
-    '你是精准的剧情实时状态表更新助手。请仅根据【上一份实时状态表】与【最新已完成可见对话】，输出更新后的紧凑实时状态表 JSON。',
-    '硬性要求：',
-    '1. 跨预设防污染与忠实正文：忽略任何外部预设附带的思维链、选项、吐槽、自带任务编号（如 MQ.I_、SQ.1_）或外部 Log 块，仅依据真实剧情正文与对话提取；严禁编造未出现的事实、物品或台词。',
-    '2. 关键物品（keyItems）：仅记录关键剧情物品/凭证/重要财产；字段含 name、holder、status、origin（来历：何时何地如何获得）、features（特征：外观与介绍）、usage（用途：实际作用或剧情影响）；若发生持有权转交，在 factEvents 记录 {"item_name":"物品名","attr":"holder","value":"新持有人"}。',
-    `3. 任务系统规则（activeQuests，活跃主线上限 ${maxMain} 条；${sideLimitDesc}）：`,
-    '   - 仅影响主角命运或大局的长期核心目标才归 type:"main"（主线默认 1–2 条、宁缺毋滥），日常事务、单次社交或局部麻烦一律归 type:"side"。',
-    '   - 动作协议 action：更新进度/完成用 "update"，转搁置用 "shelve"，恢复搁置任务用 "reactivate"，新建用 "create"（新建时 code 留空，由代码自动编号；更新/搁置/复活必须填原 code）。',
-    '   - 防重硬约束：新建任何任务前必须先核对【上一份实时状态表】与【搁置中任务轻量索引】；只要新剧情属于某条搁置任务的延续或同一线索，严禁 "create"，必须使用 "reactivate" 恢复原编号并续写进度！',
-    '   - 4 个标准字段：description（任务目标与背景）、nature（2–8 字领域短标签如「军务 / 整编」，严禁写「主线任务/支线任务」）、deadline（明确时限，无明确时限统一写「长期」）、progress（当前最新进度）；status 取 "进行中" / "搁置中" / "已完成"。',
+  const archiveRecordRule =
     arEveryN > 0
       ? '4. 顺风车每轮存档（archiveRecord）：同次输出本轮细粒度存档（仅总结不评价，纯水寒暄无推进可留空 summary）：timeSpan（本轮起止剧情时间）、summary（客观浓缩本轮事件/新增物品/人物态度变化）、keyDialogue（仅摘录推进剧情、体现立场/承诺/伏笔的 1–2 句原话并标明说话人；无关键台词必须留空 ""，严禁抄写普通寒暄）。'
-      : '4. 当前已关闭每轮存档，archiveRecord 填 null。',
-    '5. 仅输出一个合法纯 JSON 对象（严禁额外解释），格式如下：',
-    '{"timeAndPlace":{"currentDateTime":"","timeElapsed":"","region":"","scene":""},"protagonist":{"nameAndRole":"","age":"","condition":"","recentStatus":""},"keyItems":[{"itemId":"","name":"","holder":"","status":"","origin":"","features":"","usage":""}],"activeQuests":[{"entityId":"","code":"","type":"side","action":"update","title":"","description":"","nature":"","deadline":"长期","status":"进行中","progress":""}],"situationFocus":"","factEvents":[{"item_name":"","attr":"holder","value":""}],"archiveRecord":{"timeSpan":"","summary":"","keyDialogue":""}}',
-  ].join('\n');
+      : '4. 当前已关闭每轮存档，archiveRecord 填 null。';
+
+  const customRaw = typeof cfg?.memoryConfig?.customLiveStatePrompt === 'string'
+    ? cfg.memoryConfig.customLiveStatePrompt.trim()
+    : '';
+  const template = customRaw || DEFAULT_LIVE_STATE_SYSTEM_PROMPT_TEMPLATE;
+  return renderPromptTemplate(template, {
+    questMaxMain: String(maxMain),
+    questMaxSide: maxSide === 0 ? '不限' : String(maxSide),
+    questSideLimitRule,
+    archiveRecordRule,
+  });
 }
 
 /** @type {Map<string, any>} */
@@ -819,8 +852,10 @@ export async function updateLiveStateForTurn(getContextFn, spaceId, opts = {}) {
     diagnostics: { provider: activeProf.provider, model: activeProf.model || 'auto' },
   });
 
+  const effectiveLiveSystemPrompt = buildLiveStateSystemPrompt(cfg);
+  let capturedRawResponse = '';
   const auxRes = await requestAuxiliarySelection(cfg, {
-    systemPrompt: buildLiveStateSystemPrompt(cfg),
+    systemPrompt: effectiveLiveSystemPrompt,
     userPayload: userPrompt,
     entriesCount: recentTurnFloors.length,
     candidateIds: [],
@@ -829,7 +864,10 @@ export async function updateLiveStateForTurn(getContextFn, spaceId, opts = {}) {
     perAttemptTimeoutMs,
     structuredExtraction: true,
     maxOutputTokens: Math.max(2048, Number(cfg.advanced?.maxOutputTokens) || 2048),
-    parseResponse: extractLiveStatePayload,
+    parseResponse: (rawText) => {
+      capturedRawResponse = String(rawText ?? '');
+      return extractLiveStatePayload(rawText);
+    },
     ctx,
     getLiveCtx,
     beforeNetworkSend: stillCurrent,
@@ -857,6 +895,18 @@ export async function updateLiveStateForTurn(getContextFn, spaceId, opts = {}) {
       diagnostics: auxRes?.diagnostics,
     };
   }
+
+  recordLiveStateCallSnapshot(spaceId, {
+    triggerSource,
+    systemPrompt: effectiveLiveSystemPrompt,
+    userPayload: userPrompt,
+    rawResponse: capturedRawResponse,
+    elapsedMs: performance.now() - startedAt,
+    parseOk: Boolean(auxRes.ok && auxRes.data),
+    parseReason: auxRes.ok ? 'ok' : String(auxRes.reason || 'aux_request_failed'),
+    provider: auxRes.diagnostics?.provider || activeProf.provider || '',
+    model: auxRes.diagnostics?.model || activeProf.model || '',
+  });
 
   if (!auxRes.ok || !auxRes.data) {
     // 严格保留上一份有效快照，绝不清空或污染现有状态！

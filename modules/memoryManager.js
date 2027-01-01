@@ -65,6 +65,7 @@ import {
   serializeLiveStateAnchorPayload,
   setLiveStateFactDisabled,
 } from './liveStateManager.js';
+import { recordExtractionCallSnapshot } from './debugInspector.js';
 
 export const MEMORY_BOOK_PREFIX = 'SR-Mem-';
 export const MEMORY_META_ENTRY_COMMENT = '__SR_MEM_META__';
@@ -73,19 +74,70 @@ export const MEMORY_META_SCHEMA_VERSION = 1;
 
 const SPACE_RECORD_PREFIX = 'space_';
 
+export const SUMMARY_PROMPT_PLACEHOLDERS = Object.freeze([
+  { token: '{{questMaxMain}}', desc: '活跃主线软上限（默认 3）' },
+  { token: '{{questMaxSide}}', desc: '活跃支线软上限（默认 6，0 显示“不限”）' },
+  { token: '{{questSideLimitRule}}', desc: '活跃支线规则完整描述' },
+  { token: '{{currentDateTime}}', desc: '当前剧情时间（来自高频实时层，无则为空）' },
+  { token: '{{factionRule}}', desc: '势力局势卡规则（按势力卡开关动态注入）' },
+  { token: '{{schemaJson}}', desc: '期望输出的 JSON 结构模板' },
+]);
+
+export const DEFAULT_SUMMARY_SYSTEM_PROMPT_TEMPLATE = [
+  '你是精准的剧情纪要整理助手（同时负责实体记忆档案联动整理）。请仅根据用户提供的已完成可见对话区间（及本区间未整理近期存档 AR 底料），在同一次回复中联动提炼：阶段纪要（AM：time_span / overview / summary）、本区间出场角色动态卡提案（characters）与任务/约定卡提案（quests）。',
+  '硬性要求：',
+  '1. 跨预设防污染与严格记忆准入闸门：',
+  '   - 忽略任何外部预设附带的思维链、选项、吐槽、自带任务编号（如 MQ.I_、SQ.1_）或外部 Log 块，仅依据真实剧情正文与对话提取。',
+  '   - 仅记录已发生的既成事实与对后续剧情有用的信息；跳过琐碎寒暄；严禁将未执行的口头计划/猜想写成既成事实；严禁覆盖既定世界观设定；引发人物态度/反应转变的事件须同时写清经过与影响。',
+  '   - 严格「仅总结不评价」，严禁编造未出现的事实、人物、台词或时间线；各字段精炼为短句或关键词，降低生成耗时与 MAX_TOKENS 截断风险。',
+  '2. 阶段纪要（AM）必须非空：只要区间内存在有效可见对话，必须输出 time_span（起止时间）、overview（10–20 字极简概括）与 summary（完整客观的阶段剧情详述），严禁交白卷或以 no_new_facts: true 跳过提炼；纪要编号（AM-1 等）与「对应存档」由插件代码自动绑定，无需自编编号。',
+  '3. 角色动态卡（characters，允许空数组 []）：',
+  '   - 严格遵循「出场才建卡」，严禁为本区间未实际出场、仅存在于世界书背景的人物建卡。',
+  '   - 若对应角色已在【已有前尘实体清单】中出现（含换别名如“陆小姐/阿岚”），必须在 entity_id 填入其已有 entityId 以增量更新，严禁重复建卡。',
+  '   - 标准拆分字段：gender（性别）、age（年龄）、identity（当前身份）、appearance（外貌）、intro（简介）、relationship（与主角关系）、location（当前地点）、recent_status（最新近况）、key_experiences（关键经历）、tone（性格底色）、quotes（近期台词）。',
+  '   - 年龄推算与防幻觉规则：若世界书设定或聊天正文中出现人物具体岁数或出生年份，请结合【当前剧情时间】直接推算并输出准确年龄（剧情跨年时同步顺延）；若仅能看出大致阶段可写「约二十余岁」；若设定与正文均无任何年龄依据，age 必须留空 ""，严禁硬编或猜测具体岁数。',
+  '   - 区分来源 source_origin：在静态卷宗已有设定的角色填 "lorebook"，本档新出场 NPC 填 "new_npc"。',
+  '   - 对 "new_npc"：仅当该角色在本区间有直接发言时，在 quotes 中逐字摘抄 1–2 句最具代表性的原文台词；未直接发言则 quotes 填 []，严禁编造台词！',
+  '   - 对 "lorebook"（卷宗已有角色）：严禁转抄原版世界书的静态人设、背景或既有语料，仅记录本档剧情的动态状态变化；若无重大心态转折或本档标志性新台词，tone 留空且 quotes 填 []。',
+  '4. 任务与约定卡（quests，允许空数组 []；活跃主线上限 {{questMaxMain}} 条，{{questSideLimitRule}}）：',
+  '   - 仅影响主角命运或大局的长期核心目标才归 type:"main"（主线默认 1–2 条、宁缺毋滥），日常事务、单次社交或局部麻烦一律归 type:"side"。',
+  '   - 动作协议 action："update"（更新进度/完成）、"shelve"（转搁置）、"reactivate"（原号复活回进行中）、"create"（新建，code 留空由代码自动递增分配）。',
+  '   - 原号复活硬约束：新建任何任务前必须先核对【已有前尘实体清单】与【搁置中任务轻量索引】；只要新剧情属于某条搁置任务的延续或同一线索，严禁 "create"，必须使用 "reactivate" 恢复原编号并续写进度！',
+  '   - 4 个标准字段：description（目标与背景）、nature（2–8 字领域短标签，严禁写「主线任务/支线任务」）、deadline（明确时限，无明确时限统一写「长期」）、progress（当前最新进度）；严格区分 evidence_level（"计划"/"转述"/"推测"/"已承诺"/"已完成"）与 status（"进行中"/"搁置中"/"已完成"）。',
+  '{{factionRule}}',
+  '必须仅输出一个合法 JSON 对象（严禁输出额外解释），结构如下：',
+  '{{schemaJson}}',
+].join('\n');
+
 /**
- * 构建手动/自动区间纪要联合提炼提示词（v2.0.10 S1-S4：跨预设防污染、记忆准入闸门、动态任务上限与原号复活、AM/AR 字段）
- * @param {boolean} enableFactionCards
- * @param {Record<string, any>} [cfg]
+ * 安全渲染提示词动态占位符
+ * @param {string} template
+ * @param {Record<string, string | number>} vars
  * @returns {string}
  */
-export function buildManualSummarySystemPrompt(enableFactionCards, cfg = {}) {
+function renderSummaryPromptTemplate(template, vars) {
+  return String(template || '')
+    .replace(/\{\{([a-zA-Z0-9_]+)\}\}/g, (match, key) =>
+      Object.prototype.hasOwnProperty.call(vars, key) ? String(vars[key]) : match,
+    )
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+/**
+ * 构建手动/自动区间纪要联合提炼提示词（v2.0.11 P4：支持自定义覆盖模板与占位符安全渲染，未自定义时自动跟随内置默认）
+ * @param {boolean} enableFactionCards
+ * @param {Record<string, any>} [cfg]
+ * @param {{ currentDateTime?: string }} [runtimeVars]
+ * @returns {string}
+ */
+export function buildManualSummarySystemPrompt(enableFactionCards, cfg = {}, runtimeVars = {}) {
   const maxMain = Math.max(1, Math.min(20, Math.floor(Number(cfg?.memoryConfig?.questMaxMain ?? 3) || 3)));
   const rawMaxSide = cfg?.memoryConfig?.questMaxSide;
   const maxSide = Number.isFinite(Number(rawMaxSide))
     ? Math.max(0, Math.min(50, Math.floor(Number(rawMaxSide))))
     : 6;
-  const sideLimitDesc =
+  const questSideLimitRule =
     maxSide === 0
       ? '活跃支线数量不限制，但仍应合并同类琐碎项'
       : `活跃支线软上限 ${maxSide} 条（超限时优先合并相近支线或将长期无进展的转入 action:"shelve" 搁置）`;
@@ -94,7 +146,7 @@ export function buildManualSummarySystemPrompt(enableFactionCards, cfg = {}) {
     ? [
         '5. 势力与局势卡（factions，允许空数组 []）：',
         '   - 一势力一卡；若更新已有势力，在 entity_id 填入已有 entityId。',
-        '   - 固定字段：name（势力名）、domain（控制地盘/业务领域）、stance（对主角立场）、recent_moves（最新动向）。',
+        '   - 标准 5 字段：name（势力名）、domain（管辖领域/业务范围）、core_figures（核心人物）、stance（对主角立场）、recent_moves（最新动向）、key_events（关键事件）。',
       ].join('\n')
     : '';
   const charSchema =
@@ -102,34 +154,22 @@ export function buildManualSummarySystemPrompt(enableFactionCards, cfg = {}) {
   const questSchema =
     '{"entity_id":"","code":"","type":"side","action":"update","name":"任务名称","description":"","nature":"","deadline":"长期","status":"进行中","progress":"","evidence_level":"计划"}';
   const schemaJson = enableFactionCards
-    ? `{"title":"","time_span":"起止剧情时间","overview":"10-20字极简概括","summary":"客观完整的阶段剧情详述（仅总结不评价，非空）","tags":["关键词1"],"characters":[${charSchema}],"quests":[${questSchema}],"factions":[{"entity_id":"","name":"势力名","aliases":[],"domain":"","stance":"","recent_moves":""}]}`
+    ? `{"title":"","time_span":"起止剧情时间","overview":"10-20字极简概括","summary":"客观完整的阶段剧情详述（仅总结不评价，非空）","tags":["关键词1"],"characters":[${charSchema}],"quests":[${questSchema}],"factions":[{"entity_id":"","name":"势力名","aliases":[],"domain":"","core_figures":"","stance":"","recent_moves":"","key_events":""}]}`
     : `{"title":"","time_span":"起止剧情时间","overview":"10-20字极简概括","summary":"客观完整的阶段剧情详述（仅总结不评价，非空）","tags":["关键词1"],"characters":[${charSchema}],"quests":[${questSchema}]}`;
 
-  return [
-    '你是精准的剧情纪要整理助手（同时负责实体记忆档案联动整理）。请仅根据用户提供的已完成可见对话区间（及本区间未整理近期存档 AR 底料），在同一次回复中联动提炼：阶段纪要（AM：time_span / overview / summary）、本区间出场角色动态卡提案（characters）与任务/约定卡提案（quests）。',
-    '硬性要求：',
-    '1. 跨预设防污染与严格记忆准入闸门：',
-    '   - 忽略任何外部预设附带的思维链、选项、吐槽、自带任务编号（如 MQ.I_、SQ.1_）或外部 Log 块，仅依据真实剧情正文与对话提取。',
-    '   - 仅记录已发生的既成事实与对后续剧情有用的信息；跳过琐碎寒暄；严禁将未执行的口头计划/猜想写成既成事实；严禁覆盖既定世界观设定；引发人物态度/反应转变的事件须同时写清经过与影响。',
-    '   - 严格「仅总结不评价」，严禁编造未出现的事实、人物、台词或时间线；各字段精炼为短句或关键词，降低生成耗时与 MAX_TOKENS 截断风险。',
-    '2. 阶段纪要（AM）必须非空：只要区间内存在有效可见对话，必须输出 time_span（起止时间）、overview（10–20 字极简概括）与 summary（完整客观的阶段剧情详述），严禁交白卷或以 no_new_facts: true 跳过提炼；纪要编号（AM-1 等）与「对应存档」由插件代码自动绑定，无需自编编号。',
-    '3. 角色动态卡（characters，允许空数组 []）：',
-    '   - 严格遵循「出场才建卡」，严禁为本区间未实际出场、仅存在于世界书背景的人物建卡。',
-    '   - 若对应角色已在【已有前尘实体清单】中出现（含换别名如“陆小姐/阿岚”），必须在 entity_id 填入其已有 entityId 以增量更新，严禁重复建卡。',
-    '   - 标准拆分字段：gender（性别）、age（年龄）、identity（当前身份）、appearance（外貌）、intro（简介）、relationship（与主角关系）、location（当前地点）、recent_status（最新近况）、key_experiences（关键经历）、tone（性格底色）、quotes（近期台词）。',
-    '   - 年龄推算与防幻觉规则：若世界书设定或聊天正文中出现人物具体岁数或出生年份，请结合【当前剧情时间】直接推算并输出准确年龄（剧情跨年时同步顺延）；若仅能看出大致阶段可写「约二十余岁」；若设定与正文均无任何年龄依据，age 必须留空 ""，严禁硬编或猜测具体岁数。',
-    '   - 区分来源 source_origin：在静态卷宗已有设定的角色填 "lorebook"，本档新出场 NPC 填 "new_npc"。',
-    '   - 对 "new_npc"：仅当该角色在本区间有直接发言时，在 quotes 中逐字摘抄 1–2 句最具代表性的原文台词；未直接发言则 quotes 填 []，严禁编造台词！',
-    '   - 对 "lorebook"（卷宗已有角色）：严禁转抄原版世界书的静态人设、背景或既有语料，仅记录本档剧情的动态状态变化；若无重大心态转折或本档标志性新台词，tone 留空且 quotes 填 []。',
-    `4. 任务与约定卡（quests，允许空数组 []；活跃主线上限 ${maxMain} 条，${sideLimitDesc}）：`,
-    '   - 仅影响主角命运或大局的长期核心目标才归 type:"main"（主线默认 1–2 条、宁缺毋滥），日常事务、单次社交或局部麻烦一律归 type:"side"。',
-    '   - 动作协议 action："update"（更新进度/完成）、"shelve"（转搁置）、"reactivate"（原号复活回进行中）、"create"（新建，code 留空由代码自动递增分配）。',
-    '   - 原号复活硬约束：新建任何任务前必须先核对【已有前尘实体清单】与【搁置中任务轻量索引】；只要新剧情属于某条搁置任务的延续或同一线索，严禁 "create"，必须使用 "reactivate" 恢复原编号并续写进度！',
-    '   - 4 个标准字段：description（目标与背景）、nature（2–8 字领域短标签，严禁写「主线任务/支线任务」）、deadline（明确时限，无明确时限统一写「长期」）、progress（当前最新进度）；严格区分 evidence_level（"计划"/"转述"/"推测"/"已承诺"/"已完成"）与 status（"进行中"/"搁置中"/"已完成"）。',
-    ...(factionRule ? [factionRule] : []),
-    `${enableFactionCards ? '6' : '5'}. 必须仅输出一个合法 JSON 对象（严禁输出额外解释），结构如下：`,
+  const customRaw =
+    typeof cfg?.memoryConfig?.customSummaryPrompt === 'string'
+      ? cfg.memoryConfig.customSummaryPrompt.trim()
+      : '';
+  const template = customRaw || DEFAULT_SUMMARY_SYSTEM_PROMPT_TEMPLATE;
+  return renderSummaryPromptTemplate(template, {
+    questMaxMain: String(maxMain),
+    questMaxSide: maxSide === 0 ? '不限' : String(maxSide),
+    questSideLimitRule,
+    currentDateTime: String(runtimeVars?.currentDateTime || ''),
+    factionRule,
     schemaJson,
-  ].join('\n');
+  });
 }
 
 /**
@@ -1899,8 +1939,15 @@ export async function extractManualSummaryProposal(getContextFn, params) {
   };
 
   try {
+    const extractStartedAt = performance.now();
+    const effectiveExtractSystemPrompt = buildManualSummarySystemPrompt(
+      Boolean(cfg.memoryConfig?.enableFactionCards),
+      cfg,
+      { currentDateTime: currentStoryTime },
+    );
+    let capturedRawResponse = '';
     const res = await requestAuxiliarySelection(cfg, {
-      systemPrompt: buildManualSummarySystemPrompt(Boolean(cfg.memoryConfig?.enableFactionCards), cfg),
+      systemPrompt: effectiveExtractSystemPrompt,
       userPayload,
       entriesCount: selectedFloors.length,
       candidateIds: [],
@@ -1910,7 +1957,10 @@ export async function extractManualSummaryProposal(getContextFn, params) {
       maxRetries: maxRetriesOverride,
       structuredExtraction: true,
       maxOutputTokens: memoryMaxOutputTokens,
-      parseResponse: extractMemorySummaryPayload,
+      parseResponse: (rawText) => {
+        capturedRawResponse = String(rawText ?? '');
+        return extractMemorySummaryPayload(rawText);
+      },
       ctx,
       getLiveCtx: getLiveCtxSafe,
       beforeNetworkSend: () => isStillSameSession(),
@@ -1925,6 +1975,23 @@ export async function extractManualSummaryProposal(getContextFn, params) {
           : '提炼已中止：检测到会话或楼层已变化，未生成草稿。',
       };
     }
+
+    const extractElapsedMs = performance.now() - extractStartedAt;
+    recordExtractionCallSnapshot(space.spaceId, {
+      triggerSource,
+      rangeLabel: `${startFloor}–${endFloor}F`,
+      systemPrompt: effectiveExtractSystemPrompt,
+      userPayload,
+      rawResponse: capturedRawResponse,
+      elapsedMs: extractElapsedMs,
+      parseOk: Boolean(res.ok),
+      parseReason: res.ok ? 'ok' : String(res.reason || 'aux_extract_failed'),
+      provider: res.diagnostics?.provider || '',
+      model: res.diagnostics?.model || '',
+      summaryBrief: res.ok
+        ? `第 ${startFloor}–${endFloor} 楼提炼完成${linkedArRange ? `（含 ${linkedArRange}）` : ''}`
+        : `提炼失败：${res.reason || 'error'}`,
+    });
 
     if (!res.ok) {
       const reasonCode = res.reason || 'aux_extract_failed';
@@ -3593,6 +3660,17 @@ export async function updateManagedMemoryBookEntry(spaceId, entryId, updates) {
         preserveNewlines: false,
       });
     }
+    if (updates?.fields && typeof updates.fields === 'object' && !Array.isArray(updates.fields)) {
+      const nextFields = { ...(target.fields && typeof target.fields === 'object' ? target.fields : {}) };
+      for (const [fk, fv] of Object.entries(updates.fields)) {
+        if (typeof fv === 'string') {
+          nextFields[fk] = sanitizeDiagnosticText(fv.trim(), { maxChars: 1200, preserveNewlines: true });
+        } else if (Array.isArray(fv) || typeof fv === 'number' || typeof fv === 'boolean') {
+          nextFields[fk] = fv;
+        }
+      }
+      target.fields = nextFields;
+    }
     target.userEdited = true;
     target.contentHash = computeSummaryContentHash(target.title, target.content);
     target.lastPluginContentHash = target.contentHash;
@@ -3729,6 +3807,42 @@ export async function deleteManagedMemoryBookEntry(spaceId, entryId) {
       return { ok: true, book: saved };
     } catch {
       return { ok: false, reason: 'memory_book_write_failed', userMessage: '删除卡片写入 IndexedDB 核验失败，请重试。' };
+    }
+  });
+}
+
+/**
+ * 批量物理清理托管记忆书中所有 source_invalidated 已失效隔离条目（v2.0.11 P1）
+ * 严格走 memspace:<spaceId> 串行队列并仅写独立 IndexedDB，完成后重算 confirmedRanges 与水位。
+ * @param {string} spaceId
+ * @returns {Promise<{ ok: boolean; removedCount?: number; reason?: string; userMessage?: string; book?: Record<string, any> }>}
+ */
+export async function purgeInvalidatedMemoryBookEntries(spaceId) {
+  const cleanSpaceId = String(spaceId || '').trim();
+  if (!cleanSpaceId) return { ok: false, reason: 'book_not_found', userMessage: '未找到该记忆书。' };
+  return runSerialDocTask(`memspace:${cleanSpaceId}`, async () => {
+    const book = await loadMemoryBookRecord(cleanSpaceId);
+    if (!book) return { ok: false, reason: 'book_not_found', userMessage: '未找到该记忆书。' };
+    if (!Array.isArray(book.entries)) book.entries = [];
+    if (!Array.isArray(book.entities)) book.entities = [];
+    const isInvalidatedRec = (/** @type {any} */ rec) =>
+      Boolean(rec && (rec.disableReason === 'source_invalidated' || rec.status === 'source_invalidated'));
+    const beforeTotal = book.entries.length + book.entities.length;
+    book.entries = book.entries.filter((/** @type {any} */ e) => !isInvalidatedRec(e));
+    book.entities = book.entities.filter((/** @type {any} */ e) => !isInvalidatedRec(e));
+    const removedCount = beforeTotal - (book.entries.length + book.entities.length);
+    if (removedCount <= 0) {
+      return { ok: true, removedCount: 0, book, userMessage: '当前没有已失效隔离的条目。' };
+    }
+    book.updatedAt = new Date().toISOString();
+    recomputeSpaceRangesAndWatermark(book);
+    try {
+      const saved = await saveMemoryBookRecord(book.spaceId, book, { bumpVersion: true });
+      memorySpaceCache.set(book.spaceId, saved);
+      notifyMemoryStateListeners(book.spaceId);
+      return { ok: true, removedCount, book: saved };
+    } catch {
+      return { ok: false, reason: 'memory_book_write_failed', userMessage: '批量清理写入 IndexedDB 核验失败，请重试。' };
     }
   });
 }

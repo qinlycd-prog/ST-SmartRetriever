@@ -3338,3 +3338,202 @@
   font-size: 12px;
   white-space: nowrap;
 }
+
+/* ==================== v2.0.11 P1 失效清理 / P3 发包透视镜 / P4 提示词打磨台 ==================== */
+.st-sr-mem-cards-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+  min-width: 0;
+}
+
+.st-sr-chip-danger {
+  border-color: rgba(248, 113, 113, 0.55) !important;
+  color: #fca5a5 !important;
+  background: rgba(127, 29, 29, 0.25) !important;
+}
+
+.st-sr-chip-danger:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.st-sr-inline-confirm-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin: 6px 0 8px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid rgba(248, 113, 113, 0.45);
+  background: rgba(127, 29, 29, 0.22);
+  font-size: 0.84em;
+  min-width: 0;
+  box-sizing: border-box;
+}
+
+.st-sr-inline-confirm-bar[hidden] {
+  display: none !important;
+}
+
+.st-sr-inline-confirm-bar.is-compact {
+  margin: 6px 0 4px;
+  padding: 6px 8px;
+}
+
+.st-sr-inline-confirm-text {
+  flex: 1 1 160px;
+  min-width: 0;
+  word-break: break-word;
+  line-height: 1.4;
+}
+
+.st-sr-inline-confirm-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  flex: 0 0 auto;
+}
+
+.st-sr-inspector-section,
+.st-sr-prompt-wb-section {
+  min-width: 0;
+  overflow-x: hidden;
+}
+
+.st-sr-inspector-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 8px 0;
+}
+
+.st-sr-inspector-tab.is-active {
+  border-color: var(--SmartThemeQuoteColor, #92d7ca);
+  background: rgba(146, 215, 202, 0.16);
+  font-weight: 600;
+}
+
+.st-sr-inspector-meta {
+  font-size: 0.82em;
+  opacity: 0.85;
+  margin-bottom: 6px;
+  word-break: break-word;
+}
+
+.st-sr-inspector-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  max-width: 100%;
+  overflow-x: hidden;
+}
+
+.st-sr-inspector-hits {
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--SmartThemeBorderColor, rgba(148, 163, 184, 0.24));
+  background: rgba(255, 255, 255, 0.03);
+  min-width: 0;
+}
+
+.st-sr-inspector-hit-list {
+  margin: 6px 0 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 0.82em;
+  line-height: 1.4;
+  word-break: break-word;
+}
+
+.st-sr-inspector-block {
+  min-width: 0;
+  max-width: 100%;
+  overflow-x: hidden;
+}
+
+.st-sr-inspector-pre {
+  margin: 6px 0 0;
+  padding: 10px;
+  border-radius: 8px;
+  border: 1px solid var(--SmartThemeBorderColor, rgba(148, 163, 184, 0.24));
+  background: rgba(0, 0, 0, 0.28);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.45;
+  max-height: 320px;
+  overflow-y: auto;
+  overflow-x: hidden;
+  white-space: pre-wrap;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+  box-sizing: border-box;
+  max-width: 100%;
+}
+
+.st-sr-prompt-wb-card {
+  margin-top: 8px;
+  min-width: 0;
+}
+
+.st-sr-prompt-wb-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.st-sr-prompt-wb-summary .st-sr-badge.is-custom {
+  border-color: rgba(251, 191, 36, 0.55);
+  color: #fde68a;
+  background: rgba(245, 158, 11, 0.16);
+}
+
+.st-sr-prompt-wb-textarea {
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.st-sr-prompt-wb-vars {
+  margin: 6px 0 8px;
+}
+
+.st-sr-prompt-wb-var-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 4px;
+}
+
+.st-sr-prompt-wb-var-chip {
+  display: inline-block;
+  padding: 2px 7px;
+  border-radius: 6px;
+  font-size: 11px;
+  line-height: 1.35;
+  background: rgba(148, 163, 184, 0.14);
+  border: 1px solid rgba(148, 163, 184, 0.24);
+  word-break: break-word;
+}
+
+.st-sr-prompt-wb-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}

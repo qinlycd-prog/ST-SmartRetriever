@@ -844,6 +844,8 @@ export function createDefaultConfig() {
       questMaxSide: 6,
       archiveRecordEveryNTurns: 1,
       customSanitizeRegex: '',
+      customLiveStatePrompt: '',
+      customSummaryPrompt: '',
       enableFactionCards: false,
       knownSpaceBooks: {},
     },
@@ -1655,6 +1657,14 @@ export function migrateAndNormalizeConfig(raw) {
       customSanitizeRegex:
         typeof memRaw.customSanitizeRegex === 'string'
           ? memRaw.customSanitizeRegex.slice(0, 2000)
+          : '',
+      customLiveStatePrompt:
+        typeof memRaw.customLiveStatePrompt === 'string' && memRaw.customLiveStatePrompt.trim()
+          ? memRaw.customLiveStatePrompt.slice(0, 24000)
+          : '',
+      customSummaryPrompt:
+        typeof memRaw.customSummaryPrompt === 'string' && memRaw.customSummaryPrompt.trim()
+          ? memRaw.customSummaryPrompt.slice(0, 24000)
           : '',
       enableFactionCards: Boolean(memRaw.enableFactionCards),
       knownSpaceBooks: (() => {

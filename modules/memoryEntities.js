@@ -1237,25 +1237,30 @@ export function buildQuestProposal(rawQuest, ctxInfo) {
 }
 
 /**
- * 格式化势力局势卡固定 4 字段文本（v2.0 Batch 2 §2.4.2）
+ * 格式化势力局势卡固定 5 字段文本（v2.0.11 P2：管辖领域 / 核心人物 / 对主角立场 / 最新动向 / 关键事件）
  * @param {Record<string, any>} fields
  * @returns {string}
  */
 export function formatFactionCardContent(fields) {
-  const name = String(fields.name || '未命名势力').trim();
-  const domain = String(fields.domain || '').trim() || '未知';
-  const stance = String(fields.stance || '').trim() || '中立/待观察';
-  const recentMoves = String(fields.recentMoves || '').trim() || '暂无新动向';
-  return [
-    `势力名：${name}`,
-    `控制地盘/业务领域：${domain}`,
-    `对主角立场：${stance}`,
-    `最新动向：${recentMoves}`,
-  ].join('\n');
+  const domain = String(fields.domain || '').trim();
+  const coreFigures = String(fields.coreFigures || '').trim();
+  const stance = String(fields.stance || '').trim();
+  const recentMoves = String(fields.recentMoves || '').trim();
+  const keyEvents = String(fields.keyEvents || '').trim();
+  const lines = [];
+  if (domain) lines.push(`管辖领域：${domain}`);
+  if (coreFigures) lines.push(`核心人物：${coreFigures}`);
+  if (stance) lines.push(`对主角立场：${stance}`);
+  if (recentMoves) lines.push(`最新动向：${recentMoves}`);
+  if (keyEvents) lines.push(`关键事件：${keyEvents}`);
+  if (lines.length === 0) {
+    lines.push('管辖领域：未知', '对主角立场：中立/待观察', '最新动向：暂无新动向');
+  }
+  return lines.join('\n');
 }
 
 /**
- * 构建单个势力局势卡提案（含稳定 faction_<hash>、增量合并与 userEdited 写保护 v2.0 Batch 2 §2.4.2）
+ * 构建单个势力局势卡提案（含稳定 faction_<hash>、增量合并与 userEdited 写保护 v2.0.11 P2）
  * @param {Record<string, any>} rawFaction
  * @param {{
  *   existingEntities: ReadonlyArray<Record<string, any>>;
@@ -1290,16 +1295,31 @@ export function buildFactionProposal(rawFaction, ctxInfo) {
   const pick = (/** @type {any[]} */ ...vals) => {
     for (const v of vals) {
       if (typeof v === 'string' && v.trim()) return v.trim();
+      if (Array.isArray(v) && v.length > 0) {
+        const joined = v
+          .map((x) => String(x || '').trim())
+          .filter(Boolean)
+          .join('；');
+        if (joined) return joined;
+      }
     }
     return '';
   };
 
   const domain = pick(
     rawFaction.domain,
+    rawFaction.jurisdiction,
     rawFaction.territory,
     rawFaction.business,
     rawFaction.control_area,
     prevFields.domain,
+  );
+  const coreFigures = pick(
+    rawFaction.core_figures,
+    rawFaction.coreFigures,
+    rawFaction.leaders,
+    rawFaction.key_figures,
+    prevFields.coreFigures,
   );
   const stance = pick(
     rawFaction.stance,
@@ -1314,12 +1334,20 @@ export function buildFactionProposal(rawFaction, ctxInfo) {
     rawFaction.moves,
     prevFields.recentMoves,
   );
+  const keyEvents = pick(
+    rawFaction.key_events,
+    rawFaction.keyEvents,
+    rawFaction.events,
+    prevFields.keyEvents,
+  );
 
   const fields = {
     name: canonicalName,
     domain,
+    coreFigures,
     stance,
     recentMoves,
+    keyEvents,
   };
   const mergedContent = formatFactionCardContent(fields);
   const entityId = existing?.entityId || computeStableEntityId('faction', canonicalName);
