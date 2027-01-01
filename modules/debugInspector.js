@@ -168,12 +168,30 @@ export function recordMainInjectionSnapshot(sessionKey, payload) {
 }
 
 /**
- * 记录最近一次高频实时状态 / AR 辅助 AI 调用快照
+ * 归一化并脱敏多角色发包消息数组（v2.0.12 M1）
+ * @param {any} rawMessages
+ * @returns {Array<{ role: string; name: string; content: string }>}
+ */
+function normalizeInspectorMessages(rawMessages) {
+  if (!Array.isArray(rawMessages)) return [];
+  return rawMessages
+    .filter((m) => m && typeof m === 'object' && typeof m.content === 'string')
+    .map((m) => ({
+      role: String(m.role || 'user').toLowerCase(),
+      name: redactInspectorSecrets(m.name || ''),
+      content: redactInspectorSecrets(m.content || ''),
+    }));
+}
+
+/**
+ * 记录最近一次高频实时状态 / AR 辅助 AI 调用快照（含多段 messages 与 <thought> 思考要点）
  * @param {string} sessionKey
  * @param {{
  *   triggerSource?: string;
  *   systemPrompt?: string;
  *   userPayload?: string;
+ *   messages?: Array<{ role: string; name?: string; content: string }>;
+ *   thought?: string;
  *   rawResponse?: string;
  *   elapsedMs?: number;
  *   parseOk?: boolean;
@@ -185,16 +203,24 @@ export function recordMainInjectionSnapshot(sessionKey, payload) {
  */
 export function recordLiveStateCallSnapshot(sessionKey, payload) {
   ensureSessionBucket(sessionKey);
+  const messages = normalizeInspectorMessages(payload?.messages);
   const systemPrompt = redactInspectorSecrets(payload?.systemPrompt || '');
   const userPayload = redactInspectorSecrets(payload?.userPayload || '');
+  const thought = redactInspectorSecrets(payload?.thought || '');
   const rawResponse = redactInspectorSecrets(payload?.rawResponse || '');
-  const totalText = `${systemPrompt}\n${userPayload}\n${rawResponse}`;
+  const msgCombined =
+    messages.length > 0
+      ? messages.map((m) => `[${m.role.toUpperCase()}${m.name ? ` · ${m.name}` : ''}]\n${m.content}`).join('\n\n')
+      : `${systemPrompt}\n${userPayload}`;
+  const totalText = `${msgCombined}\n${rawResponse}`;
   currentBundle.liveStateCall = {
     sessionKey: activeSessionKey,
     timestamp: new Date().toISOString(),
     triggerSource: String(payload?.triggerSource || 'manual'),
     systemPrompt,
     userPayload,
+    messages,
+    thought,
     rawResponse,
     elapsedMs: Math.round(Number(payload?.elapsedMs) || 0),
     parseOk: Boolean(payload?.parseOk),
@@ -209,13 +235,15 @@ export function recordLiveStateCallSnapshot(sessionKey, payload) {
 }
 
 /**
- * 记录最近一次前尘提炼 / AM 辅助 AI 调用快照
+ * 记录最近一次前尘提炼 / AM 辅助 AI 调用快照（含多段 messages 与 <thought> 思考要点）
  * @param {string} sessionKey
  * @param {{
  *   triggerSource?: string;
  *   rangeLabel?: string;
  *   systemPrompt?: string;
  *   userPayload?: string;
+ *   messages?: Array<{ role: string; name?: string; content: string }>;
+ *   thought?: string;
  *   rawResponse?: string;
  *   elapsedMs?: number;
  *   parseOk?: boolean;
@@ -227,10 +255,16 @@ export function recordLiveStateCallSnapshot(sessionKey, payload) {
  */
 export function recordExtractionCallSnapshot(sessionKey, payload) {
   ensureSessionBucket(sessionKey);
+  const messages = normalizeInspectorMessages(payload?.messages);
   const systemPrompt = redactInspectorSecrets(payload?.systemPrompt || '');
   const userPayload = redactInspectorSecrets(payload?.userPayload || '');
+  const thought = redactInspectorSecrets(payload?.thought || '');
   const rawResponse = redactInspectorSecrets(payload?.rawResponse || '');
-  const totalText = `${systemPrompt}\n${userPayload}\n${rawResponse}`;
+  const msgCombined =
+    messages.length > 0
+      ? messages.map((m) => `[${m.role.toUpperCase()}${m.name ? ` · ${m.name}` : ''}]\n${m.content}`).join('\n\n')
+      : `${systemPrompt}\n${userPayload}`;
+  const totalText = `${msgCombined}\n${rawResponse}`;
   currentBundle.extractionCall = {
     sessionKey: activeSessionKey,
     timestamp: new Date().toISOString(),
@@ -238,6 +272,8 @@ export function recordExtractionCallSnapshot(sessionKey, payload) {
     rangeLabel: String(payload?.rangeLabel || ''),
     systemPrompt,
     userPayload,
+    messages,
+    thought,
     rawResponse,
     elapsedMs: Math.round(Number(payload?.elapsedMs) || 0),
     parseOk: Boolean(payload?.parseOk),

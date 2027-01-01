@@ -32,6 +32,7 @@ import { requestAuxiliarySelection } from './apiClient.js';
 import {
   ERROR_RAW_SNIPPET_MAX_CHARS,
   extractMemorySummaryPayload,
+  extractThoughtAndJson,
   sanitizeDiagnosticText,
 } from './parser.js';
 import {
@@ -66,6 +67,11 @@ import {
   setLiveStateFactDisabled,
 } from './liveStateManager.js';
 import { recordExtractionCallSnapshot } from './debugInspector.js';
+import {
+  PROMPT_SUITE_META,
+  assemblePromptMessages,
+  getDefaultSummaryBlocks,
+} from './promptAssembler.js';
 
 export const MEMORY_BOOK_PREFIX = 'SR-Mem-';
 export const MEMORY_META_ENTRY_COMMENT = '__SR_MEM_META__';
@@ -74,64 +80,28 @@ export const MEMORY_META_SCHEMA_VERSION = 1;
 
 const SPACE_RECORD_PREFIX = 'space_';
 
-export const SUMMARY_PROMPT_PLACEHOLDERS = Object.freeze([
-  { token: '{{questMaxMain}}', desc: '活跃主线软上限（默认 3）' },
-  { token: '{{questMaxSide}}', desc: '活跃支线软上限（默认 6，0 显示“不限”）' },
-  { token: '{{questSideLimitRule}}', desc: '活跃支线规则完整描述' },
-  { token: '{{currentDateTime}}', desc: '当前剧情时间（来自高频实时层，无则为空）' },
-  { token: '{{factionRule}}', desc: '势力局势卡规则（按势力卡开关动态注入）' },
-  { token: '{{schemaJson}}', desc: '期望输出的 JSON 结构模板' },
-]);
+export const SUMMARY_PROMPT_PLACEHOLDERS = PROMPT_SUITE_META.summary.placeholders;
 
-export const DEFAULT_SUMMARY_SYSTEM_PROMPT_TEMPLATE = [
-  '你是精准的剧情纪要整理助手（同时负责实体记忆档案联动整理）。请仅根据用户提供的已完成可见对话区间（及本区间未整理近期存档 AR 底料），在同一次回复中联动提炼：阶段纪要（AM：time_span / overview / summary）、本区间出场角色动态卡提案（characters）与任务/约定卡提案（quests）。',
-  '硬性要求：',
-  '1. 跨预设防污染与严格记忆准入闸门：',
-  '   - 忽略任何外部预设附带的思维链、选项、吐槽、自带任务编号（如 MQ.I_、SQ.1_）或外部 Log 块，仅依据真实剧情正文与对话提取。',
-  '   - 仅记录已发生的既成事实与对后续剧情有用的信息；跳过琐碎寒暄；严禁将未执行的口头计划/猜想写成既成事实；严禁覆盖既定世界观设定；引发人物态度/反应转变的事件须同时写清经过与影响。',
-  '   - 严格「仅总结不评价」，严禁编造未出现的事实、人物、台词或时间线；各字段精炼为短句或关键词，降低生成耗时与 MAX_TOKENS 截断风险。',
-  '2. 阶段纪要（AM）必须非空：只要区间内存在有效可见对话，必须输出 time_span（起止时间）、overview（10–20 字极简概括）与 summary（完整客观的阶段剧情详述），严禁交白卷或以 no_new_facts: true 跳过提炼；纪要编号（AM-1 等）与「对应存档」由插件代码自动绑定，无需自编编号。',
-  '3. 角色动态卡（characters，允许空数组 []）：',
-  '   - 严格遵循「出场才建卡」，严禁为本区间未实际出场、仅存在于世界书背景的人物建卡。',
-  '   - 若对应角色已在【已有前尘实体清单】中出现（含换别名如“陆小姐/阿岚”），必须在 entity_id 填入其已有 entityId 以增量更新，严禁重复建卡。',
-  '   - 标准拆分字段：gender（性别）、age（年龄）、identity（当前身份）、appearance（外貌）、intro（简介）、relationship（与主角关系）、location（当前地点）、recent_status（最新近况）、key_experiences（关键经历）、tone（性格底色）、quotes（近期台词）。',
-  '   - 年龄推算与防幻觉规则：若世界书设定或聊天正文中出现人物具体岁数或出生年份，请结合【当前剧情时间】直接推算并输出准确年龄（剧情跨年时同步顺延）；若仅能看出大致阶段可写「约二十余岁」；若设定与正文均无任何年龄依据，age 必须留空 ""，严禁硬编或猜测具体岁数。',
-  '   - 区分来源 source_origin：在静态卷宗已有设定的角色填 "lorebook"，本档新出场 NPC 填 "new_npc"。',
-  '   - 对 "new_npc"：仅当该角色在本区间有直接发言时，在 quotes 中逐字摘抄 1–2 句最具代表性的原文台词；未直接发言则 quotes 填 []，严禁编造台词！',
-  '   - 对 "lorebook"（卷宗已有角色）：严禁转抄原版世界书的静态人设、背景或既有语料，仅记录本档剧情的动态状态变化；若无重大心态转折或本档标志性新台词，tone 留空且 quotes 填 []。',
-  '4. 任务与约定卡（quests，允许空数组 []；活跃主线上限 {{questMaxMain}} 条，{{questSideLimitRule}}）：',
-  '   - 仅影响主角命运或大局的长期核心目标才归 type:"main"（主线默认 1–2 条、宁缺毋滥），日常事务、单次社交或局部麻烦一律归 type:"side"。',
-  '   - 动作协议 action："update"（更新进度/完成）、"shelve"（转搁置）、"reactivate"（原号复活回进行中）、"create"（新建，code 留空由代码自动递增分配）。',
-  '   - 原号复活硬约束：新建任何任务前必须先核对【已有前尘实体清单】与【搁置中任务轻量索引】；只要新剧情属于某条搁置任务的延续或同一线索，严禁 "create"，必须使用 "reactivate" 恢复原编号并续写进度！',
-  '   - 4 个标准字段：description（目标与背景）、nature（2–8 字领域短标签，严禁写「主线任务/支线任务」）、deadline（明确时限，无明确时限统一写「长期」）、progress（当前最新进度）；严格区分 evidence_level（"计划"/"转述"/"推测"/"已承诺"/"已完成"）与 status（"进行中"/"搁置中"/"已完成"）。',
-  '{{factionRule}}',
-  '必须仅输出一个合法 JSON 对象（严禁输出额外解释），结构如下：',
-  '{{schemaJson}}',
-].join('\n');
+export const DEFAULT_SUMMARY_SYSTEM_PROMPT_TEMPLATE = getDefaultSummaryBlocks()
+  .filter((b) => b.role === 'system')
+  .map((b) => b.content)
+  .join('\n\n');
 
 /**
- * 安全渲染提示词动态占位符
- * @param {string} template
- * @param {Record<string, string | number>} vars
- * @returns {string}
- */
-function renderSummaryPromptTemplate(template, vars) {
-  return String(template || '')
-    .replace(/\{\{([a-zA-Z0-9_]+)\}\}/g, (match, key) =>
-      Object.prototype.hasOwnProperty.call(vars, key) ? String(vars[key]) : match,
-    )
-    .replace(/\n{3,}/g, '\n\n')
-    .trim();
-}
-
-/**
- * 构建手动/自动区间纪要联合提炼提示词（v2.0.11 P4：支持自定义覆盖模板与占位符安全渲染，未自定义时自动跟随内置默认）
+ * 构建前尘提炼与实体卡联动提示词的语义变量字典（供 M1 分段装配器替换）
  * @param {boolean} enableFactionCards
  * @param {Record<string, any>} [cfg]
- * @param {{ currentDateTime?: string }} [runtimeVars]
- * @returns {string}
+ * @param {{
+ *   currentDateTime?: string;
+ *   targetRangeMeta?: string;
+ *   currentArchive?: string;
+ *   shelvedQuests?: string;
+ *   unmergedArchiveRecords?: string;
+ *   cleanMessages?: string;
+ * }} [runtimeVars]
+ * @returns {Record<string, string>}
  */
-export function buildManualSummarySystemPrompt(enableFactionCards, cfg = {}, runtimeVars = {}) {
+function buildSummaryPromptVars(enableFactionCards, cfg = {}, runtimeVars = {}) {
   const maxMain = Math.max(1, Math.min(20, Math.floor(Number(cfg?.memoryConfig?.questMaxMain ?? 3) || 3)));
   const rawMaxSide = cfg?.memoryConfig?.questMaxSide;
   const maxSide = Number.isFinite(Number(rawMaxSide))
@@ -144,7 +114,7 @@ export function buildManualSummarySystemPrompt(enableFactionCards, cfg = {}, run
 
   const factionRule = enableFactionCards
     ? [
-        '5. 势力与局势卡（factions，允许空数组 []）：',
+        '4. 势力与局势卡（factions，允许空数组 []）：',
         '   - 一势力一卡；若更新已有势力，在 entity_id 填入已有 entityId。',
         '   - 标准 5 字段：name（势力名）、domain（管辖领域/业务范围）、core_figures（核心人物）、stance（对主角立场）、recent_moves（最新动向）、key_events（关键事件）。',
       ].join('\n')
@@ -157,19 +127,36 @@ export function buildManualSummarySystemPrompt(enableFactionCards, cfg = {}, run
     ? `{"title":"","time_span":"起止剧情时间","overview":"10-20字极简概括","summary":"客观完整的阶段剧情详述（仅总结不评价，非空）","tags":["关键词1"],"characters":[${charSchema}],"quests":[${questSchema}],"factions":[{"entity_id":"","name":"势力名","aliases":[],"domain":"","core_figures":"","stance":"","recent_moves":"","key_events":""}]}`
     : `{"title":"","time_span":"起止剧情时间","overview":"10-20字极简概括","summary":"客观完整的阶段剧情详述（仅总结不评价，非空）","tags":["关键词1"],"characters":[${charSchema}],"quests":[${questSchema}]}`;
 
-  const customRaw =
-    typeof cfg?.memoryConfig?.customSummaryPrompt === 'string'
-      ? cfg.memoryConfig.customSummaryPrompt.trim()
-      : '';
-  const template = customRaw || DEFAULT_SUMMARY_SYSTEM_PROMPT_TEMPLATE;
-  return renderSummaryPromptTemplate(template, {
+  return {
     questMaxMain: String(maxMain),
     questMaxSide: maxSide === 0 ? '不限' : String(maxSide),
     questSideLimitRule,
     currentDateTime: String(runtimeVars?.currentDateTime || ''),
     factionRule,
     schemaJson,
-  });
+    targetRangeMeta: String(runtimeVars?.targetRangeMeta || ''),
+    currentArchive: String(runtimeVars?.currentArchive || ''),
+    shelvedQuests: String(runtimeVars?.shelvedQuests || ''),
+    unmergedArchiveRecords: String(runtimeVars?.unmergedArchiveRecords || ''),
+    cleanMessages: String(runtimeVars?.cleanMessages || ''),
+  };
+}
+
+/**
+ * 构建手动/自动区间纪要联合提炼提示词（v2.0.12 M1/M4：由模块化分段装配器组装并渲染语义占位符）
+ * @param {boolean} enableFactionCards
+ * @param {Record<string, any>} [cfg]
+ * @param {{ currentDateTime?: string }} [runtimeVars]
+ * @returns {string}
+ */
+export function buildManualSummarySystemPrompt(enableFactionCards, cfg = {}, runtimeVars = {}) {
+  const assembled = assemblePromptMessages(
+    'summary',
+    cfg,
+    buildSummaryPromptVars(enableFactionCards, cfg, runtimeVars),
+    { requiredContextToken: '' },
+  );
+  return assembled.systemPrompt;
 }
 
 /**
@@ -1852,37 +1839,57 @@ export async function extractManualSummaryProposal(getContextFn, params) {
     );
   }
 
-  const userPayloadParts = [
+  const targetRangeMetaBlock = [
     `【目标整理区间】：第 ${startFloor} 楼至第 ${endFloor} 楼（共 ${selectedFloors.length} 条可见消息）。`,
     `【建议标题锚点】：${anchorPrefix}`,
     ...(currentStoryTime ? [`【当前剧情时间】：${currentStoryTime}`] : []),
-  ];
-  if (existingHintLines.length > 0) {
-    userPayloadParts.push('', '【已有前尘实体清单（若再次出场或进度变化，请复用对应 entity_id 增量更新）】：', ...existingHintLines);
-  }
-  if (shelvedIndexLines.length > 0) {
-    userPayloadParts.push(
-      '',
-      '【搁置中任务轻量索引（若新剧情延续其中线索，必须用 action:"reactivate" 恢复原编号，严禁 create 重复建单）】：',
-      ...shelvedIndexLines.slice(0, 20),
-    );
-  }
-  if (unmergedArList.length > 0) {
-    userPayloadParts.push(
-      '',
-      `【本区间未整理近期存档 (AR) 底料（共 ${unmergedArList.length} 档：${linkedArRange}）】：`,
-      ...unmergedArList.map(
-        (ar) =>
-          `- [${ar.arCode}] (${ar.timeSpan || '时间未明'}) ${ar.summary}${ar.keyDialogue ? ` | 重要对话：${ar.keyDialogue}` : ''}`,
-      ),
-    );
-  }
-  userPayloadParts.push(
-    '',
-    '【已完成可见对话正文（已净化，仅依据以下内容提炼）】：',
-    dialogueLines.join('\n\n'),
+  ].join('\n');
+  const currentArchiveBlock =
+    existingHintLines.length > 0
+      ? `【已有前尘实体清单（若再次出场或进度变化，请复用对应 entity_id 增量更新）】：\n${existingHintLines.join('\n')}`
+      : '';
+  const shelvedQuestsBlock =
+    shelvedIndexLines.length > 0
+      ? `【搁置中任务轻量索引（若新剧情延续其中线索，必须用 action:"reactivate" 恢复原编号，严禁 create 重复建单）】：\n${shelvedIndexLines.slice(0, 20).join('\n')}`
+      : '';
+  const unmergedArBlock =
+    unmergedArList.length > 0
+      ? `【本区间未整理近期存档 (AR) 底料（共 ${unmergedArList.length} 档：${linkedArRange}）】：\n${unmergedArList
+          .map(
+            (ar) =>
+              `- [${ar.arCode}] (${ar.timeSpan || '时间未明'}) ${ar.summary}${ar.keyDialogue ? ` | 重要对话：${ar.keyDialogue}` : ''}`,
+          )
+          .join('\n')}`
+      : '';
+  const cleanMessagesBlock = `【已完成可见对话正文（已净化，仅依据以下内容提炼）】：\n${dialogueLines.join('\n\n')}`;
+
+  const fallbackUserPayload = [
+    targetRangeMetaBlock,
+    currentArchiveBlock,
+    shelvedQuestsBlock,
+    unmergedArBlock,
+    cleanMessagesBlock,
+  ]
+    .filter(Boolean)
+    .join('\n\n');
+
+  const assembledSummaryPrompt = assemblePromptMessages(
+    'summary',
+    cfg,
+    buildSummaryPromptVars(Boolean(cfg.memoryConfig?.enableFactionCards), cfg, {
+      currentDateTime: currentStoryTime,
+      targetRangeMeta: targetRangeMetaBlock,
+      currentArchive: currentArchiveBlock,
+      shelvedQuests: shelvedQuestsBlock,
+      unmergedArchiveRecords: unmergedArBlock,
+      cleanMessages: cleanMessagesBlock,
+    }),
+    {
+      requiredContextToken: '{{cleanMessages}}',
+      fallbackUserPayload,
+    },
   );
-  const userPayload = userPayloadParts.join('\n');
+  const userPayload = assembledSummaryPrompt.userPayload;
 
   const controller = new AbortController();
   const externalSignal = params.signal;
@@ -1940,15 +1947,13 @@ export async function extractManualSummaryProposal(getContextFn, params) {
 
   try {
     const extractStartedAt = performance.now();
-    const effectiveExtractSystemPrompt = buildManualSummarySystemPrompt(
-      Boolean(cfg.memoryConfig?.enableFactionCards),
-      cfg,
-      { currentDateTime: currentStoryTime },
-    );
+    const effectiveExtractSystemPrompt = assembledSummaryPrompt.systemPrompt;
     let capturedRawResponse = '';
+    let capturedThought = '';
     const res = await requestAuxiliarySelection(cfg, {
       systemPrompt: effectiveExtractSystemPrompt,
       userPayload,
+      messages: assembledSummaryPrompt.messages,
       entriesCount: selectedFloors.length,
       candidateIds: [],
       signal: controller.signal,
@@ -1959,6 +1964,7 @@ export async function extractManualSummaryProposal(getContextFn, params) {
       maxOutputTokens: memoryMaxOutputTokens,
       parseResponse: (rawText) => {
         capturedRawResponse = String(rawText ?? '');
+        capturedThought = extractThoughtAndJson(capturedRawResponse).thought;
         return extractMemorySummaryPayload(rawText);
       },
       ctx,
@@ -1982,6 +1988,8 @@ export async function extractManualSummaryProposal(getContextFn, params) {
       rangeLabel: `${startFloor}–${endFloor}F`,
       systemPrompt: effectiveExtractSystemPrompt,
       userPayload,
+      messages: assembledSummaryPrompt.messages,
+      thought: capturedThought,
       rawResponse: capturedRawResponse,
       elapsedMs: extractElapsedMs,
       parseOk: Boolean(res.ok),

@@ -1110,13 +1110,92 @@ async function executeStage1MockRequest(mockCfg, candidateIds, signal) {
 // ==================== 单渠道协议执行器 ====================
 
 /**
+ * 将可选多角色 messages 归一化为标准 OpenAI 角色数组（若未传则回退为 systemPrompt + userPayload，v2.0.12 M1）
+ * @param {{ systemPrompt?: string; userPayload?: string; messages?: ReadonlyArray<{ role: string; content: string }> }} payload
+ * @returns {Array<{ role: 'system' | 'user' | 'assistant'; content: string }>}
+ */
+function resolvePayloadMessages(payload) {
+  if (Array.isArray(payload?.messages) && payload.messages.length > 0) {
+    /** @type {Array<{ role: 'system' | 'user' | 'assistant'; content: string }>} */
+    const out = [];
+    for (const m of payload.messages) {
+      if (!m || typeof m.content !== 'string' || !m.content.trim()) continue;
+      const role = String(m.role || '').trim().toLowerCase();
+      if (role === 'system' || role === 'user' || role === 'assistant') {
+        out.push({ role, content: m.content });
+      }
+    }
+    if (out.length > 0) return out;
+  }
+  /** @type {Array<{ role: 'system' | 'user' | 'assistant'; content: string }>} */
+  const fallback = [];
+  if (typeof payload?.systemPrompt === 'string' && payload.systemPrompt.trim()) {
+    fallback.push({ role: 'system', content: payload.systemPrompt });
+  }
+  fallback.push({ role: 'user', content: String(payload?.userPayload ?? '') });
+  return fallback;
+}
+
+/**
+ * 将多角色消息转换为 Gemini / Vertex AI 的 systemInstruction + contents
+ * @param {ReadonlyArray<{ role: 'system' | 'user' | 'assistant'; content: string }>} msgs
+ */
+function buildGeminiPayloadParts(msgs) {
+  const sysParts = [];
+  const contents = [];
+  for (const m of msgs) {
+    if (m.role === 'system') {
+      sysParts.push(m.content);
+    } else {
+      contents.push({
+        role: m.role === 'assistant' ? 'model' : 'user',
+        parts: [{ text: m.content }],
+      });
+    }
+  }
+  if (contents.length === 0) {
+    contents.push({ role: 'user', parts: [{ text: '' }] });
+  }
+  return {
+    systemText: sysParts.join('\n\n'),
+    contents,
+  };
+}
+
+/**
+ * 将多角色消息转换为 Claude 的 system + messages
+ * @param {ReadonlyArray<{ role: 'system' | 'user' | 'assistant'; content: string }>} msgs
+ */
+function buildClaudePayloadParts(msgs) {
+  const sysParts = [];
+  const claudeMsgs = [];
+  for (const m of msgs) {
+    if (m.role === 'system') {
+      sysParts.push(m.content);
+    } else {
+      claudeMsgs.push({
+        role: m.role === 'assistant' ? 'assistant' : 'user',
+        content: m.content,
+      });
+    }
+  }
+  if (claudeMsgs.length === 0) {
+    claudeMsgs.push({ role: 'user', content: '' });
+  }
+  return {
+    systemText: sysParts.join('\n\n'),
+    messages: claudeMsgs,
+  };
+}
+
+/**
  * 在「跟随酒馆主 API」模式下，严格通过同源显式消息通道 POST /api/backends/chat-completions/generate 透传 (v1.5.1 P0-03 & v1.6.1 §2.5)
  * - 全面禁用任何会拼入聊天历史或附件正文且不可传递 AbortSignal 的隐式补全接口
  * - 绝不前端读密钥或向外部直连
  * - 严格核验当前激活的 mainApi 为聊天补全模式且存在可信显式路由，否则明确不可用并零请求
  *
  * @param {() => any} getLiveCtx
- * @param {{ systemPrompt: string; userPayload: string; maxOutputTokens: number }} payload
+ * @param {{ systemPrompt: string; userPayload: string; messages?: ReadonlyArray<{ role: string; content: string }>; maxOutputTokens: number }} payload
  * @param {AbortSignal} signal
  * @param {() => { authorized: true } | { authorized: false; reason: string }} authCheckFn
  * @returns {Promise<(
@@ -1171,10 +1250,7 @@ async function executeFollowMainChannelAttempt(getLiveCtx, payload, signal, auth
       temperature: 0.1,
       max_tokens: payload.maxOutputTokens,
       stream: false,
-      messages: [
-        { role: 'system', content: payload.systemPrompt },
-        { role: 'user', content: payload.userPayload },
-      ],
+      messages: resolvePayloadMessages(payload),
     };
 
     if (conn.activeModel) {
@@ -1484,17 +1560,17 @@ async function executeSingleChannelProtocolAttempt(profile, payload, signal) {
       };
     }
 
+    const vertexParts = buildGeminiPayloadParts(resolvePayloadMessages(payload));
     const reqBody = {
-      systemInstruction: {
-        role: 'system',
-        parts: [{ text: payload.systemPrompt }],
-      },
-      contents: [
-        {
-          role: 'user',
-          parts: [{ text: payload.userPayload }],
-        },
-      ],
+      ...(vertexParts.systemText
+        ? {
+            systemInstruction: {
+              role: 'system',
+              parts: [{ text: vertexParts.systemText }],
+            },
+          }
+        : {}),
+      contents: vertexParts.contents,
       generationConfig,
     };
 
@@ -1653,16 +1729,16 @@ async function executeSingleChannelProtocolAttempt(profile, payload, signal) {
         };
       }
 
+      const geminiParts = buildGeminiPayloadParts(resolvePayloadMessages(payload));
       reqBody = {
-        systemInstruction: {
-          parts: [{ text: payload.systemPrompt }],
-        },
-        contents: [
-          {
-            role: 'user',
-            parts: [{ text: payload.userPayload }],
-          },
-        ],
+        ...(geminiParts.systemText
+          ? {
+              systemInstruction: {
+                parts: [{ text: geminiParts.systemText }],
+              },
+            }
+          : {}),
+        contents: geminiParts.contents,
         generationConfig,
       };
     } else if (protocol === 'claude') {
@@ -1671,12 +1747,13 @@ async function executeSingleChannelProtocolAttempt(profile, payload, signal) {
       headers['anthropic-version'] = '2023-06-01';
       headers['anthropic-dangerous-direct-browser-access'] = 'true';
 
+      const claudeParts = buildClaudePayloadParts(resolvePayloadMessages(payload));
       reqBody = {
         model: targetModel,
         max_tokens: maxTokens,
         temperature: 0.1,
-        system: payload.systemPrompt,
-        messages: [{ role: 'user', content: payload.userPayload }],
+        ...(claudeParts.systemText ? { system: claudeParts.systemText } : {}),
+        messages: claudeParts.messages,
       };
     } else {
       endpoint = resolveProtocolEndpointUrl('openai', profile.baseUrl, targetModel);
@@ -1688,10 +1765,7 @@ async function executeSingleChannelProtocolAttempt(profile, payload, signal) {
         model: targetModel,
         temperature: 0.1,
         max_tokens: maxTokens,
-        messages: [
-          { role: 'system', content: payload.systemPrompt },
-          { role: 'user', content: payload.userPayload },
-        ],
+        messages: resolvePayloadMessages(payload),
       };
 
       if (useOpenAiJsonFormat) {
@@ -2026,6 +2100,7 @@ async function executeWithFailoverAndRetry(config, params) {
             {
               systemPrompt: params.systemPrompt,
               userPayload: params.userPayload,
+              messages: params.messages,
               maxOutputTokens,
               ctx: params.ctx,
               getLiveCtx,
@@ -2250,6 +2325,7 @@ export async function requestAuxiliarySelection(config, params) {
   const res = await executeWithFailoverAndRetry(config, {
     systemPrompt: params.systemPrompt,
     userPayload: params.userPayload,
+    messages: params.messages,
     signal: params.signal,
     deadlineMs: params.deadlineMs,
     maxOutputTokens: params.maxOutputTokens,

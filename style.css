@@ -3537,3 +3537,157 @@
   align-items: center;
   gap: 8px;
 }
+
+/* ==================== v2.0.12 M2 模块化分段提示词编辑器 ==================== */
+.st-sr-pwb-tab.is-active {
+  border-color: var(--SmartThemeQuoteColor, #92d7ca);
+  background: rgba(146, 215, 202, 0.16);
+  font-weight: 600;
+}
+
+.st-sr-chip-accent {
+  border-color: rgba(146, 215, 202, 0.6) !important;
+  color: #a7f3d0 !important;
+  background: rgba(16, 185, 129, 0.16) !important;
+}
+
+.st-sr-pwb-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 8px 0;
+  min-width: 0;
+}
+
+.st-sr-pwb-import-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 8px 0;
+  padding: 10px;
+  border-radius: 8px;
+  border: 1px solid var(--SmartThemeBorderColor, rgba(148, 163, 184, 0.28));
+  background: rgba(0, 0, 0, 0.22);
+  min-width: 0;
+  box-sizing: border-box;
+}
+
+.st-sr-pwb-import-box[hidden] {
+  display: none !important;
+}
+
+.st-sr-pwb-file-input {
+  max-width: 100%;
+  font-size: 12px;
+}
+
+.st-sr-pwb-var-btn {
+  cursor: pointer;
+  color: inherit;
+  text-align: left;
+}
+
+.st-sr-pwb-var-btn:hover {
+  border-color: var(--SmartThemeQuoteColor, #92d7ca);
+}
+
+.st-sr-pwb-blocks-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 8px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.st-sr-pwb-block-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  border-radius: 10px;
+  border: 1px solid var(--SmartThemeBorderColor, rgba(148, 163, 184, 0.28));
+  background: rgba(255, 255, 255, 0.03);
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+
+.st-sr-pwb-block-card.is-disabled {
+  opacity: 0.62;
+}
+
+.st-sr-pwb-block-card.is-contract {
+  border-style: dashed;
+}
+
+.st-sr-pwb-block-head {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.st-sr-pwb-block-title-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.st-sr-pwb-seq {
+  flex: 0 0 auto;
+  font-size: 12px;
+  font-weight: 700;
+  opacity: 0.85;
+}
+
+.st-sr-pwb-name-input {
+  flex: 1 1 120px;
+  min-width: 0;
+  max-width: 100%;
+  margin: 0 !important;
+  font-size: 0.86em;
+  box-sizing: border-box;
+}
+
+.st-sr-pwb-contract-badge {
+  flex: 0 0 auto;
+  font-size: 11px;
+  opacity: 0.85;
+}
+
+.st-sr-pwb-block-ctrls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.st-sr-pwb-role-select {
+  width: auto !important;
+  min-width: 92px;
+  max-width: 120px;
+  margin: 0 !important;
+  padding: 2px 6px !important;
+  font-size: 12px;
+}
+
+.st-sr-pwb-enable-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+  margin: 0 2px;
+  cursor: pointer;
+}
+
+.st-sr-pwb-contract-details {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.st-sr-pwb-content-input {
+  margin-top: 4px;
+}

@@ -1,7 +1,7 @@
 <div id="st_smart_retriever_settings" class="st-sr-root">
   <div class="inline-drawer">
     <div class="inline-drawer-toggle inline-drawer-header">
-          <b>ST-SmartRetriever 智能设定检索 (v2.0.11)</b>
+          <b>ST-SmartRetriever 智能设定检索 (v2.0.12)</b>
       <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
     </div>
 
@@ -11,7 +11,7 @@
         <div class="st-sr-entry-head">
           <div class="st-sr-entry-brand">
             <span class="st-sr-entry-title">ST-SmartRetriever</span>
-          <span id="st_sr_drawer_version_badge" class="st-sr-badge st-sr-badge-accent">v2.0.11</span>
+          <span id="st_sr_drawer_version_badge" class="st-sr-badge st-sr-badge-accent">v2.0.12</span>
           </div>
           <label class="checkbox_label st-sr-entry-switch" for="st_sr_enabled" title="启用/暂停 ST-SmartRetriever 生成前检索">
             <input id="st_sr_enabled" type="checkbox" />
@@ -78,7 +78,7 @@
           </svg>
         </button>
         <span class="st-sr-ws-brand-title">ST-SmartRetriever</span>
-        <span id="st_sr_ws_version_badge" class="st-sr-badge st-sr-badge-accent">v2.0.11</span>
+        <span id="st_sr_ws_version_badge" class="st-sr-badge st-sr-badge-accent">v2.0.12</span>
       </div>
 
       <div class="st-sr-ws-topbar-right">
@@ -1447,65 +1447,44 @@
             </div>
           </section>
 
-          <!-- v2.0.11 P4：辅助 AI 提示词打磨台（默认折叠 · 未覆盖时自动跟随内置升级） -->
+          <!-- v2.0.12 M2：辅助 AI 模块化分段提示词打磨台（多角色装配 · 排序开关 · JSON 导入导出） -->
           <section id="st_sr_prompt_wb_section" class="st-sr-section st-sr-prompt-wb-section" aria-label="辅助 AI 提示词打磨台">
-            <div class="st-sr-section-title">辅助 AI 提示词打磨台</div>
-            <div class="st-sr-hint">
-              查看或覆盖插件实际发给辅助模型的系统提示词。未点「保存」或点「恢复默认」后，将自动跟随插件后续版本内置默认提示词升级。
+            <div class="st-sr-label-bar">
+              <div class="st-sr-section-title">辅助 AI 提示词打磨台（模块化分段）</div>
+              <span id="st_sr_prompt_wb_status_badge" class="st-sr-badge">默认</span>
+            </div>
+            <div id="st_sr_prompt_wb_suite_desc" class="st-sr-hint">
+              按 SYSTEM / USER / ASSISTANT 自由分段编排辅助提示词；未点「保存自定义」或点「恢复默认」后自动跟随版本默认升级。
             </div>
 
-            <!-- 1. 高频实时状态 & AR 存档提示词 -->
-            <details id="st_sr_prompt_wb_live_details" class="st-sr-paste-details st-sr-prompt-wb-card">
-              <summary class="st-sr-paste-summary st-sr-prompt-wb-summary">
-                <span>高频实时状态 &amp; AR 存档提示词</span>
-                <span id="st_sr_prompt_wb_live_badge" class="st-sr-badge">默认</span>
-              </summary>
-              <div class="st-sr-paste-body">
-                <textarea id="st_sr_prompt_wb_live_input" class="text_pole st-sr-textarea st-sr-prompt-wb-textarea" rows="8"></textarea>
-                <div id="st_sr_prompt_wb_live_vars" class="st-sr-prompt-wb-vars"></div>
-                <div class="st-sr-prompt-wb-actions">
-                  <button id="st_sr_prompt_wb_live_save" type="button" class="menu_button st-sr-chip">保存自定义</button>
-                  <button id="st_sr_prompt_wb_live_reset" type="button" class="menu_button st-sr-chip">恢复默认</button>
-                  <span id="st_sr_prompt_wb_live_feedback" class="st-sr-hint" aria-live="polite"></span>
-                </div>
-              </div>
-            </details>
+            <div id="st_sr_prompt_wb_tabs" class="st-sr-seg-bar st-sr-inspector-tabs" role="tablist" aria-label="提示词套组切换">
+              <button id="st_sr_prompt_wb_tab_live" type="button" class="menu_button st-sr-chip st-sr-pwb-tab is-active" role="tab" aria-selected="true" data-pwb-suite="liveState">高频实时 &amp; AR</button>
+              <button id="st_sr_prompt_wb_tab_summary" type="button" class="menu_button st-sr-chip st-sr-pwb-tab" role="tab" aria-selected="false" data-pwb-suite="summary">前尘提炼 &amp; AM</button>
+              <button id="st_sr_prompt_wb_tab_retrieval" type="button" class="menu_button st-sr-chip st-sr-pwb-tab" role="tab" aria-selected="false" data-pwb-suite="retrieval">动态检索</button>
+            </div>
 
-            <!-- 2. 前尘提炼 & AM / 实体卡提示词 -->
-            <details id="st_sr_prompt_wb_summary_details" class="st-sr-paste-details st-sr-prompt-wb-card">
-              <summary class="st-sr-paste-summary st-sr-prompt-wb-summary">
-                <span>前尘提炼 &amp; AM / 实体卡提示词</span>
-                <span id="st_sr_prompt_wb_summary_badge" class="st-sr-badge">默认</span>
-              </summary>
-              <div class="st-sr-paste-body">
-                <textarea id="st_sr_prompt_wb_summary_input" class="text_pole st-sr-textarea st-sr-prompt-wb-textarea" rows="10"></textarea>
-                <div id="st_sr_prompt_wb_summary_vars" class="st-sr-prompt-wb-vars"></div>
-                <div class="st-sr-prompt-wb-actions">
-                  <button id="st_sr_prompt_wb_summary_save" type="button" class="menu_button st-sr-chip">保存自定义</button>
-                  <button id="st_sr_prompt_wb_summary_reset" type="button" class="menu_button st-sr-chip">恢复默认</button>
-                  <span id="st_sr_prompt_wb_summary_feedback" class="st-sr-hint" aria-live="polite"></span>
-                </div>
-              </div>
-            </details>
+            <div class="st-sr-pwb-toolbar">
+              <button id="st_sr_prompt_wb_add_btn" type="button" class="menu_button st-sr-chip">+ 新增段落</button>
+              <button id="st_sr_prompt_wb_import_btn" type="button" class="menu_button st-sr-chip">导入 JSON</button>
+              <button id="st_sr_prompt_wb_export_btn" type="button" class="menu_button st-sr-chip">导出 JSON</button>
+              <button id="st_sr_prompt_wb_copy_json_btn" type="button" class="menu_button st-sr-chip">复制 JSON</button>
+              <button id="st_sr_prompt_wb_save_btn" type="button" class="menu_button st-sr-chip st-sr-chip-accent">保存自定义</button>
+              <button id="st_sr_prompt_wb_reset_btn" type="button" class="menu_button st-sr-chip">恢复默认</button>
+            </div>
 
-            <!-- 3. 动态检索选条提示词（同步 retrieval.systemPrompt） -->
-            <details id="st_sr_prompt_wb_retrieval_details" class="st-sr-paste-details st-sr-prompt-wb-card">
-              <summary class="st-sr-paste-summary st-sr-prompt-wb-summary">
-                <span>动态检索选条提示词（全量/目录检索）</span>
-                <span id="st_sr_prompt_wb_retrieval_badge" class="st-sr-badge">默认</span>
-              </summary>
-              <div class="st-sr-paste-body">
-                <textarea id="st_sr_prompt_wb_retrieval_input" class="text_pole st-sr-textarea st-sr-prompt-wb-textarea" rows="6"></textarea>
-                <div class="st-sr-prompt-wb-vars">
-                  <span class="st-sr-hint">说明：用于主发送前从外挂世界书/文档/前尘候选中挑选相关条目的 JSON 约束提示词（无动态占位符，与「检索与预算」中的系统提示词同步）。</span>
-                </div>
-                <div class="st-sr-prompt-wb-actions">
-                  <button id="st_sr_prompt_wb_retrieval_save" type="button" class="menu_button st-sr-chip">保存自定义</button>
-                  <button id="st_sr_prompt_wb_retrieval_reset" type="button" class="menu_button st-sr-chip">恢复默认</button>
-                  <span id="st_sr_prompt_wb_retrieval_feedback" class="st-sr-hint" aria-live="polite"></span>
-                </div>
+            <div id="st_sr_prompt_wb_import_box" class="st-sr-pwb-import-box" hidden>
+              <div class="st-sr-hint">选择 `.json` 文件或直接粘贴导出的 JSON 内容（严格校验格式，非法格式不会覆盖现有配置）：</div>
+              <input id="st_sr_prompt_wb_import_file" type="file" accept=".json,application/json" class="st-sr-pwb-file-input" />
+              <textarea id="st_sr_prompt_wb_import_textarea" class="text_pole st-sr-textarea st-sr-prompt-wb-textarea" rows="5" placeholder='粘贴 {"schemaVersion":1,"blocks":[...]}'></textarea>
+              <div class="st-sr-prompt-wb-actions">
+                <button id="st_sr_prompt_wb_import_confirm" type="button" class="menu_button st-sr-chip st-sr-chip-accent">确认导入</button>
+                <button id="st_sr_prompt_wb_import_cancel" type="button" class="menu_button st-sr-chip">取消</button>
               </div>
-            </details>
+            </div>
+
+            <div id="st_sr_prompt_wb_feedback" class="st-sr-hint" aria-live="polite"></div>
+            <div id="st_sr_prompt_wb_vars_bar" class="st-sr-prompt-wb-vars"></div>
+            <div id="st_sr_prompt_wb_blocks_list" class="st-sr-pwb-blocks-list"></div>
           </section>
         </section>
       </main>

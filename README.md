@@ -1,10 +1,17 @@
-# ST-SmartRetriever (v2.0.11)
+# ST-SmartRetriever (v2.0.12)
 
 轻量、零构建、严防串台的 **TauriTavern / SillyTavern** 智能设定检索与动态记忆前端扩展（纯原生 ES Module JS + HTML + CSS）。
 
 在主模型生成回复前，通过独立的**辅助模型接口（Auxiliary API）**（或**跟随酒馆主 API 的同源显式主通道**）对近期干净对话上下文与双层知识库（静态「卷宗」外挂世界书/独立 Markdown 文档 + 动态「前尘」插件独立托管记忆书）进行轻量目录路由或全文筛选，并按默认 `cache_first` 策略以 `IN_CHAT @ Depth 1 (scan = false)` 注入主提示词末尾，最大化保留主模型前缀缓存（Prompt Cache）并精准召回长线设定与剧情记忆。
 
 ---
+
+## v2.0.12  模块化分段提示词装配、`<thought>` 先思后填与默认提示词精修（`M1`–`M4`）
+
+- **轻量模块化分段装配引擎（`M1`）**：新增 `modules/promptAssembler.js` 统一接管「高频实时 & AR / 前尘提炼 & AM / 动态检索」3 套辅助提示词；支持有序 `blocks` 数组、`SYSTEM / USER / ASSISTANT` 多角色消息装配、单段启停、人话语义占位符（`{{cleanMessages}}`、`{{previousLiveState}}`、`{{currentArchive}}`、`{{shelvedQuests}}`、`{{questMaxMain}}`、`{{questMaxSide}}` 等）安全替换、误删正文槽位自动兜底与 `v2.0.11` 旧字符串配置平滑兼容；未自定义或恢复默认后自动跟随版本内置升级。
+- **移动端分段编辑器与 JSON 导入导出（`M2`）**：工作台提示词打磨台升级为套组切换 + 分段卡片编辑（`#1/#2…`、段落名、角色下拉、启用开关、`↑/↓` 调序、插件内轻量二次确认删除 0 `window.confirm`）；带 `isContract` 标记的输出契约默认折叠防误改；支持点击复制语义占位符与规范 JSON 文件/粘贴导入导出（严格校验格式不破坏原配置，兼容 Android TauriTavern 剪贴板回退）。
+- **`<thought>` 先思后填解析与透视镜联动（`M3`）**：`modules/parser.js` 新增 `extractThoughtAndJson` 统一剥离 `<thought>` / `<thinking>` / `<think>` 块并双向兼容 ```json 围栏与纯 JSON；工作台「最近发包透视镜」升级为按 `[SYSTEM]` / `[USER]` / `[ASSISTANT]` 多段展示发包，并单独折叠展示剥离出的「辅助 AI 思考要点」。
+- **内置默认提示词 4 段拆分与 6 项实战精修（`M4`）**：高频实时与前尘提炼默认提示词统一拆分为 4 段（身份防污染 / 核心业务字段 / 输出契约 / 动态上下文），全面合入先思后填、高频无变化继承、时间地点承接与主角年龄防幻觉、`lorebook` 首次建档与增量更新解耦、JSON 引号/空值防炸、中立客观去脑补 6 项精修规则。
 
 ## v2.0.11  失效条目物理清理、物品/势力二级卡片化与注入透视及提示词打磨台（`P1`–`P4`）
 

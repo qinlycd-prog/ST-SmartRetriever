@@ -60,6 +60,7 @@ import {
   recordMainInjectionSnapshot,
   switchInspectorSession,
 } from './debugInspector.js';
+import { assemblePromptMessages } from './promptAssembler.js';
 import {
   ERROR_RAW_SNIPPET_MAX_CHARS,
   sanitizeDiagnosticText,
@@ -2194,9 +2195,22 @@ function resolveStrategyForTurn(
         totalAuxRequests: memoryDebugState.totalAuxRequests + 1,
       };
 
+      const assembledRet = assemblePromptMessages(
+        'retrieval',
+        configSnapshot,
+        {
+          retrievalSystemRule: reqParams.systemPrompt,
+          cleanMessages: reqParams.userPayload,
+        },
+        {
+          requiredContextToken: '{{cleanMessages}}',
+          fallbackUserPayload: reqParams.userPayload,
+        },
+      );
       const res = await requestAuxiliarySelection(configSnapshot, {
-        systemPrompt: reqParams.systemPrompt,
-        userPayload: reqParams.userPayload,
+        systemPrompt: assembledRet.systemPrompt || reqParams.systemPrompt,
+        userPayload: assembledRet.userPayload || reqParams.userPayload,
+        messages: assembledRet.messages,
         candidateIds: reqParams.candidateIds,
         signal: reqParams.signal,
         deadlineMs: reqParams.deadlineMs,

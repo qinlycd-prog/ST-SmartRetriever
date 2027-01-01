@@ -846,6 +846,11 @@ export function createDefaultConfig() {
       customSanitizeRegex: '',
       customLiveStatePrompt: '',
       customSummaryPrompt: '',
+      customPromptBlocks: {
+        liveState: null,
+        summary: null,
+        retrieval: null,
+      },
       enableFactionCards: false,
       knownSpaceBooks: {},
     },
@@ -1666,6 +1671,36 @@ export function migrateAndNormalizeConfig(raw) {
         typeof memRaw.customSummaryPrompt === 'string' && memRaw.customSummaryPrompt.trim()
           ? memRaw.customSummaryPrompt.slice(0, 24000)
           : '',
+      customPromptBlocks: (() => {
+        const rawMap =
+          memRaw.customPromptBlocks && typeof memRaw.customPromptBlocks === 'object'
+            ? memRaw.customPromptBlocks
+            : {};
+        const sanitizeBlocks = (/** @type {any} */ arr) => {
+          if (!Array.isArray(arr) || arr.length === 0) return null;
+          const out = [];
+          for (let i = 0; i < arr.length && out.length < 30; i += 1) {
+            const b = arr[i];
+            if (!b || typeof b !== 'object') return null;
+            const role = String(b.role || '').trim().toLowerCase();
+            if (role !== 'system' && role !== 'user' && role !== 'assistant') return null;
+            out.push({
+              id: String(b.id || `blk_${i + 1}`).trim().slice(0, 64) || `blk_${i + 1}`,
+              name: String(b.name || `段落 #${i + 1}`).trim().slice(0, 80) || `段落 #${i + 1}`,
+              role,
+              enabled: b.enabled !== false,
+              content: typeof b.content === 'string' ? b.content.slice(0, 24000) : '',
+              ...(b.isContract ? { isContract: true } : {}),
+            });
+          }
+          return out.length > 0 ? out : null;
+        };
+        return {
+          liveState: sanitizeBlocks(rawMap.liveState),
+          summary: sanitizeBlocks(rawMap.summary),
+          retrieval: sanitizeBlocks(rawMap.retrieval),
+        };
+      })(),
       enableFactionCards: Boolean(memRaw.enableFactionCards),
       knownSpaceBooks: (() => {
         /** @type {Record<string, string>} */

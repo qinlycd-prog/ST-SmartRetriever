@@ -217,16 +217,40 @@ function normalizeTextFieldValue(val) {
 }
 
 /**
- * 剥离思考块（<think> / <thinking>）
+ * 统一剥离并提取辅助 AI 的先思后填块（<thought> / <thinking> / <think>，大小写不敏感、支持跨行，v2.0.12 M3）
+ * 若模型未输出思考块而直接返回纯 JSON，返回 thought: '' 且原样保留正文，实现 100% 双向兼容。
+ *
+ * @param {string} rawText
+ * @returns {{ thought: string; bodyText: string }}
+ */
+export function extractThoughtAndJson(rawText) {
+  const input = String(rawText ?? '');
+  if (!input.trim()) {
+    return { thought: '', bodyText: '' };
+  }
+  /** @type {string[]} */
+  const thoughtParts = [];
+  const tagRe = /<(thought|thinking|think)\b[^>]*>([\s\S]*?)<\/\1>/gi;
+  const bodyText = input
+    .replace(tagRe, (_match, _tag, inner) => {
+      const cleaned = String(inner || '').trim();
+      if (cleaned) thoughtParts.push(cleaned);
+      return '';
+    })
+    .trim();
+  return {
+    thought: thoughtParts.join('\n\n').trim(),
+    bodyText,
+  };
+}
+
+/**
+ * 剥离思考块（<thought> / <thinking> / <think>）
  * @param {string} rawText
  * @returns {string}
  */
 function stripThinkingBlocks(rawText) {
-  return rawText
-    .trim()
-    .replace(/<think>[\s\S]*?<\/think>/gi, '')
-    .replace(/<thinking>[\s\S]*?<\/thinking>/gi, '')
-    .trim();
+  return extractThoughtAndJson(rawText).bodyText;
 }
 
 /**

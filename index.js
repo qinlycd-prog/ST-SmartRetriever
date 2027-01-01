@@ -115,6 +115,13 @@ import {
   switchInspectorSession,
 } from './modules/debugInspector.js';
 import {
+  PROMPT_SUITE_META,
+  exportPromptBlocksJson,
+  getDefaultPromptBlocks,
+  parseImportedPromptBlocksJson,
+  resolveEffectivePromptBlocks,
+} from './modules/promptAssembler.js';
+import {
   clearVertexTokenCache,
   fetchModelsForProfile,
   testAuxiliaryConnection,
@@ -6984,34 +6991,62 @@ function renderPacketInspectorUI() {
     return;
   }
 
+  const appendAssembledMessagesAndThought = (/** @type {any} */ snap) => {
+    const msgs = Array.isArray(snap.messages) ? snap.messages : [];
+    if (msgs.length > 0) {
+      msgs.forEach((/** @type {any} */ m, /** @type {number} */ idx) => {
+        const roleTag = `[${String(m.role || 'user').toUpperCase()}]`;
+        const namePart = m.name ? ` ${m.name}` : ` 段落 #${idx + 1}`;
+        bodyEl.appendChild(
+          createInspectorCodeBlock(`${roleTag}${namePart}`, m.content || '', m.role !== 'system'),
+        );
+      });
+    } else {
+      bodyEl.appendChild(createInspectorCodeBlock('[SYSTEM] System Prompt（最终生效原文）', snap.systemPrompt, false));
+      bodyEl.appendChild(createInspectorCodeBlock('[USER] User Payload', snap.userPayload, true));
+    }
+    if (snap.thought) {
+      bodyEl.appendChild(createInspectorCodeBlock('辅助 AI 思考要点 (<thought>)', snap.thought, false));
+    }
+    bodyEl.appendChild(createInspectorCodeBlock('辅助 AI 原始返回', snap.rawResponse, true));
+  };
+
+  const formatCopyPayloadForAux = (/** @type {any} */ snap) => {
+    const msgs = Array.isArray(snap.messages) ? snap.messages : [];
+    const parts =
+      msgs.length > 0
+        ? msgs.map(
+            (/** @type {any} */ m, /** @type {number} */ idx) =>
+              `=== [${String(m.role || 'user').toUpperCase()}] ${m.name || `Block #${idx + 1}`} ===\n${m.content || ''}`,
+          )
+        : [
+            `=== System Prompt ===\n${snap.systemPrompt || ''}`,
+            `=== User Payload ===\n${snap.userPayload || ''}`,
+          ];
+    if (snap.thought) {
+      parts.push(`=== Thought ===\n${snap.thought}`);
+    }
+    parts.push(`=== Raw Response ===\n${snap.rawResponse || ''}`);
+    return parts.join('\n\n');
+  };
+
   if (activeInspectorTab === 'live') {
     const snap = bundle.liveStateCall;
     if (!snap) {
       if (metaEl) metaEl.textContent = '本会话尚未触发高频实时 / AR 调用';
       const empty = document.createElement('div');
       empty.className = 'st-sr-hint';
-      empty.textContent = '触发一次「刷新实时状态」后，此处将展示发给辅助 AI 的 System Prompt、清洗后 User Payload 与原始返回。';
+      empty.textContent = '触发一次「刷新实时状态」后，此处将展示发给辅助 AI 的多段消息、思考要点与原始返回。';
       bodyEl.appendChild(empty);
       return;
     }
     const statusTxt = snap.parseOk ? 'JSON 解析成功' : `失败 (${snap.parseReason || 'error'})`;
+    const msgCountTxt = Array.isArray(snap.messages) && snap.messages.length ? ` · ${snap.messages.length} 段` : '';
     if (metaEl) {
-      metaEl.textContent = `时间 ${formatTime(snap.timestamp)} · 耗时 ${snap.elapsedMs}ms · ${statusTxt} · ${snap.charCount} 字 · 约 ${snap.estimatedTokens} tok`;
+      metaEl.textContent = `时间 ${formatTime(snap.timestamp)} · 耗时 ${snap.elapsedMs}ms · ${statusTxt}${msgCountTxt} · ${snap.charCount} 字 · 约 ${snap.estimatedTokens} tok`;
     }
-    lastInspectorCopyText = [
-      '=== System Prompt ===',
-      snap.systemPrompt || '',
-      '',
-      '=== User Payload ===',
-      snap.userPayload || '',
-      '',
-      '=== Raw Response ===',
-      snap.rawResponse || '',
-    ].join('\n');
-
-    bodyEl.appendChild(createInspectorCodeBlock('System Prompt（最终生效原文）', snap.systemPrompt, false));
-    bodyEl.appendChild(createInspectorCodeBlock('User Payload（含清洗后楼层与搁置索引）', snap.userPayload, true));
-    bodyEl.appendChild(createInspectorCodeBlock('辅助 AI 原始返回', snap.rawResponse, true));
+    lastInspectorCopyText = formatCopyPayloadForAux(snap);
+    appendAssembledMessagesAndThought(snap);
     return;
   }
 
@@ -7020,24 +7055,16 @@ function renderPacketInspectorUI() {
     if (metaEl) metaEl.textContent = '本会话尚未触发前尘提炼 / AM 调用';
     const empty = document.createElement('div');
     empty.className = 'st-sr-hint';
-    empty.textContent = '触发一次「提炼纪要」后，此处将展示发给辅助 AI 的 System Prompt、User Payload 与原始返回。';
+    empty.textContent = '触发一次「提炼纪要」后，此处将展示发给辅助 AI 的多段消息、思考要点与原始返回。';
     bodyEl.appendChild(empty);
     return;
   }
   const statusTxt = snap.parseOk ? 'JSON 解析成功' : `失败 (${snap.parseReason || 'error'})`;
+  const msgCountTxt = Array.isArray(snap.messages) && snap.messages.length ? ` · ${snap.messages.length} 段` : '';
   if (metaEl) {
-    metaEl.textContent = `时间 ${formatTime(snap.timestamp)} · ${snap.rangeLabel || ''} · 耗时 ${snap.elapsedMs}ms · ${statusTxt} · ${snap.charCount} 字 · 约 ${snap.estimatedTokens} tok`;
+    metaEl.textContent = `时间 ${formatTime(snap.timestamp)} · ${snap.rangeLabel || ''} · 耗时 ${snap.elapsedMs}ms · ${statusTxt}${msgCountTxt} · ${snap.charCount} 字 · 约 ${snap.estimatedTokens} tok`;
   }
-  lastInspectorCopyText = [
-    '=== System Prompt ===',
-    snap.systemPrompt || '',
-    '',
-    '=== User Payload ===',
-    snap.userPayload || '',
-    '',
-    '=== Raw Response ===',
-    snap.rawResponse || '',
-  ].join('\n');
+  lastInspectorCopyText = formatCopyPayloadForAux(snap);
 
   if (snap.summaryBrief) {
     const briefEl = document.createElement('div');
@@ -7045,83 +7072,272 @@ function renderPacketInspectorUI() {
     briefEl.textContent = `结果摘要：${snap.summaryBrief}`;
     bodyEl.appendChild(briefEl);
   }
-  bodyEl.appendChild(createInspectorCodeBlock('System Prompt（最终生效原文）', snap.systemPrompt, false));
-  bodyEl.appendChild(createInspectorCodeBlock('User Payload（含清洗后对话与 AR 底料）', snap.userPayload, true));
-  bodyEl.appendChild(createInspectorCodeBlock('辅助 AI 原始返回', snap.rawResponse, true));
+  appendAssembledMessagesAndThought(snap);
+}
+
+/** @type {'liveState' | 'summary' | 'retrieval'} */
+let activePromptSuiteKey = 'liveState';
+/** @type {Record<'liveState' | 'summary' | 'retrieval', Array<Record<string, any>> | null>} */
+const promptWorkbenchDrafts = {
+  liveState: null,
+  summary: null,
+  retrieval: null,
+};
+
+/**
+ * 加载指定套组在工作台编辑态中的段落副本
+ * @param {'liveState' | 'summary' | 'retrieval'} suiteKey
+ * @param {boolean} [forceReload]
+ */
+function ensurePromptWorkbenchDraft(suiteKey, forceReload = false) {
+  if (!forceReload && Array.isArray(promptWorkbenchDrafts[suiteKey])) {
+    return promptWorkbenchDrafts[suiteKey];
+  }
+  const cfg = getConfig(getHostContext);
+  const resolved = resolveEffectivePromptBlocks(suiteKey, cfg);
+  promptWorkbenchDrafts[suiteKey] = resolved.blocks.map((b) => ({ ...b }));
+  return promptWorkbenchDrafts[suiteKey];
 }
 
 /**
- * 渲染工作台「辅助 AI 提示词打磨台」（默认折叠 · 展示默认/自定义状态与动态占位符说明）
+ * 渲染工作台「辅助 AI 提示词打磨台」（v2.0.12 M2：移动端模块化分段编辑器）
  * @param {Record<string, any>} [cfgOpt]
+ * @param {{ reloadFromConfig?: boolean }} [opts]
  */
-function renderPromptWorkbenchUI(cfgOpt) {
+function renderPromptWorkbenchUI(cfgOpt, opts = {}) {
   if (!mountedPanelRoot) return;
   const cfg = cfgOpt || getConfig(getHostContext);
+  const suiteKey = activePromptSuiteKey;
+  const meta = PROMPT_SUITE_META[suiteKey];
+  const resolved = resolveEffectivePromptBlocks(suiteKey, cfg);
+  const draftBlocks = ensurePromptWorkbenchDraft(suiteKey, Boolean(opts.reloadFromConfig));
 
-  const renderPlaceholderChips = (
-    /** @type {HTMLElement | null} */ container,
-    /** @type {ReadonlyArray<{ token: string; desc: string }>} */ list,
-  ) => {
-    if (!container) return;
-    container.replaceChildren();
-    const label = document.createElement('div');
-    label.className = 'st-sr-hint';
-    label.textContent = '支持动态占位符（发包前自动安全替换）：';
-    container.appendChild(label);
+  const tabsEl = queryPanelEl('st_sr_prompt_wb_tabs');
+  if (tabsEl) {
+    const btns = tabsEl.querySelectorAll('.st-sr-pwb-tab');
+    for (const btn of btns) {
+      const k = btn.getAttribute('data-pwb-suite') || 'liveState';
+      const active = k === suiteKey;
+      btn.classList.toggle('is-active', active);
+      btn.setAttribute('aria-selected', active ? 'true' : 'false');
+    }
+  }
+
+  const badgeEl = queryPanelEl('st_sr_prompt_wb_status_badge');
+  if (badgeEl) {
+    badgeEl.textContent = resolved.isCustom ? '已自定义' : '默认';
+    badgeEl.classList.toggle('is-custom', Boolean(resolved.isCustom));
+  }
+  const descEl = queryPanelEl('st_sr_prompt_wb_suite_desc');
+  if (descEl && meta) {
+    descEl.textContent = `${meta.description}（未保存自定义或恢复默认后自动跟随版本内置精修升级）`;
+  }
+
+  const fbEl = queryPanelEl('st_sr_prompt_wb_feedback');
+  const varsBar = queryPanelEl('st_sr_prompt_wb_vars_bar');
+  if (varsBar && meta) {
+    varsBar.replaceChildren();
+    const hint = document.createElement('div');
+    hint.className = 'st-sr-hint';
+    hint.textContent = '可用语义占位符（点击即可复制，发包前自动安全替换）：';
+    varsBar.appendChild(hint);
     const chipWrap = document.createElement('div');
     chipWrap.className = 'st-sr-prompt-wb-var-chips';
-    for (const item of list) {
-      const chip = document.createElement('span');
-      chip.className = 'st-sr-prompt-wb-var-chip';
-      chip.title = item.desc;
-      chip.textContent = `${item.token} — ${item.desc}`;
-      chipWrap.appendChild(chip);
+    for (const item of meta.placeholders) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'st-sr-prompt-wb-var-chip st-sr-pwb-var-btn';
+      btn.title = item.desc;
+      btn.textContent = `${item.token} · ${item.desc}`;
+      btn.addEventListener('click', async () => {
+        const ok = await copyTextWithFallback(item.token);
+        if (fbEl) {
+          fbEl.textContent = ok ? `已复制占位符 ${item.token}` : `占位符：${item.token}`;
+        }
+      });
+      chipWrap.appendChild(btn);
     }
-    container.appendChild(chipWrap);
-  };
+    varsBar.appendChild(chipWrap);
+  }
 
-  // 1. 高频实时状态 & AR 提示词
-  const liveCustom = String(cfg?.memoryConfig?.customLiveStatePrompt || '').trim();
-  const liveInput = /** @type {HTMLTextAreaElement | null} */ (queryPanelEl('st_sr_prompt_wb_live_input'));
-  const liveBadge = queryPanelEl('st_sr_prompt_wb_live_badge');
-  if (liveInput && document.activeElement !== liveInput) {
-    liveInput.value = liveCustom || DEFAULT_LIVE_STATE_SYSTEM_PROMPT_TEMPLATE;
-  }
-  if (liveBadge) {
-    liveBadge.textContent = liveCustom ? '已自定义' : '默认';
-    liveBadge.classList.toggle('is-custom', Boolean(liveCustom));
-  }
-  renderPlaceholderChips(queryPanelEl('st_sr_prompt_wb_live_vars'), LIVE_STATE_PROMPT_PLACEHOLDERS);
+  const listEl = queryPanelEl('st_sr_prompt_wb_blocks_list');
+  if (!listEl) return;
+  listEl.replaceChildren();
 
-  // 2. 前尘提炼 & AM 提示词
-  const summaryCustom = String(cfg?.memoryConfig?.customSummaryPrompt || '').trim();
-  const summaryInput = /** @type {HTMLTextAreaElement | null} */ (queryPanelEl('st_sr_prompt_wb_summary_input'));
-  const summaryBadge = queryPanelEl('st_sr_prompt_wb_summary_badge');
-  if (summaryInput && document.activeElement !== summaryInput) {
-    summaryInput.value = summaryCustom || DEFAULT_SUMMARY_SYSTEM_PROMPT_TEMPLATE;
-  }
-  if (summaryBadge) {
-    summaryBadge.textContent = summaryCustom ? '已自定义' : '默认';
-    summaryBadge.classList.toggle('is-custom', Boolean(summaryCustom));
-  }
-  renderPlaceholderChips(queryPanelEl('st_sr_prompt_wb_summary_vars'), SUMMARY_PROMPT_PLACEHOLDERS);
+  draftBlocks.forEach((blk, idx) => {
+    const card = document.createElement('div');
+    card.className = `st-sr-pwb-block-card${blk.enabled === false ? ' is-disabled' : ''}${blk.isContract ? ' is-contract' : ''}`;
+    card.dataset.blockIndex = String(idx);
+    card.dataset.blockId = String(blk.id || '');
 
-  // 3. 动态检索选条提示词
-  const retrievalRaw = resolveEffectiveSystemPrompt(cfg);
-  const retrievalCustom = !isBuiltinSystemPrompt(retrievalRaw);
-  const retrievalInput = /** @type {HTMLTextAreaElement | null} */ (queryPanelEl('st_sr_prompt_wb_retrieval_input'));
-  const retrievalBadge = queryPanelEl('st_sr_prompt_wb_retrieval_badge');
-  if (retrievalInput && document.activeElement !== retrievalInput) {
-    retrievalInput.value = retrievalRaw;
-  }
-  if (retrievalBadge) {
-    retrievalBadge.textContent = retrievalCustom ? '已自定义' : '默认';
-    retrievalBadge.classList.toggle('is-custom', retrievalCustom);
-  }
+    const head = document.createElement('div');
+    head.className = 'st-sr-pwb-block-head';
+
+    const leftRow = document.createElement('div');
+    leftRow.className = 'st-sr-pwb-block-title-row';
+
+    const seqBadge = document.createElement('span');
+    seqBadge.className = 'st-sr-pwb-seq';
+    seqBadge.textContent = `#${idx + 1}`;
+
+    const nameInput = document.createElement('input');
+    nameInput.type = 'text';
+    nameInput.className = 'text_pole st-sr-pwb-name-input';
+    nameInput.value = String(blk.name || '');
+    nameInput.placeholder = `段落 #${idx + 1}`;
+    nameInput.setAttribute('aria-label', `段落 ${idx + 1} 名称`);
+    nameInput.addEventListener('input', () => {
+      blk.name = nameInput.value;
+    });
+
+    leftRow.appendChild(seqBadge);
+    leftRow.appendChild(nameInput);
+    if (blk.isContract) {
+      const contractBadge = document.createElement('span');
+      contractBadge.className = 'st-sr-badge st-sr-pwb-contract-badge';
+      contractBadge.textContent = '输出契约';
+      leftRow.appendChild(contractBadge);
+    }
+
+    const ctrlRow = document.createElement('div');
+    ctrlRow.className = 'st-sr-pwb-block-ctrls';
+
+    const roleSelect = document.createElement('select');
+    roleSelect.className = 'text_pole st-sr-pwb-role-select';
+    roleSelect.setAttribute('aria-label', `段落 ${idx + 1} 角色`);
+    for (const rVal of ['system', 'user', 'assistant']) {
+      const opt = document.createElement('option');
+      opt.value = rVal;
+      opt.textContent = rVal.toUpperCase();
+      if (blk.role === rVal) opt.selected = true;
+      roleSelect.appendChild(opt);
+    }
+    roleSelect.addEventListener('change', () => {
+      blk.role = roleSelect.value;
+    });
+
+    const enableLabel = document.createElement('label');
+    enableLabel.className = 'st-sr-pwb-enable-toggle';
+    const enableCb = document.createElement('input');
+    enableCb.type = 'checkbox';
+    enableCb.checked = blk.enabled !== false;
+    enableCb.setAttribute('aria-label', `启用段落 ${idx + 1}`);
+    enableCb.addEventListener('change', () => {
+      blk.enabled = enableCb.checked;
+      card.classList.toggle('is-disabled', !blk.enabled);
+    });
+    const enableTxt = document.createElement('span');
+    enableTxt.textContent = '启用';
+    enableLabel.appendChild(enableCb);
+    enableLabel.appendChild(enableTxt);
+
+    const upBtn = document.createElement('button');
+    upBtn.type = 'button';
+    upBtn.className = 'menu_button st-sr-chip st-sr-pwb-move-up';
+    upBtn.textContent = '↑';
+    upBtn.title = '上移段落';
+    upBtn.disabled = idx === 0;
+    upBtn.addEventListener('click', () => {
+      if (idx <= 0) return;
+      const tmp = draftBlocks[idx - 1];
+      draftBlocks[idx - 1] = draftBlocks[idx];
+      draftBlocks[idx] = tmp;
+      renderPromptWorkbenchUI(cfg);
+    });
+
+    const downBtn = document.createElement('button');
+    downBtn.type = 'button';
+    downBtn.className = 'menu_button st-sr-chip st-sr-pwb-move-down';
+    downBtn.textContent = '↓';
+    downBtn.title = '下移段落';
+    downBtn.disabled = idx === draftBlocks.length - 1;
+    downBtn.addEventListener('click', () => {
+      if (idx >= draftBlocks.length - 1) return;
+      const tmp = draftBlocks[idx + 1];
+      draftBlocks[idx + 1] = draftBlocks[idx];
+      draftBlocks[idx] = tmp;
+      renderPromptWorkbenchUI(cfg);
+    });
+
+    const delBtn = document.createElement('button');
+    delBtn.type = 'button';
+    delBtn.className = 'menu_button st-sr-chip st-sr-chip-danger st-sr-pwb-del-btn';
+    delBtn.textContent = '删除';
+    delBtn.disabled = draftBlocks.length <= 1;
+
+    const delConfirmBar = document.createElement('div');
+    delConfirmBar.className = 'st-sr-inline-confirm-bar is-compact';
+    delConfirmBar.hidden = true;
+    const delConfirmTxt = document.createElement('span');
+    delConfirmTxt.className = 'st-sr-inline-confirm-text';
+    delConfirmTxt.textContent = `确认删除段落「${blk.name || `#${idx + 1}`}」？`;
+    const delConfirmActions = document.createElement('div');
+    delConfirmActions.className = 'st-sr-inline-confirm-actions';
+    const delYes = document.createElement('button');
+    delYes.type = 'button';
+    delYes.className = 'menu_button st-sr-chip st-sr-chip-danger st-sr-pwb-del-confirm';
+    delYes.textContent = '确认删除';
+    delYes.addEventListener('click', () => {
+      if (draftBlocks.length <= 1) return;
+      draftBlocks.splice(idx, 1);
+      renderPromptWorkbenchUI(cfg);
+      if (fbEl) fbEl.textContent = '已移除该段落（点「保存自定义」后生效）。';
+    });
+    const delNo = document.createElement('button');
+    delNo.type = 'button';
+    delNo.className = 'menu_button st-sr-chip';
+    delNo.textContent = '取消';
+    delNo.addEventListener('click', () => {
+      delConfirmBar.hidden = true;
+    });
+    delConfirmActions.appendChild(delYes);
+    delConfirmActions.appendChild(delNo);
+    delConfirmBar.appendChild(delConfirmTxt);
+    delConfirmBar.appendChild(delConfirmActions);
+
+    delBtn.addEventListener('click', () => {
+      delConfirmBar.hidden = !delConfirmBar.hidden;
+    });
+
+    ctrlRow.appendChild(roleSelect);
+    ctrlRow.appendChild(enableLabel);
+    ctrlRow.appendChild(upBtn);
+    ctrlRow.appendChild(downBtn);
+    ctrlRow.appendChild(delBtn);
+
+    head.appendChild(leftRow);
+    head.appendChild(ctrlRow);
+    card.appendChild(head);
+    card.appendChild(delConfirmBar);
+
+    const ta = document.createElement('textarea');
+    ta.className = 'text_pole st-sr-textarea st-sr-prompt-wb-textarea st-sr-pwb-content-input';
+    ta.rows = Math.max(4, Math.min(12, String(blk.content || '').split('\n').length + 1));
+    ta.value = String(blk.content || '');
+    ta.setAttribute('aria-label', `段落 ${idx + 1} 内容`);
+    ta.addEventListener('input', () => {
+      blk.content = ta.value;
+    });
+
+    if (blk.isContract) {
+      const details = document.createElement('details');
+      details.className = 'st-sr-paste-details st-sr-pwb-contract-details';
+      const summary = document.createElement('summary');
+      summary.className = 'st-sr-paste-summary';
+      summary.textContent = '展开查看 / 微调输出契约（默认折叠防误改 JSON 结构）';
+      details.appendChild(summary);
+      details.appendChild(ta);
+      card.appendChild(details);
+    } else {
+      card.appendChild(ta);
+    }
+
+    listEl.appendChild(card);
+  });
 }
 
 /**
- * 绑定 P3 透视镜与 P4 提示词打磨台交互事件
+ * 绑定 P3 透视镜与 M2 模块化提示词打磨台交互事件
  */
 function bindInspectorAndPromptWorkbenchControls() {
   const tabsEl = queryPanelEl('st_sr_inspector_tabs');
@@ -7165,95 +7381,186 @@ function bindInspectorAndPromptWorkbenchControls() {
     });
   }
 
-  // P4：1. 高频实时提示词保存 & 恢复默认
-  const liveInput = /** @type {HTMLTextAreaElement | null} */ (queryPanelEl('st_sr_prompt_wb_live_input'));
-  const liveSave = queryPanelEl('st_sr_prompt_wb_live_save');
-  const liveReset = queryPanelEl('st_sr_prompt_wb_live_reset');
-  const liveFb = queryPanelEl('st_sr_prompt_wb_live_feedback');
-  if (liveSave && liveInput) {
-    liveSave.addEventListener('click', () => {
-      const val = liveInput.value.trim();
-      const isSameAsDefault = !val || val === DEFAULT_LIVE_STATE_SYSTEM_PROMPT_TEMPLATE.trim();
-      mutateConfig(getHostContext, (d) => {
-        d.memoryConfig.customLiveStatePrompt = isSameAsDefault ? '' : val;
+  // M2：套组切换与操作栏
+  const pwbTabs = queryPanelEl('st_sr_prompt_wb_tabs');
+  const pwbFb = queryPanelEl('st_sr_prompt_wb_feedback');
+  const setPwbFeedback = (/** @type {string} */ msg) => {
+    if (pwbFb) pwbFb.textContent = msg;
+  };
+
+  if (pwbTabs) {
+    const btns = pwbTabs.querySelectorAll('.st-sr-pwb-tab');
+    for (const btn of btns) {
+      btn.addEventListener('click', () => {
+        const nextSuite = btn.getAttribute('data-pwb-suite');
+        if (nextSuite === 'liveState' || nextSuite === 'summary' || nextSuite === 'retrieval') {
+          activePromptSuiteKey = nextSuite;
+          setPwbFeedback('');
+          renderPromptWorkbenchUI();
+        }
       });
-      renderPromptWorkbenchUI();
-      if (liveFb) {
-        liveFb.textContent = isSameAsDefault
-          ? '内容与内置默认一致，已切回跟随默认。'
-          : '已保存自定义高频实时提示词，下次刷新即刻生效。';
-      }
-    });
+    }
   }
-  if (liveReset && liveInput) {
-    liveReset.addEventListener('click', () => {
-      mutateConfig(getHostContext, (d) => {
-        d.memoryConfig.customLiveStatePrompt = '';
+
+  const addBtn = queryPanelEl('st_sr_prompt_wb_add_btn');
+  if (addBtn) {
+    addBtn.addEventListener('click', () => {
+      const blocks = ensurePromptWorkbenchDraft(activePromptSuiteKey);
+      blocks.push({
+        id: `custom_${Date.now().toString(36)}_${blocks.length + 1}`,
+        name: `自定义段落 #${blocks.length + 1}`,
+        role: 'system',
+        enabled: true,
+        content: '',
       });
-      liveInput.value = DEFAULT_LIVE_STATE_SYSTEM_PROMPT_TEMPLATE;
       renderPromptWorkbenchUI();
-      if (liveFb) liveFb.textContent = '已恢复内置默认提示词（自动跟随版本升级）。';
+      setPwbFeedback('已新增段落，编辑后点「保存自定义」生效。');
     });
   }
 
-  // P4：2. 前尘提炼提示词保存 & 恢复默认
-  const sumInput = /** @type {HTMLTextAreaElement | null} */ (queryPanelEl('st_sr_prompt_wb_summary_input'));
-  const sumSave = queryPanelEl('st_sr_prompt_wb_summary_save');
-  const sumReset = queryPanelEl('st_sr_prompt_wb_summary_reset');
-  const sumFb = queryPanelEl('st_sr_prompt_wb_summary_feedback');
-  if (sumSave && sumInput) {
-    sumSave.addEventListener('click', () => {
-      const val = sumInput.value.trim();
-      const isSameAsDefault = !val || val === DEFAULT_SUMMARY_SYSTEM_PROMPT_TEMPLATE.trim();
+  const saveBtn = queryPanelEl('st_sr_prompt_wb_save_btn');
+  if (saveBtn) {
+    saveBtn.addEventListener('click', () => {
+      const suiteKey = activePromptSuiteKey;
+      const blocks = ensurePromptWorkbenchDraft(suiteKey).map((b, i) => ({
+        id: String(b.id || `blk_${i + 1}`).trim() || `blk_${i + 1}`,
+        name: String(b.name || `段落 #${i + 1}`).trim() || `段落 #${i + 1}`,
+        role: b.role === 'user' || b.role === 'assistant' ? b.role : 'system',
+        enabled: b.enabled !== false,
+        content: String(b.content || ''),
+        ...(b.isContract ? { isContract: true } : {}),
+      }));
       mutateConfig(getHostContext, (d) => {
-        d.memoryConfig.customSummaryPrompt = isSameAsDefault ? '' : val;
+        if (!d.memoryConfig.customPromptBlocks || typeof d.memoryConfig.customPromptBlocks !== 'object') {
+          d.memoryConfig.customPromptBlocks = { liveState: null, summary: null, retrieval: null };
+        }
+        d.memoryConfig.customPromptBlocks[suiteKey] = blocks;
+        if (suiteKey === 'liveState') d.memoryConfig.customLiveStatePrompt = '';
+        if (suiteKey === 'summary') d.memoryConfig.customSummaryPrompt = '';
       });
-      renderPromptWorkbenchUI();
-      if (sumFb) {
-        sumFb.textContent = isSameAsDefault
-          ? '内容与内置默认一致，已切回跟随默认。'
-          : '已保存自定义前尘提炼提示词，下次提炼即刻生效。';
-      }
-    });
-  }
-  if (sumReset && sumInput) {
-    sumReset.addEventListener('click', () => {
-      mutateConfig(getHostContext, (d) => {
-        d.memoryConfig.customSummaryPrompt = '';
-      });
-      sumInput.value = DEFAULT_SUMMARY_SYSTEM_PROMPT_TEMPLATE;
-      renderPromptWorkbenchUI();
-      if (sumFb) sumFb.textContent = '已恢复内置默认提示词（自动跟随版本升级）。';
+      promptWorkbenchDrafts[suiteKey] = blocks.map((b) => ({ ...b }));
+      renderPromptWorkbenchUI(undefined, { reloadFromConfig: true });
+      setPwbFeedback(`已保存「${PROMPT_SUITE_META[suiteKey].label}」自定义分段提示词（共 ${blocks.length} 段），下次调用即刻生效。`);
     });
   }
 
-  // P4：3. 动态检索选条提示词保存 & 恢复默认
-  const retInput = /** @type {HTMLTextAreaElement | null} */ (queryPanelEl('st_sr_prompt_wb_retrieval_input'));
-  const retSave = queryPanelEl('st_sr_prompt_wb_retrieval_save');
-  const retReset = queryPanelEl('st_sr_prompt_wb_retrieval_reset');
-  const retFb = queryPanelEl('st_sr_prompt_wb_retrieval_feedback');
-  if (retSave && retInput) {
-    retSave.addEventListener('click', () => {
-      const val = retInput.value.trim();
+  const resetBtn = queryPanelEl('st_sr_prompt_wb_reset_btn');
+  if (resetBtn) {
+    resetBtn.addEventListener('click', () => {
+      const suiteKey = activePromptSuiteKey;
       mutateConfig(getHostContext, (d) => {
-        d.retrieval.systemPrompt =
-          val || getDefaultSystemPromptForSummaryMode(Boolean(d.retrieval?.enableSummary));
+        if (!d.memoryConfig.customPromptBlocks || typeof d.memoryConfig.customPromptBlocks !== 'object') {
+          d.memoryConfig.customPromptBlocks = { liveState: null, summary: null, retrieval: null };
+        }
+        d.memoryConfig.customPromptBlocks[suiteKey] = null;
+        if (suiteKey === 'liveState') d.memoryConfig.customLiveStatePrompt = '';
+        if (suiteKey === 'summary') d.memoryConfig.customSummaryPrompt = '';
+        if (suiteKey === 'retrieval') {
+          d.retrieval.systemPrompt = getDefaultSystemPromptForSummaryMode(
+            Boolean(d.retrieval?.enableSummary),
+          );
+        }
       });
-      syncFormFromConfig();
-      renderPromptWorkbenchUI();
-      if (retFb) retFb.textContent = '已保存动态检索提示词，下次检索即刻生效。';
+      promptWorkbenchDrafts[suiteKey] = getDefaultPromptBlocks(suiteKey);
+      if (suiteKey === 'retrieval') syncFormFromConfig();
+      renderPromptWorkbenchUI(undefined, { reloadFromConfig: true });
+      setPwbFeedback(`已恢复「${PROMPT_SUITE_META[suiteKey].label}」为内置默认分段（后续版本将自动跟随升级）。`);
     });
   }
-  if (retReset && retInput) {
-    retReset.addEventListener('click', () => {
-      mutateConfig(getHostContext, (d) => {
-        d.retrieval.systemPrompt = getDefaultSystemPromptForSummaryMode(
-          Boolean(d.retrieval?.enableSummary),
+
+  const exportBtn = queryPanelEl('st_sr_prompt_wb_export_btn');
+  if (exportBtn) {
+    exportBtn.addEventListener('click', async () => {
+      const suiteKey = activePromptSuiteKey;
+      const jsonStr = exportPromptBlocksJson(suiteKey, ensurePromptWorkbenchDraft(suiteKey));
+      try {
+        const blob = new Blob([jsonStr], { type: 'application/json;charset=utf-8' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `ST-SmartRetriever-prompt-${suiteKey}.json`;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+        setPwbFeedback(`已导出 JSON 文件（ST-SmartRetriever-prompt-${suiteKey}.json）。`);
+      } catch {
+        const copied = await copyTextWithFallback(jsonStr);
+        setPwbFeedback(
+          copied
+            ? '当前环境下载受限，已自动将导出 JSON 复制到剪贴板。'
+            : '导出受限，请点「复制 JSON」手动备份。',
         );
+      }
+    });
+  }
+
+  const copyJsonBtn = queryPanelEl('st_sr_prompt_wb_copy_json_btn');
+  if (copyJsonBtn) {
+    copyJsonBtn.addEventListener('click', async () => {
+      const suiteKey = activePromptSuiteKey;
+      const jsonStr = exportPromptBlocksJson(suiteKey, ensurePromptWorkbenchDraft(suiteKey));
+      const ok = await copyTextWithFallback(jsonStr);
+      setPwbFeedback(
+        ok
+          ? `已复制「${PROMPT_SUITE_META[suiteKey].label}」提示词 JSON（${jsonStr.length} 字）。`
+          : '剪贴板写入受限，请尝试使用「导出 JSON」。',
+      );
+    });
+  }
+
+  const importBtn = queryPanelEl('st_sr_prompt_wb_import_btn');
+  const importBox = queryPanelEl('st_sr_prompt_wb_import_box');
+  const importFile = /** @type {HTMLInputElement | null} */ (queryPanelEl('st_sr_prompt_wb_import_file'));
+  const importTextarea = /** @type {HTMLTextAreaElement | null} */ (
+    queryPanelEl('st_sr_prompt_wb_import_textarea')
+  );
+  const importConfirm = queryPanelEl('st_sr_prompt_wb_import_confirm');
+  const importCancel = queryPanelEl('st_sr_prompt_wb_import_cancel');
+
+  if (importBtn && importBox) {
+    importBtn.addEventListener('click', () => {
+      importBox.hidden = !importBox.hidden;
+    });
+  }
+  if (importCancel && importBox) {
+    importCancel.addEventListener('click', () => {
+      importBox.hidden = true;
+    });
+  }
+  if (importFile && importTextarea) {
+    importFile.addEventListener('change', async () => {
+      const file = importFile.files?.[0];
+      if (!file) return;
+      try {
+        importTextarea.value = await file.text();
+      } catch {
+        setPwbFeedback('读取文件失败，请直接粘贴 JSON 内容。');
+      }
+    });
+  }
+  if (importConfirm && importTextarea && importBox) {
+    importConfirm.addEventListener('click', () => {
+      const suiteKey = activePromptSuiteKey;
+      const parsed = parseImportedPromptBlocksJson(importTextarea.value, suiteKey);
+      if (!parsed.ok) {
+        setPwbFeedback(`导入失败：${parsed.error}`);
+        return;
+      }
+      mutateConfig(getHostContext, (d) => {
+        if (!d.memoryConfig.customPromptBlocks || typeof d.memoryConfig.customPromptBlocks !== 'object') {
+          d.memoryConfig.customPromptBlocks = { liveState: null, summary: null, retrieval: null };
+        }
+        d.memoryConfig.customPromptBlocks[suiteKey] = parsed.blocks;
+        if (suiteKey === 'liveState') d.memoryConfig.customLiveStatePrompt = '';
+        if (suiteKey === 'summary') d.memoryConfig.customSummaryPrompt = '';
       });
-      syncFormFromConfig();
-      renderPromptWorkbenchUI();
-      if (retFb) retFb.textContent = '已恢复内置默认检索提示词。';
+      promptWorkbenchDrafts[suiteKey] = parsed.blocks.map((b) => ({ ...b }));
+      importTextarea.value = '';
+      if (importFile) importFile.value = '';
+      importBox.hidden = true;
+      renderPromptWorkbenchUI(undefined, { reloadFromConfig: true });
+      setPwbFeedback(`导入成功：已载入并保存 ${parsed.blocks.length} 个分段。`);
     });
   }
 }
