@@ -1,10 +1,18 @@
-# ST-SmartRetriever (v2.0.6)
+# ST-SmartRetriever (v2.0.7)
 
 轻量、零构建、严防串台的 **TauriTavern / SillyTavern** 智能设定检索与动态记忆前端扩展（纯原生 ES Module JS + HTML + CSS）。
 
 在主模型生成回复前，通过独立的**辅助模型接口（Auxiliary API）**（或**跟随酒馆主 API 的同源显式主通道**）对近期干净对话上下文与双层知识库（静态「卷宗」外挂世界书/独立 Markdown 文档 + 动态「前尘」插件独立托管记忆书）进行轻量目录路由或全文筛选，并按默认 `cache_first` 策略以 `IN_CHAT @ Depth 1 (scan = false)` 注入主提示词末尾，最大化保留主模型前缀缓存（Prompt Cache）并精准召回长线设定与剧情记忆。
 
 ---
+
+## v2.0.7  极简收尾修复（`F01` / `F02` / `F03` / `F08`）
+
+- **`F01` 全量备份含全失效书不阻断恢复**：解析全量备份包时区分合法 `source_invalidated` 全失效书与结构损坏，跳过全失效书并汇报跳过数，正常恢复同包其余有效书；保留单本空书不得覆盖已有存档保护。
+- **`F02` 工作台停用复用书库串行队列**：前尘工作台停用/恢复（`setMemoryEntryUserDisabled`）直接委托 `setManagedMemoryBookEntryDisabled` 走同空间 `memspace:<spaceId>` 串行队列，避免与纪要提交并发丢失。
+- **`F03` 删书后丢弃在途慢响应与旧草稿**：提炼启动即记录目标 `spaceId` 的 `deletedSpaceGenerations` 世代号并随草稿传递，响应返回与提交前复核，删书后滞后的自动响应与旧手动草稿均不再重建书，删后新发起的任务正常建书。
+- **`F08` 开场白 + 首条用户消息保持禁用**：`hasCompletedAssistantReply` 要求已完成角色回复必须出现在首条用户消息之后，排除开场白误解锁。
+- **明确豁免项**：`F04–F07`、`C01`、`R04` 按个人单账号实际场景豁免。
 
 ## v2.0.6  跨聊一致性、并发原子化与最终闭环修复
 

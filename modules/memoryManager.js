@@ -1801,9 +1801,11 @@ export async function extractManualSummaryProposal(getContextFn, params) {
   );
 
   const lockedSession = captureMemoryImportSessionSnapshot(ctx);
+  const startDeleteGen = deletedSpaceGenerations.get(space.spaceId) || 0;
   const getLiveCtxSafe = () => (typeof getContextFn === 'function' ? getContextFn() : getHostContext());
   const isStillSameSession = () => {
     if (controller.signal.aborted) return false;
+    if ((deletedSpaceGenerations.get(space.spaceId) || 0) !== startDeleteGen) return false;
     const live = getLiveCtxSafe();
     if (!isImportSessionSnapshotMatching(lockedSession, live)) return false;
     if (getActiveMemorySpaceId(live) !== space.spaceId) return false;
@@ -2008,6 +2010,8 @@ export async function extractManualSummaryProposal(getContextFn, params) {
       spaceId: space.spaceId,
       /** @type {any} */
       sourceSessionSnapshot: lockedSession,
+      /** @type {any} */
+      spaceDeleteGen: startDeleteGen,
     };
 
     return {
@@ -2226,8 +2230,21 @@ export async function commitMemorySummaryProposal(getContextFn, proposalInput, o
     };
   }
 
-  // 记录入队前的删书世代号：若并发删书先执行，后进队列的旧提案必须立即失效（P0-3）
-  const startDeleteGen = deletedSpaceGenerations.get(targetSpaceId) || 0;
+  // 记录提炼/入队前的删书世代号：若删书发生在提炼开始后或排队期间，旧提案必须立即失效（P0-3 / F03）
+  const currentDeleteGen = deletedSpaceGenerations.get(targetSpaceId) || 0;
+  const propDeleteGen = /** @type {any} */ (proposalInput)?.spaceDeleteGen;
+  const startDeleteGen =
+    typeof propDeleteGen === 'number' && Number.isFinite(propDeleteGen)
+      ? propDeleteGen
+      : currentDeleteGen;
+  if (currentDeleteGen !== startDeleteGen) {
+    return {
+      ok: false,
+      status: 'error',
+      reason: 'book_deleted_during_commit',
+      userMessage: '提交已中止：该记忆书在提炼后已被删除，旧草稿不可重建原书。',
+    };
+  }
 
   // 将「读取最新书本记录 → 校验归属/中止/删书世代 → 合并增量变更 → 持久化回读 → 更新缓存」整体纳入按 spaceId 串行队列（P0-3 / R05 / R07）
   return runSerialDocTask(`memspace:${targetSpaceId}`, async () => {
@@ -2715,32 +2732,22 @@ export async function discardPendingMemoryBatch(getContextFn) {
  */
 export async function setMemoryEntryUserDisabled(getContextFn, entryId, disabled) {
   const ctx = typeof getContextFn === 'function' ? getContextFn() : getHostContext();
-  const space = await getOrLoadCurrentMemorySpace(ctx);
-  if (!space) return { ok: false, reason: 'space_unavailable', space: null };
-  if (!Array.isArray(space.entities)) space.entities = [];
-
-  /** @type {MemorySummaryRecord | MemoryEntityRecord | undefined} */
-  const target =
-    space.entries.find((e) => e.entryId === entryId) ||
-    space.entities.find((e) => e.entryId === entryId || e.entityId === entryId);
-  if (!target) return { ok: false, reason: 'entry_not_found', space };
-  if (target.disableReason === 'source_invalidated' && !disabled) {
-    return { ok: false, reason: 'cannot_enable_invalidated_entry', space };
+  const identity = getMemorySpaceIdentityContext(ctx);
+  if (!identity?.canBind) return { ok: false, reason: 'space_unavailable', space: null };
+  const { spaceId } = computeDeterministicSpaceId(identity);
+  const res = await setManagedMemoryBookEntryDisabled(spaceId, entryId, disabled);
+  if (!res.ok) {
+    return {
+      ok: false,
+      reason: res.reason || 'memory_book_write_failed',
+      space: /** @type {MemorySpaceState | null} */ (memorySpaceCache.get(spaceId) || null),
+    };
   }
-
-  target.disableReason = disabled ? 'user_disabled' : '';
-  target.updatedAt = new Date().toISOString();
-  recomputeSpaceRangesAndWatermark(space);
-  // 独立 IndexedDB 记忆书落盘并立即回读核验（零宿主世界书写入）
-  await persistSpaceState(space, { bumpVersion: true });
-  if (/** @type {any} */ (target).entityId) {
-    try {
-      await setLiveStateFactDisabled(space.spaceId, /** @type {any} */ (target).entityId, disabled, ctx);
-    } catch {
-      // ignore
-    }
-  }
-  return { ok: true, reason: disabled ? 'user_disabled' : 'enabled', space };
+  return {
+    ok: true,
+    reason: disabled ? 'user_disabled' : 'enabled',
+    space: /** @type {MemorySpaceState | null} */ (res.book || memorySpaceCache.get(spaceId) || null),
+  };
 }
 
 /**
@@ -3860,6 +3867,38 @@ export async function importMemoryBooksFromJson(rawInput, options = {}) {
   /** @type {Array<{ book: Record<string, any>; existing: Record<string, any> | null; existingCardCount: number; incomingCardCount: number }>} */
   const prepared = [];
   let skippedEmptyCount = 0;
+  let skippedInvalidatedCount = 0;
+
+  /**
+   * 区分「合法 source_invalidated 失效卡」与「结构损坏卡」（v2.0.7 F01）
+   * @param {any} item
+   * @param {'summary' | 'entity'} expectedList
+   * @returns {boolean}
+   */
+  const isLegallyInvalidatedCard = (item, expectedList) => {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) return false;
+    if (item.status !== 'source_invalidated' && item.disableReason !== 'source_invalidated') {
+      return false;
+    }
+    if (typeof item.content !== 'string' || !item.content.trim()) return false;
+    if (expectedList === 'entity') {
+      const hasId =
+        (typeof item.entityId === 'string' && item.entityId.trim().length > 0) ||
+        (typeof item.entryId === 'string' && item.entryId.trim().length > 0);
+      return hasId && (item.kind === 'character' || item.kind === 'quest' || item.kind === 'faction');
+    }
+    const hasEntryId = typeof item.entryId === 'string' && item.entryId.trim().length > 0;
+    const sFloor = Number(item.startFloor);
+    const eFloor = Number(item.endFloor);
+    return (
+      hasEntryId &&
+      Number.isInteger(sFloor) &&
+      Number.isInteger(eFloor) &&
+      sFloor >= 1 &&
+      eFloor >= sFloor &&
+      (!item.kind || item.kind === 'summary')
+    );
+  };
 
   for (const rawBook of candidates) {
     if (!rawBook || typeof rawBook !== 'object' || Array.isArray(rawBook)) {
@@ -3873,12 +3912,11 @@ export async function importMemoryBooksFromJson(rawInput, options = {}) {
     }
 
     const rawEntriesCount = rawBook.entries.length;
-    const rawEntitiesCount = Array.isArray(rawBook.entities) ? rawBook.entities.length : 0;
+    const rawEntitiesArr = Array.isArray(rawBook.entities) ? rawBook.entities : [];
+    const rawEntitiesCount = rawEntitiesArr.length;
     const isTrulyEmptyBook = rawEntriesCount === 0 && rawEntitiesCount === 0;
     const validEntries = rawBook.entries.filter((e) => isValidImportedCard(e, 'summary'));
-    const validEntities = Array.isArray(rawBook.entities)
-      ? rawBook.entities.filter((e) => isValidImportedCard(e, 'entity'))
-      : [];
+    const validEntities = rawEntitiesArr.filter((e) => isValidImportedCard(e, 'entity'));
     const incomingCardCount = validEntries.length + validEntities.length;
 
     if (isTrulyEmptyBook) {
@@ -3895,6 +3933,17 @@ export async function importMemoryBooksFromJson(rawInput, options = {}) {
     }
 
     if (incomingCardCount <= 0) {
+      const allEntriesLegallyInvalidated = rawBook.entries.every((e) =>
+        isLegallyInvalidatedCard(e, 'summary'),
+      );
+      const allEntitiesLegallyInvalidated = rawEntitiesArr.every((e) =>
+        isLegallyInvalidatedCard(e, 'entity'),
+      );
+      // v2.0.7 F01：全量备份包遇「合法 source_invalidated 全失效书」时跳过并汇报，不阻断同包其余有效书恢复
+      if (isFullBundle && target === 'original' && allEntriesLegallyInvalidated && allEntitiesLegallyInvalidated) {
+        skippedInvalidatedCount += 1;
+        continue;
+      }
       return {
         ok: false,
         reason: 'invalid_memory_book_backup',
@@ -4074,11 +4123,15 @@ export async function importMemoryBooksFromJson(rawInput, options = {}) {
   if (imported.length === 0) {
     return { ok: false, reason: 'invalid_memory_book_backup', userMessage: '导入失败：记忆书备份结构不完整。' };
   }
-  const skipNote = skippedEmptyCount > 0 ? `（已跳过 ${skippedEmptyCount} 本空书）` : '';
+  const skipParts = [];
+  if (skippedEmptyCount > 0) skipParts.push(`${skippedEmptyCount} 本空书`);
+  if (skippedInvalidatedCount > 0) skipParts.push(`${skippedInvalidatedCount} 本全失效书`);
+  const skipNote = skipParts.length > 0 ? `（已跳过 ${skipParts.join('、')}）` : '';
   return {
     ok: true,
     count: imported.length,
     skippedEmptyCount,
+    skippedInvalidatedCount,
     imported,
     userMessage: `已导入恢复 ${imported.length} 本记忆书${skipNote}。`,
   };

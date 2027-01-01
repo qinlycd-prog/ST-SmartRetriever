@@ -1014,16 +1014,15 @@ export function mountSituationPanel(root, hooks = {}) {
   }
 
   /**
-   * 校验聊天中是否存在至少 1 条非开场白、已完成的角色回复（v2.0.6 R08）
+   * 校验聊天中是否存在至少 1 条非开场白、已完成的角色回复（v2.0.7 F08：必须出现在用户消息之后）
    * @param {any[]} floors
    * @returns {boolean}
    */
   function hasCompletedAssistantReply(floors) {
     if (!Array.isArray(floors) || floors.length === 0) return false;
-    const hasAssistant = floors.some((f) => f && f.role === 'assistant');
-    if (!hasAssistant) return false;
-    const hasUser = floors.some((f) => f && f.role === 'user');
-    return hasUser || floors.length > 1;
+    const firstUserIdx = floors.findIndex((f) => f && f.role === 'user');
+    if (firstUserIdx < 0) return false;
+    return floors.slice(firstUserIdx + 1).some((f) => f && f.role === 'assistant');
   }
 
   /**
