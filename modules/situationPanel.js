@@ -21,6 +21,7 @@ import {
   resolveMultiHopFactValue,
   setLiveStateFactDisabled,
   subscribeLiveState,
+  updateLiveStateFieldManual,
   updateLiveStateForTurn,
   updateLiveStateOverrideManual,
 } from './liveStateManager.js';
@@ -127,6 +128,8 @@ const CHARACTER_KNOWN_LABELS = [
   '能力与特长',
   '外貌特征',
   '性格特征',
+  '性格底色',
+  '人际关系',
   '当前身份',
   '身份职衔',
   '当前状态',
@@ -134,6 +137,7 @@ const CHARACTER_KNOWN_LABELS = [
   '最新近况',
   '近期动态',
   '近期原话',
+  '近期台词',
   '关键经历',
   '好感度',
   '姓名',
@@ -144,6 +148,7 @@ const CHARACTER_KNOWN_LABELS = [
   '身份',
   '性格',
   '外貌',
+  '简介',
   '背景',
   '动机',
   '能力',
@@ -151,27 +156,153 @@ const CHARACTER_KNOWN_LABELS = [
   '关系',
   '地点',
   '近况',
+  '原话',
   '台词',
   '备注',
 ];
 
 const CHARACTER_LABEL_PATTERN = new RegExp(
-  `(?:^|[\\n\\r]|[\\s　]+)(${CHARACTER_KNOWN_LABELS.map((l) =>
+  `(?:^|[\\n\\r]|[\\s　]+|[;；]\\s*)(${CHARACTER_KNOWN_LABELS.map((l) =>
     l.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'),
   ).join('|')})[：:]`,
   'g',
 );
 
+const QUOTE_LABEL_SET = new Set(['本档新台词', '近期原话', '近期台词', '原话', '台词']);
+
 /**
- * 解析人物卡内容为两列键值表格行（兼容单行空格拼接老卡、多行卡片、用户自由手改正文），
- * 并彻底消除已有有效台词时误显「近期原话：暂无原话」的问题（v2.0.8 U5）。
+ * 拆解历史老卡「性别与年龄」值（如「男」「女，25岁」「男 / 约三十岁」「女（28岁）」）
+ * 若仅含性别无年龄，则 age 返回空串以自动隐藏空行（v2.0.9 T2）。
+ * @param {string} raw
+ * @returns {{ gender: string; age: string }}
+ */
+function splitGenderAndAge(raw) {
+  const s = text(raw).trim();
+  if (!s || EMPTY_FIELD_RE.test(s)) return { gender: '', age: '' };
+
+  // 匹配「男（25岁）」「女(约三十岁)」
+  const paren = s.match(/^([^（(]+?)[（(]([^）)]+)[）)]$/);
+  if (paren) {
+    const g = paren[1].trim();
+    const a = paren[2].trim();
+    return {
+      gender: EMPTY_FIELD_RE.test(g) ? '' : g,
+      age: EMPTY_FIELD_RE.test(a) ? '' : a,
+    };
+  }
+
+  // 匹配分隔符「女，25岁」「男 / 约三十岁」「男 28岁」
+  const parts = s
+    .split(/[，,、/|\s·]+/)
+    .map((p) => p.trim())
+    .filter((p) => p && !EMPTY_FIELD_RE.test(p));
+  if (parts.length >= 2) {
+    return { gender: parts[0], age: parts.slice(1).join(' ') };
+  }
+
+  // 单段：判断是纯年龄还是性别
+  if (/^(?:约)?(?:\d+|[一二三四五六七八九十百余半两]+)\s*岁?$/.test(s)) {
+    return { gender: '', age: s };
+  }
+  return { gender: s, age: '' };
+}
+
+/**
+ * 拆解历史老卡「外貌与一句介绍」值（v2.0.9 T2）：
+ * 优先按分号或句号拆出「外貌」+「简介」，无明显分界则整段归入「外貌」。
+ * @param {string} raw
+ * @returns {{ appearance: string; intro: string }}
+ */
+function splitAppearanceAndIntro(raw) {
+  const s = text(raw).trim();
+  if (!s || EMPTY_FIELD_RE.test(s)) return { appearance: '', intro: '' };
+  const semi = s.split(/[；;]+/).map((p) => p.trim()).filter(Boolean);
+  if (semi.length >= 2) {
+    return { appearance: semi[0], intro: semi.slice(1).join('；') };
+  }
+  const sentence = s.match(/^([^。]+。)\s*(.+)$/);
+  if (sentence && sentence[2].trim()) {
+    return { appearance: sentence[1].trim(), intro: sentence[2].trim() };
+  }
+  return { appearance: s, intro: '' };
+}
+
+/**
+ * 规范化人物卡表格行：拆解长合并字段、去掉冗余「本档」前缀、剥离粘连台词并消除「暂无原话」（v2.0.9 T2）
+ * @param {Array<{ label: string; value: string }>} rawRows
+ * @returns {Array<{ label: string; value: string }>}
+ */
+function normalizeCharacterRows(rawRows) {
+  /** @type {Array<{ label: string; value: string }>} */
+  const out = [];
+  const pushOrMerge = (/** @type {string} */ label, /** @type {string} */ value) => {
+    const cleanVal = text(value).replace(/^[;；\s]+|[;；\s]+$/g, '').trim();
+    if (!cleanVal) return;
+    if (label === '近期台词' && QUOTE_PLACEHOLDER_RE.test(cleanVal)) return;
+    if (label === '年龄' && EMPTY_FIELD_RE.test(cleanVal)) return;
+    const existing = out.find((r) => r.label === label);
+    if (existing) {
+      if (!existing.value.includes(cleanVal)) {
+        existing.value = `${existing.value}；${cleanVal}`;
+      }
+    } else {
+      out.push({ label, value: cleanVal });
+    }
+  };
+
+  for (const r of rawRows) {
+    const lbl = String(r.label || '').trim();
+    const val = text(r.value).replace(/[;；\s]+$/g, '').trim();
+    if (!val) continue;
+
+    if (lbl === '性别与年龄') {
+      const { gender, age } = splitGenderAndAge(val);
+      if (gender) pushOrMerge('性别', gender);
+      if (age) pushOrMerge('年龄', age);
+      continue;
+    }
+    if (lbl === '外貌与一句介绍' || lbl === '外貌与简介') {
+      const { appearance, intro } = splitAppearanceAndIntro(val);
+      if (appearance) pushOrMerge('外貌', appearance);
+      if (intro) pushOrMerge('简介', intro);
+      continue;
+    }
+    if (lbl === '本档关键经历') {
+      pushOrMerge('关键经历', val);
+      continue;
+    }
+    if (lbl === '底色与语料') {
+      // 兜底：若内部仍有未拆开的分号后原话/台词
+      const splitQuote = val.match(/^(.*?)[；;\s]+(?:本档新台词|近期原话|近期台词|原话|台词)[：:]\s*(.+)$/);
+      if (splitQuote) {
+        const tonePart = splitQuote[1].trim();
+        const quotePart = splitQuote[2].trim();
+        if (tonePart && !QUOTE_PLACEHOLDER_RE.test(tonePart)) pushOrMerge('性格底色', tonePart);
+        if (quotePart && !QUOTE_PLACEHOLDER_RE.test(quotePart)) pushOrMerge('近期台词', quotePart);
+      } else if (!/^(?:暂无原话|无原话)$/i.test(val)) {
+        pushOrMerge('性格底色', val);
+      }
+      continue;
+    }
+    if (QUOTE_LABEL_SET.has(lbl)) {
+      if (!QUOTE_PLACEHOLDER_RE.test(val)) pushOrMerge('近期台词', val);
+      continue;
+    }
+    pushOrMerge(lbl, val);
+  }
+  return out;
+}
+
+/**
+ * 解析人物卡内容为两列键值表格行（兼容单行空格拼接老卡、分号粘连台词、多行卡片、用户自由手改正文），
+ * 并彻底消除已有有效台词时误显「近期原话：暂无原话」的问题（v2.0.8 U5 + v2.0.9 T2）。
  * @param {any} ent
  * @returns {Array<{ label: string; value: string }>}
  */
 export function parseCharacterFieldsTable(ent) {
   const rawContent = String(ent?.content || '').trim();
   /** @type {Array<{ label: string; value: string }>} */
-  const rows = [];
+  const rawRows = [];
 
   if (rawContent) {
     const matches = [];
@@ -187,45 +318,36 @@ export function parseCharacterFieldsTable(ent) {
     if (matches.length > 0) {
       const leading = rawContent.slice(0, matches[0].fullStart).trim();
       if (leading) {
-        rows.push({ label: '档案正文', value: text(leading) });
+        rawRows.push({ label: '档案正文', value: text(leading) });
       }
       for (let i = 0; i < matches.length; i += 1) {
         const cur = matches[i];
         const nextStart = i + 1 < matches.length ? matches[i + 1].fullStart : rawContent.length;
-        const val = text(rawContent.slice(cur.valueStart, nextStart).trim());
+        const val = text(rawContent.slice(cur.valueStart, nextStart).replace(/[;；\s]+$/g, '').trim());
         if (val) {
-          rows.push({ label: cur.label, value: val });
+          rawRows.push({ label: cur.label, value: val });
         }
       }
     } else {
-      // 多行卡片回退：按行识别「标签：内容」，未命中部分归入「档案正文」
       const lines = rawContent.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
       const loose = [];
       for (const line of lines) {
         const kv = line.match(/^([^：:]{1,12})[：:]\s*(.+)$/);
         if (kv) {
-          rows.push({ label: text(kv[1].trim()), value: text(kv[2].trim()) });
+          rawRows.push({ label: text(kv[1].trim()), value: text(kv[2].trim()) });
         } else {
           loose.push(line);
         }
       }
       if (loose.length > 0) {
-        rows.push({ label: '档案正文', value: text(loose.join('\n')) });
+        rawRows.push({ label: '档案正文', value: text(loose.join('\n')) });
       }
     }
   }
 
-  // 过滤空/占位台词行，防止出现「近期原话：暂无原话」
-  const cleaned = rows.filter((r) => {
-    const isQuoteRow = r.label === '本档新台词' || r.label === '近期原话' || r.label === '台词';
-    if (isQuoteRow && QUOTE_PLACEHOLDER_RE.test(r.value.trim())) return false;
-    return Boolean(r.value.trim());
-  });
-
+  const cleaned = normalizeCharacterRows(rawRows);
   const hasValidQuoteRow = cleaned.some(
-    (r) =>
-      (r.label === '本档新台词' || r.label === '近期原话' || r.label === '台词') &&
-      !QUOTE_PLACEHOLDER_RE.test(r.value.trim()),
+    (r) => r.label === '近期台词' && !QUOTE_PLACEHOLDER_RE.test(r.value.trim()),
   );
 
   // 仅当正文解析结果中无有效台词行、且 fields.quotes 存在真实非占位台词时才补充，绝不硬塞「暂无原话」
@@ -236,7 +358,7 @@ export function parseCharacterFieldsTable(ent) {
           .filter((q) => q && !QUOTE_PLACEHOLDER_RE.test(q))
       : [];
     if (quotes.length > 0) {
-      cleaned.push({ label: '近期原话', value: quotes.join(' / ') });
+      cleaned.push({ label: '近期台词', value: quotes.join(' / ') });
     }
   }
 
@@ -244,6 +366,22 @@ export function parseCharacterFieldsTable(ent) {
     cleaned.push({ label: '档案正文', value: text(rawContent) });
   }
   return cleaned;
+}
+
+/**
+ * 将规范化键值行数组重组为多行人物卡正文（供单格就地编辑写盘使用，v2.0.9 T4）
+ * @param {Array<{ label: string; value: string }>} rows
+ * @returns {string}
+ */
+export function serializeCharacterFieldsTable(rows) {
+  return rows
+    .filter((r) => r && String(r.value || '').trim())
+    .map((r) => {
+      const lbl = String(r.label || '').trim();
+      const val = String(r.value || '').trim();
+      return lbl === '档案正文' ? val : `${lbl}：${val}`;
+    })
+    .join('\n');
 }
 
 /**
@@ -261,11 +399,8 @@ export function buildCharacterBriefLine(ent) {
     return '';
   };
 
-  const rawGenderAge = findVal(['性别与年龄', '性别']);
-  const gender = rawGenderAge
-    ? rawGenderAge.split(/[，,、/\s·]/)[0].trim()
-    : text(ent?.fields?.gender || '').trim();
-  const relation = findVal(['与主角关系', '关系']) || text(ent?.fields?.relation || '').trim();
+  const gender = findVal(['性别']) || text(ent?.fields?.gender || '').trim();
+  const relation = findVal(['与主角关系', '人际关系', '关系']) || text(ent?.fields?.relation || '').trim();
   const role =
     findVal(['当前身份', '身份职衔', '身份']) ||
     text(ent?.fields?.identity || ent?.fields?.role || '').trim();
@@ -275,7 +410,7 @@ export function buildCharacterBriefLine(ent) {
     return parts.join('，');
   }
   const fallback =
-    findVal(['外貌与一句介绍', '外貌与简介', '最新近况', '近期动态', '档案正文']) ||
+    findVal(['简介', '外貌', '最新近况', '近期动态', '档案正文']) ||
     text(ent?.content || '').trim();
   return fallback.slice(0, 60);
 }
@@ -300,27 +435,125 @@ export function extractProtagonistShortName(rec, ctx) {
   return '';
 }
 
+const SHORT_KV_LABELS = new Set([
+  '当前时间',
+  '上轮时间',
+  '经过时间',
+  '当前地点',
+  '姓名',
+  '性别',
+  '年龄',
+  '当前身份',
+  '与主角关系',
+  '人际关系',
+  '来源',
+]);
+
 /**
- * 渲染统一的两列键值表格（.st-sr-kv-table，v2.0.8 U3/U4/U5）
- * @param {Array<{ label: string; value: string }>} rows
- * @returns {HTMLTableElement}
+ * 渲染带圆角外框的两列键值表格（.st-sr-kv-card > .st-sr-kv-table），
+ * 支持每行右侧轻量化「✎」单格就地编辑（同一时间仅编辑一格，v2.0.9 T1/T4）。
+ * @param {Array<{ label: string; value: string; rawValue?: string; multiline?: boolean; onSave?: (nextVal: string) => Promise<void> }>} rows
+ * @param {{ onOpenEditor?: (closeFn: () => void) => void }} [opts]
+ * @returns {HTMLElement}
  */
-function createKvTable(rows) {
+function createKvTable(rows, opts = {}) {
+  const card = element('div', 'st-sr-kv-card');
   const table = document.createElement('table');
   table.className = 'st-sr-kv-table';
   const tbody = document.createElement('tbody');
+
   for (const r of rows) {
     const tr = document.createElement('tr');
+    tr.dataset.kvLabel = r.label;
     const th = document.createElement('th');
     th.scope = 'row';
     th.textContent = r.label;
     const td = document.createElement('td');
-    td.textContent = r.value;
+
+    const renderReadMode = () => {
+      td.replaceChildren();
+      const cell = element('div', 'st-sr-kv-cell');
+      const valSpan = element('span', 'st-sr-kv-val', r.value);
+      cell.append(valSpan);
+      if (typeof r.onSave === 'function') {
+        const editBtn = document.createElement('button');
+        editBtn.type = 'button';
+        editBtn.className = 'st-sr-kv-edit-btn';
+        editBtn.textContent = '✎';
+        editBtn.title = `编辑${r.label}`;
+        editBtn.setAttribute('aria-label', `编辑${r.label}`);
+        editBtn.addEventListener('click', (ev) => {
+          ev.stopPropagation();
+          openCellEditor();
+        });
+        cell.append(editBtn);
+      }
+      td.append(cell);
+    };
+
+    const openCellEditor = () => {
+      if (typeof r.onSave !== 'function') return;
+      opts.onOpenEditor?.(renderReadMode);
+
+      const initialVal =
+        typeof r.rawValue === 'string'
+          ? r.rawValue
+          : r.value === '暂无记录'
+            ? ''
+            : r.value;
+      const useMultiline =
+        r.multiline === true ||
+        (!SHORT_KV_LABELS.has(r.label) && (initialVal.length > 26 || initialVal.includes('\n')));
+
+      const form = document.createElement('form');
+      form.className = 'st-sr-kv-cell-editor';
+      /** @type {HTMLInputElement | HTMLTextAreaElement} */
+      let fieldEl;
+      if (useMultiline) {
+        const ta = document.createElement('textarea');
+        ta.rows = Math.max(3, Math.min(8, Math.ceil((initialVal.length || 40) / 22)));
+        ta.value = initialVal;
+        fieldEl = ta;
+      } else {
+        const inp = document.createElement('input');
+        inp.type = 'text';
+        inp.autocomplete = 'off';
+        inp.value = initialVal;
+        fieldEl = inp;
+      }
+      fieldEl.setAttribute('aria-label', `编辑${r.label}`);
+
+      const actions = element('div', 'st-sr-kv-cell-editor-actions');
+      const saveBtn = button('保存', () => form.requestSubmit());
+      const cancelBtn = button('取消', () => renderReadMode());
+      actions.append(saveBtn, cancelBtn);
+      form.append(fieldEl, actions);
+
+      form.addEventListener('submit', (ev) => {
+        ev.preventDefault();
+        saveBtn.disabled = true;
+        cancelBtn.disabled = true;
+        void Promise.resolve(r.onSave?.(fieldEl.value.trim())).catch(() => {
+          saveBtn.disabled = false;
+          cancelBtn.disabled = false;
+        });
+      });
+
+      td.replaceChildren(form);
+      fieldEl.focus();
+      if ('select' in fieldEl && !useMultiline) {
+        fieldEl.select();
+      }
+    };
+
+    renderReadMode();
     tr.append(th, td);
     tbody.append(tr);
   }
+
   table.append(tbody);
-  return table;
+  card.append(table);
+  return card;
 }
 
 /**
@@ -414,12 +647,27 @@ export function mountSituationPanel(root, hooks = {}) {
   let operationKind = null;
   /** @type {any} */
   let latestPendingProposal = null;
+  /** @type {(() => void) | null} */
+  let activeCellEditClose = null;
+
+  /** @param {() => void} closeFn */
+  function registerCellEditor(closeFn) {
+    if (activeCellEditClose && activeCellEditClose !== closeFn) {
+      try {
+        activeCellEditClose();
+      } catch {
+        // ignore
+      }
+    }
+    activeCellEditClose = closeFn;
+  }
 
   function clear() {
     generation++;
     operation?.abort();
     operation = null;
     operationKind = null;
+    activeCellEditClose = null;
     body.replaceChildren();
     if (subtitleEl) subtitleEl.textContent = '';
     if (footerSummary) footerSummary.textContent = '';
@@ -603,7 +851,7 @@ export function mountSituationPanel(root, hooks = {}) {
     titleInput.setAttribute('aria-label', '卡片标题');
     titleInput.value = text(entry.title || entry.name);
     const contentInput = document.createElement('textarea');
-    contentInput.rows = 3;
+    contentInput.rows = 7;
     contentInput.setAttribute('aria-label', '卡片正文');
     contentInput.value = String(entry.content || '');
     const btnRow = element('div', 'sr-sit-actions');
@@ -629,6 +877,52 @@ export function mountSituationPanel(root, hooks = {}) {
     });
     row.append(form);
     contentInput.focus();
+  }
+
+  /**
+   * 单格保存实时状态字段（全局 5 项 / 主角实时状态，不触发 LLM 请求，v2.0.9 T4）
+   * @param {'timeAndPlace' | 'root' | 'protagonist'} sectionKey
+   * @param {string} fieldKey
+   * @param {string} nextVal
+   */
+  function saveLiveSingleField(sectionKey, fieldKey, nextVal) {
+    return run(async (space, ctx) => {
+      await updateLiveStateFieldManual(space.spaceId, sectionKey, fieldKey, nextVal, ctx);
+      activeCellEditClose = null;
+      return '已保存到实时状态';
+    }, 'live');
+  }
+
+  /**
+   * 单格保存人物档案字段（仅修改目标行，其余字段无损保留，走 memspace 串行队列并标 userEdited: true，v2.0.9 T4）
+   * @param {string} spaceId
+   * @param {any} ent
+   * @param {string} targetLabel
+   * @param {string} nextVal
+   */
+  function saveCharacterSingleField(spaceId, ent, targetLabel, nextVal) {
+    return run(async () => {
+      const parsed = parseCharacterFieldsTable(ent);
+      const updated = parsed.map((r) => ({ ...r }));
+      const idx = updated.findIndex((r) => r.label === targetLabel);
+      const cleanVal = String(nextVal || '').trim();
+      if (idx >= 0) {
+        if (cleanVal) updated[idx].value = cleanVal;
+        else updated.splice(idx, 1);
+      } else if (cleanVal) {
+        updated.push({ label: targetLabel, value: cleanVal });
+      }
+      const nextContent = serializeCharacterFieldsTable(updated);
+      if (!nextContent) {
+        return '正文不能为空，未保存';
+      }
+      const res = await updateManagedMemoryBookEntry(spaceId, ent.entryId, {
+        title: ent.title || ent.name,
+        content: nextContent,
+      });
+      activeCellEditClose = null;
+      return res.ok ? '已保存（已标记手改保护）' : res.userMessage || '保存失败';
+    }, 'live');
   }
 
   /** @param {string} spaceId @param {any} entry */
@@ -795,24 +1089,50 @@ export function mountSituationPanel(root, hooks = {}) {
     }
   }
 
-  // ==================== 「全局」5 行键值表格详情页（v2.0.8 U3） ====================
+  // ==================== 「全局」5 行键值表格详情页（v2.0.8 U3 + v2.0.9 T4 单格编辑） ====================
   function renderStatusDetail(rec) {
     const s = rec.currentState || {};
     const tp = s.timeAndPlace && typeof s.timeAndPlace === 'object' ? s.timeAndPlace : {};
     const location = [text(tp.region), text(tp.scene)].filter(Boolean).join(' · ');
     const rows = [
-      { label: '当前时间', value: text(tp.currentDateTime) || '暂无记录' },
-      { label: '当前地点', value: location || '暂无记录' },
-      { label: '当前焦点', value: text(s.situationFocus) || '暂无记录' },
-      { label: '上轮时间', value: text(tp.previousDateTime) || '暂无记录' },
-      { label: '经过时间', value: text(tp.timeElapsed) || '暂无记录' },
+      {
+        label: '当前时间',
+        value: text(tp.currentDateTime) || '暂无记录',
+        rawValue: text(tp.currentDateTime),
+        onSave: (v) => saveLiveSingleField('timeAndPlace', 'currentDateTime', v),
+      },
+      {
+        label: '当前地点',
+        value: location || '暂无记录',
+        rawValue: location,
+        onSave: (v) => saveLiveSingleField('timeAndPlace', 'location', v),
+      },
+      {
+        label: '当前焦点',
+        value: text(s.situationFocus) || '暂无记录',
+        rawValue: text(s.situationFocus),
+        multiline: true,
+        onSave: (v) => saveLiveSingleField('root', 'situationFocus', v),
+      },
+      {
+        label: '上轮时间',
+        value: text(tp.previousDateTime) || '暂无记录',
+        rawValue: text(tp.previousDateTime),
+        onSave: (v) => saveLiveSingleField('timeAndPlace', 'previousDateTime', v),
+      },
+      {
+        label: '经过时间',
+        value: text(tp.timeElapsed) || '暂无记录',
+        rawValue: text(tp.timeElapsed),
+        onSave: (v) => saveLiveSingleField('timeAndPlace', 'timeElapsed', v),
+      },
     ];
     const wrap = element('div', 'sr-sit-table-wrap');
-    wrap.append(createKvTable(rows));
+    wrap.append(createKvTable(rows, { onOpenEditor: registerCellEditor }));
     body.append(wrap);
   }
 
-  // ==================== 独立「主角」表格化详情页（v2.0.8 U4） ====================
+  // ==================== 独立「主角」分区表格详情页（v2.0.9 T3/T4：实时状态 + 人物档案去重与单格编辑） ====================
   function renderProtagonistDetail(space, rec, ctx) {
     const s = rec.currentState || {};
     const p = s.protagonist && typeof s.protagonist === 'object' ? s.protagonist : {};
@@ -820,44 +1140,120 @@ export function mountSituationPanel(root, hooks = {}) {
     const protagonistName = extractProtagonistShortName(rec, ctx);
     const validChars = getValidCharacterEntities(space, ctx);
     const matchedEntity = findProtagonistCharacterEntity(validChars, protagonistName);
-
-    /** @type {Array<{ label: string; value: string }>} */
-    const rows = [];
-    const seenLabels = new Set();
-    const pushRow = (/** @type {string} */ label, /** @type {string} */ rawVal) => {
-      const val = text(rawVal).trim();
-      if (!val || EMPTY_FIELD_RE.test(val) || seenLabels.has(label)) return;
-      seenLabels.add(label);
-      rows.push({ label, value: val });
-    };
-
-    const nameAndRole = text(p.nameAndRole).trim();
-    if (protagonistName) pushRow('姓名', protagonistName);
-    if (nameAndRole && nameAndRole !== protagonistName) {
-      pushRow('身份职衔', nameAndRole);
-    }
-    if (p.age) pushRow('年龄', p.age);
-    if (p.condition) pushRow('当前状态', p.condition);
     const location = [text(tp.region), text(tp.scene)].filter(Boolean).join(' · ');
-    if (location) pushRow('当前地点', location);
-    if (p.recentStatus) pushRow('当前动向', p.recentStatus);
 
-    if (matchedEntity) {
-      const entityRows = parseCharacterFieldsTable(matchedEntity);
-      for (const er of entityRows) {
-        if (er.label === '姓名' || er.label === '姓名（含别名）' || er.label === '来源') continue;
-        pushRow(er.label, er.value);
+    // 若无独立记忆书档案卡且 nameAndRole 含括号内身份（如「陈森淼（青城外门弟子）」），剥离姓名后作为当前身份展示
+    const rawNameAndRole = text(p.nameAndRole).trim();
+    let strippedLiveRole = '';
+    if (!matchedEntity && rawNameAndRole && protagonistName && rawNameAndRole !== protagonistName) {
+      const parenRole = rawNameAndRole.match(/[（(]([^）)]+)[）)]/);
+      if (parenRole && parenRole[1].trim()) {
+        strippedLiveRole = parenRole[1].trim();
+      } else {
+        strippedLiveRole = rawNameAndRole
+          .replace(protagonistName, '')
+          .replace(/^[·•—\-，,、|/\s：:]+/, '')
+          .trim();
       }
     }
 
+    const entityRowsAll = matchedEntity ? parseCharacterFieldsTable(matchedEntity) : [];
+    const entityHasAge = entityRowsAll.some((r) => r.label === '年龄' && !EMPTY_FIELD_RE.test(r.value));
+
+    /** @type {Array<{ label: string; value: string; rawValue?: string; multiline?: boolean; onSave?: (v: string) => Promise<void> }>} */
+    const liveRows = [];
+    if (protagonistName) {
+      liveRows.push({
+        label: '姓名',
+        value: protagonistName,
+        rawValue: protagonistName,
+        onSave: (v) => saveLiveSingleField('protagonist', 'nameAndRole', v),
+      });
+    }
+    if (strippedLiveRole && !EMPTY_FIELD_RE.test(strippedLiveRole)) {
+      liveRows.push({
+        label: '当前身份',
+        value: strippedLiveRole,
+        rawValue: rawNameAndRole,
+        onSave: (v) => saveLiveSingleField('protagonist', 'nameAndRole', v),
+      });
+    }
+    if (p.age && !EMPTY_FIELD_RE.test(text(p.age)) && !entityHasAge) {
+      liveRows.push({
+        label: '年龄',
+        value: text(p.age),
+        rawValue: text(p.age),
+        onSave: (v) => saveLiveSingleField('protagonist', 'age', v),
+      });
+    }
+    if (p.condition && !EMPTY_FIELD_RE.test(text(p.condition))) {
+      liveRows.push({
+        label: '当前状态',
+        value: text(p.condition),
+        rawValue: text(p.condition),
+        multiline: true,
+        onSave: (v) => saveLiveSingleField('protagonist', 'condition', v),
+      });
+    }
+    if (location) {
+      liveRows.push({
+        label: '当前地点',
+        value: location,
+        rawValue: location,
+        onSave: (v) => saveLiveSingleField('timeAndPlace', 'location', v),
+      });
+    }
+    if (p.recentStatus && !EMPTY_FIELD_RE.test(text(p.recentStatus))) {
+      liveRows.push({
+        label: '当前动向',
+        value: text(p.recentStatus),
+        rawValue: text(p.recentStatus),
+        multiline: true,
+        onSave: (v) => saveLiveSingleField('protagonist', 'recentStatus', v),
+      });
+    }
+
     const wrap = element('div', 'sr-sit-table-wrap');
-    if (rows.length > 0) {
-      wrap.append(createKvTable(rows));
-    } else {
+    if (liveRows.length > 0) {
+      const liveTitle = element('h4', 'sr-sit-subtable-title', '实时状态');
+      liveTitle.dataset.protagonistSection = 'live';
+      wrap.append(liveTitle, createKvTable(liveRows, { onOpenEditor: registerCellEditor }));
+    } else if (!matchedEntity) {
       wrap.append(element('p', 'sr-sit-muted', '暂无主角实时状态，可点击下方「刷新状态」获取。'));
     }
 
     if (matchedEntity) {
+      const skipInArchive = new Set([
+        '姓名',
+        '姓名（含别名）',
+        '来源',
+        '当前地点',
+        '地点',
+        '最新近况',
+        '近况',
+        '近期动态',
+      ]);
+      const archiveRows = [];
+      for (const er of entityRowsAll) {
+        if (skipInArchive.has(er.label)) continue;
+        const displayLabel =
+          er.label === '与主角关系' || er.label === '关系' ? '人际关系' : er.label;
+        const sourceLabel = er.label;
+        archiveRows.push({
+          label: displayLabel,
+          value: er.value,
+          rawValue: er.value,
+          onSave: (v) => saveCharacterSingleField(space.spaceId, matchedEntity, sourceLabel, v),
+        });
+      }
+      if (archiveRows.length > 0) {
+        const archiveTitle = element('h4', 'sr-sit-subtable-title', '人物档案');
+        archiveTitle.dataset.protagonistSection = 'archive';
+        wrap.append(
+          archiveTitle,
+          createKvTable(archiveRows, { onOpenEditor: registerCellEditor }),
+        );
+      }
       const metaHint = element(
         'div',
         'sr-sit-detail-meta',
@@ -867,7 +1263,11 @@ export function mountSituationPanel(root, hooks = {}) {
       );
       const actions = element('div', 'sr-sit-actions');
       actions.append(
-        button('手改', () => openMemoryEntryEditor(wrap, space.spaceId, matchedEntity)),
+        button(
+          '全文编辑',
+          () => openMemoryEntryEditor(wrap, space.spaceId, matchedEntity),
+          'sr-sit-btn-subtle',
+        ),
       );
       wrap.append(metaHint, actions);
     }
@@ -1072,7 +1472,7 @@ export function mountSituationPanel(root, hooks = {}) {
     body.append(wrap);
   }
 
-  // ==================== 「人物」二级表格化详情页（v2.0.8 U5） ====================
+  // ==================== 「人物」二级表格化详情页（v2.0.8 U5 + v2.0.9 T4 单格编辑） ====================
   function renderCharacterDetail(space, ctx) {
     const validChars = getValidCharacterEntities(space, ctx);
     const ent = validChars.find((e) => e.entryId === selectedCharacterEntryId) || null;
@@ -1083,10 +1483,17 @@ export function mountSituationPanel(root, hooks = {}) {
       return null;
     }
 
-    const rows = parseCharacterFieldsTable(ent);
+    const parsedRows = parseCharacterFieldsTable(ent);
+    const editableRows = parsedRows.map((r) => ({
+      label: r.label,
+      value: r.value,
+      rawValue: r.value,
+      onSave: (/** @type {string} */ v) =>
+        saveCharacterSingleField(space.spaceId, ent, r.label, v),
+    }));
     const wrap = element('div', 'sr-sit-table-wrap');
-    if (rows.length > 0) {
-      wrap.append(createKvTable(rows));
+    if (editableRows.length > 0) {
+      wrap.append(createKvTable(editableRows, { onOpenEditor: registerCellEditor }));
     } else {
       wrap.append(element('p', 'sr-sit-muted', '暂无详细档案内容'));
     }
@@ -1098,7 +1505,11 @@ export function mountSituationPanel(root, hooks = {}) {
     );
     const actions = element('div', 'sr-sit-actions');
     actions.append(
-      button('手改', () => openMemoryEntryEditor(wrap, space.spaceId, ent)),
+      button(
+        '全文编辑',
+        () => openMemoryEntryEditor(wrap, space.spaceId, ent),
+        'sr-sit-btn-subtle',
+      ),
       button(ent.disableReason ? '恢复' : '停用', () => toggleMemoryEntry(space.spaceId, ent)),
     );
     wrap.append(statusLine, actions);
@@ -1404,6 +1815,7 @@ export function mountSituationPanel(root, hooks = {}) {
   }
 
   function selectView(/** @type {ArchiveView} */ next) {
+    activeCellEditClose = null;
     view = next;
     body.scrollTop = 0;
     void render();

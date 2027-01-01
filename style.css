@@ -2391,7 +2391,7 @@
   overflow-y: auto;
   overflow-x: hidden;
   overscroll-behavior: contain;
-  padding: 0 14px;
+  padding: 0 16px 0 14px;
   scrollbar-width: thin;
 }
 #st_sr_situation .sr-sit-section { padding: 14px 0; }
@@ -2919,18 +2919,35 @@
   text-overflow: ellipsis;
 }
 
-/* v2.0.8 U3/U4/U5：结构化双列键值表 */
+/* v2.0.9 T1/T3/T4：圆角外框键值表、左列防戳线、分区标题与单格就地编辑 */
 #st_sr_situation .sr-sit-table-wrap {
-  padding: 12px 0 14px;
+  padding: 12px 2px 14px 0;
+}
+
+#st_sr_situation .sr-sit-subtable-title {
+  margin: 0 0 7px 2px;
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  color: var(--sit-accent);
+  opacity: 0.92;
+}
+
+#st_sr_situation .sr-sit-subtable-title + .st-sr-kv-card {
+  margin-bottom: 14px;
+}
+
+#st_sr_situation .st-sr-kv-card {
+  border: 1px solid color-mix(in srgb, var(--sit-fg) 18%, var(--sit-line));
+  border-radius: 12px;
+  overflow: hidden;
+  background: rgba(255, 255, 255, 0.03);
+  box-sizing: border-box;
 }
 
 #st_sr_situation .st-sr-kv-table {
   width: 100%;
   border-collapse: collapse;
-  border: 1px solid var(--sit-line);
-  border-radius: 10px;
-  overflow: hidden;
-  background: rgba(255, 255, 255, 0.025);
   font-size: 13px;
   line-height: 1.5;
   table-layout: fixed;
@@ -2941,16 +2958,20 @@
 }
 
 #st_sr_situation .st-sr-kv-table th {
-  width: 88px;
-  padding: 8px 10px;
+  width: 82px;
+  padding: 9px 10px;
   text-align: left;
   vertical-align: top;
   font-weight: 600;
   font-size: 12px;
+  line-height: 1.38;
   color: var(--sit-accent);
-  background: rgba(255, 255, 255, 0.035);
+  background: rgba(255, 255, 255, 0.04);
   border-right: 1px solid var(--sit-line);
-  white-space: nowrap;
+  white-space: normal;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+  box-sizing: border-box;
 }
 
 #st_sr_situation .st-sr-kv-table td {
@@ -2958,7 +2979,100 @@
   vertical-align: top;
   word-break: break-word;
   overflow-wrap: anywhere;
+  box-sizing: border-box;
+}
+
+#st_sr_situation .st-sr-kv-cell {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+}
+
+#st_sr_situation .st-sr-kv-val {
+  flex: 1 1 auto;
+  min-width: 0;
   white-space: pre-wrap;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+}
+
+#st_sr_situation .st-sr-kv-edit-btn {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  min-width: 26px;
+  height: 26px;
+  min-height: 26px;
+  margin: -2px -4px 0 0;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--sit-fg);
+  opacity: 0.48;
+  font-size: 12px;
+  line-height: 1;
+}
+
+#st_sr_situation .st-sr-kv-edit-btn:hover,
+#st_sr_situation .st-sr-kv-edit-btn:focus-visible {
+  opacity: 1;
+  border-color: var(--sit-line);
+  background: rgba(255, 255, 255, 0.07);
+}
+
+#st_sr_situation .st-sr-kv-cell-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  width: 100%;
+  margin: 0;
+  align-items: stretch;
+}
+
+#st_sr_situation .st-sr-kv-cell-editor input,
+#st_sr_situation .st-sr-kv-cell-editor textarea {
+  width: 100%;
+  box-sizing: border-box;
+  min-height: 34px;
+  padding: 6px 8px;
+  font-size: 13px;
+  line-height: 1.45;
+  border-radius: 8px;
+  border: 1px solid var(--sit-accent);
+  background: rgba(0, 0, 0, 0.25);
+  color: inherit;
+  resize: vertical;
+}
+
+#st_sr_situation .st-sr-kv-cell-editor-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  justify-content: flex-end;
+}
+
+#st_sr_situation .st-sr-kv-cell-editor-actions button {
+  min-height: 28px;
+  padding: 0 10px;
+  font-size: 12px;
+  border-radius: 7px;
+}
+
+#st_sr_situation .sr-sit-btn-subtle {
+  min-height: 30px;
+  padding: 0 10px;
+  font-size: 12px;
+  opacity: 0.76;
+  background: transparent;
+}
+
+#st_sr_situation .sr-sit-btn-subtle:hover {
+  opacity: 1;
 }
 
 #st_sr_situation .sr-sit-detail-meta {

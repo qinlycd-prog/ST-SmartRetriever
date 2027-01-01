@@ -73,11 +73,11 @@ export const MEMORY_META_SCHEMA_VERSION = 1;
 const SPACE_RECORD_PREFIX = 'space_';
 
 /**
- * 构建手动/自动区间纪要联合提炼提示词（enableFactionCards 开启时追加势力局势卡字段）
+ * 构建手动/自动区间纪要联合提炼提示词（enableFactionCards 开启时追加势力局势卡字段，v2.0.9 T2 拆分简洁字段与年龄推算规则）
  * @param {boolean} enableFactionCards
  * @returns {string}
  */
-function buildManualSummarySystemPrompt(enableFactionCards) {
+export function buildManualSummarySystemPrompt(enableFactionCards) {
   const factionRule = enableFactionCards
     ? [
         '5. 势力与局势卡（factions，允许空数组 []）：',
@@ -85,9 +85,11 @@ function buildManualSummarySystemPrompt(enableFactionCards) {
         '   - 固定字段：name（势力名）、domain（控制地盘/业务领域）、stance（对主角立场）、recent_moves（最新动向）。',
       ].join('\n')
     : '';
+  const charSchema =
+    '{"entity_id":"","name":"规范姓名","aliases":[],"source_origin":"new_npc","gender":"","age":"","identity":"","appearance":"","intro":"","relationship":"","location":"","recent_status":"","key_experiences":[],"tone":"","quotes":[]}';
   const schemaJson = enableFactionCards
-    ? '{"title":"纪要标题","summary":"1-3句精炼纪要正文（非空）","tags":["关键词1"],"characters":[{"entity_id":"","name":"规范姓名","aliases":[],"source_origin":"new_npc","gender_age":"","identity":"","appearance_intro":"","relationship":"","location":"","recent_status":"","key_experiences":[],"tone":"","quotes":[]}],"quests":[{"entity_id":"","name":"任务名称","description":"","deadline_or_trigger":"","status":"进行中","progress":"","evidence_level":"计划"}],"factions":[{"entity_id":"","name":"势力名","aliases":[],"domain":"","stance":"","recent_moves":""}]}'
-    : '{"title":"纪要标题","summary":"1-3句精炼纪要正文（非空）","tags":["关键词1"],"characters":[{"entity_id":"","name":"规范姓名","aliases":[],"source_origin":"new_npc","gender_age":"","identity":"","appearance_intro":"","relationship":"","location":"","recent_status":"","key_experiences":[],"tone":"","quotes":[]}],"quests":[{"entity_id":"","name":"任务名称","description":"","deadline_or_trigger":"","status":"进行中","progress":"","evidence_level":"计划"}]}';
+    ? `{"title":"纪要标题","summary":"1-3句精炼纪要正文（非空）","tags":["关键词1"],"characters":[${charSchema}],"quests":[{"entity_id":"","name":"任务名称","description":"","deadline_or_trigger":"","status":"进行中","progress":"","evidence_level":"计划"}],"factions":[{"entity_id":"","name":"势力名","aliases":[],"domain":"","stance":"","recent_moves":""}]}`
+    : `{"title":"纪要标题","summary":"1-3句精炼纪要正文（非空）","tags":["关键词1"],"characters":[${charSchema}],"quests":[{"entity_id":"","name":"任务名称","description":"","deadline_or_trigger":"","status":"进行中","progress":"","evidence_level":"计划"}]}`;
 
   return [
     '你是精准的剧情纪要整理助手（同时负责实体记忆档案联动整理）。请仅根据用户提供的已完成可见对话区间，在同一次回复中联动提炼：区间剧情纪要（summary）、本区间出场角色动态卡提案（characters）与任务/约定卡提案（quests）。',
@@ -98,6 +100,8 @@ function buildManualSummarySystemPrompt(enableFactionCards) {
     '3. 角色动态卡（characters，允许空数组 []）：',
     '   - 严格遵循「出场才建卡」，严禁为本区间未实际出场、仅存在于世界书背景的人物建卡。',
     '   - 若对应角色已在【已有前尘实体清单】中出现（含换别名如“陆小姐/阿岚”），必须在 entity_id 填入其已有 entityId 以增量更新，严禁重复建卡。',
+    '   - 标准拆分字段：gender（性别）、age（年龄）、identity（当前身份）、appearance（外貌）、intro（简介）、relationship（与主角关系）、location（当前地点）、recent_status（最新近况）、key_experiences（关键经历）、tone（性格底色）、quotes（近期台词）。',
+    '   - 年龄推算与防幻觉规则：若世界书设定或聊天正文中出现人物具体岁数或出生年份，请结合【当前剧情时间】直接推算并输出准确年龄（剧情跨年时同步顺延）；若仅能看出大致阶段可写「约二十余岁」；若设定与正文均无任何年龄依据，age 必须留空 ""，严禁硬编或猜测具体岁数。',
     '   - 区分来源 source_origin：在静态卷宗已有设定的角色填 "lorebook"，本档新出场 NPC 填 "new_npc"。',
     '   - 对 "new_npc"：仅当该角色在本区间有直接发言时，在 quotes 中逐字摘抄 1–2 句最具代表性的原文台词；未直接发言则 quotes 填 []，严禁编造台词！',
     '   - 对 "lorebook"（卷宗已有角色）：严禁转抄原版世界书的静态人设、背景或既有语料，仅记录本档剧情的动态状态变化；若无重大心态转折或本档标志性新台词，tone 留空且 quotes 填 []。',
@@ -1746,9 +1750,13 @@ export async function extractManualSummaryProposal(getContextFn, params) {
   const seqNum = space.nextSeq || 1;
   const anchorPrefix = `纪要 #${seqNum} · ${startFloor}–${endFloor}层`;
 
+  const liveStateRec = await loadLiveStateForSpace(space.spaceId, ctx).catch(() => null);
+  const currentStoryTime = String(liveStateRec?.currentState?.timeAndPlace?.currentDateTime || '').trim();
+
   const userPayloadParts = [
     `【目标整理区间】：第 ${startFloor} 楼至第 ${endFloor} 楼（共 ${selectedFloors.length} 条可见消息）。`,
     `【建议标题锚点】：${anchorPrefix}`,
+    ...(currentStoryTime ? [`【当前剧情时间】：${currentStoryTime}`] : []),
   ];
   if (existingHintLines.length > 0) {
     userPayloadParts.push('', '【已有前尘实体清单（若再次出场或进度变化，请复用对应 entity_id 增量更新）】：', ...existingHintLines);

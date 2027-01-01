@@ -461,18 +461,42 @@ export function formatCharacterCardContent(fields) {
   const exps = Array.isArray(fields.keyExperiences) ? fields.keyExperiences.filter(Boolean) : [];
   const expText = exps.length > 0 ? exps.join('；') : '暂无';
 
-  return [
+  const gender = String(fields.gender || '').trim() || String(fields.genderAge || '').trim();
+  const age = String(fields.age || '').trim();
+  const appearance =
+    String(fields.appearance || '').trim() ||
+    String(fields.appearanceIntro || '').trim() ||
+    (fields.sourceOrigin === 'lorebook' ? '沿用卷宗原设' : '待补充');
+  const intro = String(fields.intro || '').trim();
+  const tone = String(fields.tone || '').trim();
+  const quoteLines = String(fields.recentQuotesText || '').trim();
+
+  const lines = [
     `姓名（含别名）：${nameDisplay}`,
     `来源：${sourceLabel}`,
-    `性别与年龄：${fields.genderAge || '未知'}`,
-    `当前身份：${fields.identity || '待补充'}`,
-    `外貌与一句介绍：${fields.appearanceIntro || (fields.sourceOrigin === 'lorebook' ? '沿用卷宗原设' : '待补充')}`,
-    `与主角关系：${fields.relationship || '待补充'}`,
-    `当前地点：${fields.location || '未知'}`,
-    `最新近况：${fields.recentStatus || '待补充'}`,
-    `本档关键经历：${expText}`,
-    `底色与语料：${fields.toneAndQuotes || (fields.sourceOrigin === 'lorebook' ? '沿用卷宗原设' : '暂无原话')}`,
-  ].join('\n');
+    `性别：${gender || '未知'}`,
+  ];
+  if (age && !/^(?:无|暂无|未知|待补充|n\/a|none|null)$/i.test(age)) {
+    lines.push(`年龄：${age}`);
+  }
+  lines.push(`当前身份：${fields.identity || '待补充'}`);
+  lines.push(`外貌：${appearance}`);
+  if (intro && !/^(?:无|暂无|未知|待补充|沿用卷宗原设|n\/a|none|null)$/i.test(intro)) {
+    lines.push(`简介：${intro}`);
+  }
+  lines.push(`与主角关系：${fields.relationship || '待补充'}`);
+  lines.push(`当前地点：${fields.location || '未知'}`);
+  lines.push(`最新近况：${fields.recentStatus || '待补充'}`);
+  lines.push(`关键经历：${expText}`);
+  if (tone && !/^(?:暂无原话|无|暂无)$/i.test(tone)) {
+    lines.push(`性格底色：${tone}`);
+  } else if (fields.sourceOrigin === 'lorebook' && !quoteLines) {
+    lines.push('性格底色：沿用卷宗原设');
+  }
+  if (quoteLines && !/^(?:暂无原话|无|暂无)$/i.test(quoteLines)) {
+    lines.push(`近期台词：${quoteLines}`);
+  }
+  return lines.join('\n');
 }
 
 /**
@@ -563,12 +587,29 @@ export function buildCharacterProposal(rawChar, ctxInfo) {
 
   const prevFields = existing?.fields && typeof existing.fields === 'object' ? existing.fields : {};
 
+  let gender = cleanField(rawChar.gender, 20) || prevFields.gender || '';
+  let age = cleanField(rawChar.age, 24) || prevFields.age || '';
   let genderAge = cleanField(rawChar.gender_age || rawChar.genderAge, 40) || prevFields.genderAge || '';
+  if (!gender && genderAge) {
+    const parts = genderAge
+      .split(/[，,、/\s·（(]+/)
+      .map((s) => s.replace(/[）)]+$/g, '').trim())
+      .filter(Boolean);
+    if (parts[0]) gender = parts[0];
+    if (!age && parts[1]) age = parts.slice(1).join(' ');
+  }
+  if (!genderAge && (gender || age)) {
+    genderAge = [gender, age].filter(Boolean).join('，');
+  }
+
   let identity = cleanField(rawChar.identity || rawChar.current_identity || rawChar.role, 80) || prevFields.identity || '';
-  let appearanceIntro =
-    cleanField(rawChar.appearance_intro || rawChar.appearanceIntro || rawChar.appearance, 140) ||
+  let appearance =
+    cleanField(rawChar.appearance, 140) ||
+    cleanField(rawChar.appearance_intro || rawChar.appearanceIntro, 140) ||
+    prevFields.appearance ||
     prevFields.appearanceIntro ||
     '';
+  let intro = cleanField(rawChar.intro || rawChar.brief_intro, 120) || prevFields.intro || '';
   const relationship =
     cleanField(rawChar.relationship || rawChar.relation || rawChar.relation_to_user, 100) ||
     prevFields.relationship ||
@@ -598,11 +639,14 @@ export function buildCharacterProposal(rawChar, ctxInfo) {
 
   if (sourceOrigin === 'lorebook') {
     // 卷宗已有角色：严禁转抄静态原设、背景或旧语料
-    if (appearanceIntro && isCopiedFromStaticLore(appearanceIntro, loreMatch.matchedEntries, ctxInfo.selectedFloors)) {
-      appearanceIntro = '沿用卷宗原设';
+    if (appearance && isCopiedFromStaticLore(appearance, loreMatch.matchedEntries, ctxInfo.selectedFloors)) {
+      appearance = '沿用卷宗原设';
     }
-    if (!appearanceIntro) {
-      appearanceIntro = '沿用卷宗原设';
+    if (!appearance) {
+      appearance = '沿用卷宗原设';
+    }
+    if (intro && isCopiedFromStaticLore(intro, loreMatch.matchedEntries, ctxInfo.selectedFloors)) {
+      intro = '';
     }
     if (tone && isCopiedFromStaticLore(tone, loreMatch.matchedEntries, ctxInfo.selectedFloors)) {
       tone = '';
@@ -610,27 +654,36 @@ export function buildCharacterProposal(rawChar, ctxInfo) {
     // 仅保留确实在本区间可见对话中命中的标志性新台词
     const verifiedLoreQuotes = quoteCheck.items.filter((q) => q.verified);
     const quoteParts = verifiedLoreQuotes.map((q) => `「${q.text}」（第 ${q.floor} 楼）`);
+    const cleanTone =
+      tone && !/^(?:沿用卷宗原设|无|暂无)$/i.test(tone)
+        ? tone
+        : prevFields.tone && prevFields.tone !== '暂无原话'
+          ? prevFields.tone
+          : '';
+    const recentQuotesText =
+      quoteParts.length > 0 ? quoteParts.join(' / ') : prevFields.recentQuotesText || '';
     const parts = [];
-    if (tone && !/^(?:沿用卷宗原设|无|暂无)$/i.test(tone)) parts.push(tone);
-    if (quoteParts.length > 0) parts.push(`本档新台词：${quoteParts.join(' / ')}`);
-    const mergedLoreTone =
-      parts.length > 0
-        ? parts.join('；')
-        : prevFields.toneAndQuotes && prevFields.toneAndQuotes !== '暂无原话'
-          ? prevFields.toneAndQuotes
-          : '沿用卷宗原设';
+    if (cleanTone) parts.push(cleanTone);
+    if (recentQuotesText) parts.push(`近期台词：${recentQuotesText}`);
+    const mergedLoreTone = parts.length > 0 ? parts.join('；') : '沿用卷宗原设';
 
     const fields = {
       name: canonicalName,
       aliases: mergedAliases,
       sourceOrigin,
+      gender,
+      age,
       genderAge,
       identity,
-      appearanceIntro,
+      appearance,
+      intro,
+      appearanceIntro: [appearance, intro].filter(Boolean).join('；'),
       relationship,
       location,
       recentStatus,
       keyExperiences,
+      tone: cleanTone || '沿用卷宗原设',
+      recentQuotesText,
       toneAndQuotes: mergedLoreTone,
       verifiedQuotes: verifiedLoreQuotes,
       unverifiedQuotes: [],
@@ -675,36 +728,43 @@ export function buildCharacterProposal(rawChar, ctxInfo) {
   const verifiedQuotes = Array.from(allVerifiedMap.values()).slice(-3);
   const unverifiedQuotes = quoteCheck.items.filter((q) => !q.verified);
 
-  /** @type {string[]} */
-  const toneParts = [];
-  if (tone && !/^(?:暂无原话|无|暂无)$/i.test(tone)) {
-    toneParts.push(tone);
-  }
+  const cleanTone =
+    tone && !/^(?:暂无原话|无|暂无)$/i.test(tone)
+      ? tone
+      : prevFields.tone && !/^(?:暂无原话|无|暂无)$/i.test(prevFields.tone)
+        ? prevFields.tone
+        : '';
+  const quoteParts = [];
   if (verifiedQuotes.length > 0) {
-    toneParts.push(
-      `原话：${verifiedQuotes.map((q) => `「${q.text}」（第 ${q.floor} 楼）`).join(' / ')}`,
-    );
+    quoteParts.push(verifiedQuotes.map((q) => `「${q.text}」（第 ${q.floor} 楼）`).join(' / '));
   }
   if (unverifiedQuotes.length > 0) {
-    toneParts.push(
-      `待核实原话（未匹配正文）：${unverifiedQuotes.map((q) => `「${q.text}」`).join(' / ')}`,
+    quoteParts.push(
+      `待核实（未匹配正文）：${unverifiedQuotes.map((q) => `「${q.text}」`).join(' / ')}`,
     );
   }
-  if (verifiedQuotes.length === 0 && unverifiedQuotes.length === 0) {
-    toneParts.push('暂无原话');
-  }
+  const recentQuotesText = quoteParts.join('；');
+  const toneParts = [];
+  if (cleanTone) toneParts.push(cleanTone);
+  if (recentQuotesText) toneParts.push(`近期台词：${recentQuotesText}`);
 
   const fields = {
     name: canonicalName,
     aliases: mergedAliases,
     sourceOrigin,
+    gender,
+    age,
     genderAge,
     identity,
-    appearanceIntro,
+    appearance,
+    intro,
+    appearanceIntro: [appearance, intro].filter(Boolean).join('；'),
     relationship,
     location,
     recentStatus,
     keyExperiences,
+    tone: cleanTone,
+    recentQuotesText,
     toneAndQuotes: toneParts.join('；'),
     verifiedQuotes,
     unverifiedQuotes,

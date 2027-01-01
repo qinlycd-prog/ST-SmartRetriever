@@ -13,7 +13,7 @@ import { getActiveProfile, getConfig, hasValidAuxiliaryCredentials } from './con
 import { getHostAccountHandle, getHostContext } from './hostAdapter.js';
 import { loadMemoryRecord, saveMemoryRecord } from './storage.js';
 import { requestAuxiliarySelection } from './apiClient.js';
-import { extractLiveStatePayload } from './parser.js';
+import { extractLiveStatePayload, sanitizeDiagnosticText } from './parser.js';
 import { estimateTokensConservative } from './promptBuilder.js';
 import { computeStableEntityId, normalizeEntityNameKey } from './memoryEntities.js';
 import { getActiveMemorySpaceId, getVisibleChatFloors } from './memoryManager.js';
@@ -970,6 +970,84 @@ export async function updateLiveStateOverrideManual(spaceId, targetId, patch, ct
     ...patch,
   };
   recomputeLiveStateEffectiveView(rec);
+  await persistLiveStateRecord(rec, ctx);
+  return rec;
+}
+
+/**
+ * 单格就地手改实时状态表字段（全局 5 项 / 主角实时状态，不触发 LLM 请求，v2.0.9 T4）
+ * @param {string} spaceId
+ * @param {'timeAndPlace' | 'root' | 'protagonist'} sectionKey
+ * @param {string} fieldKey
+ * @param {string} rawValue
+ * @param {any} [ctx]
+ * @returns {Promise<Record<string, any>>}
+ */
+export async function updateLiveStateFieldManual(
+  spaceId,
+  sectionKey,
+  fieldKey,
+  rawValue,
+  ctx = getHostContext(),
+) {
+  const rec = await loadLiveStateForSpace(spaceId, ctx);
+  if (!rec.currentState || typeof rec.currentState !== 'object') {
+    rec.currentState = createEmptyLiveStateData();
+  }
+  const cleanVal = sanitizeDiagnosticText(String(rawValue || '').trim(), {
+    maxChars: 240,
+    preserveNewlines: false,
+  });
+
+  if (sectionKey === 'timeAndPlace') {
+    if (!rec.currentState.timeAndPlace || typeof rec.currentState.timeAndPlace !== 'object') {
+      rec.currentState.timeAndPlace = createEmptyLiveStateData().timeAndPlace;
+    }
+    if (fieldKey === 'location') {
+      const parts = cleanVal
+        .split(/\s*[·・]\s*/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      if (parts.length >= 2) {
+        rec.currentState.timeAndPlace.region = parts[0];
+        rec.currentState.timeAndPlace.scene = parts.slice(1).join(' · ');
+      } else {
+        rec.currentState.timeAndPlace.region = parts[0] || '';
+        rec.currentState.timeAndPlace.scene = '';
+      }
+    } else if (
+      fieldKey === 'currentDateTime' ||
+      fieldKey === 'previousDateTime' ||
+      fieldKey === 'timeElapsed' ||
+      fieldKey === 'region' ||
+      fieldKey === 'scene'
+    ) {
+      rec.currentState.timeAndPlace[fieldKey] = cleanVal;
+    }
+  } else if (sectionKey === 'root' && fieldKey === 'situationFocus') {
+    rec.currentState.situationFocus = cleanVal;
+  } else if (sectionKey === 'protagonist') {
+    if (!rec.currentState.protagonist || typeof rec.currentState.protagonist !== 'object') {
+      rec.currentState.protagonist = createEmptyLiveStateData().protagonist;
+    }
+    if (
+      fieldKey === 'nameAndRole' ||
+      fieldKey === 'age' ||
+      fieldKey === 'condition' ||
+      fieldKey === 'recentStatus'
+    ) {
+      rec.currentState.protagonist[fieldKey] = cleanVal;
+    }
+  }
+
+  if (!rec.userEditedLiveFields || typeof rec.userEditedLiveFields !== 'object') {
+    rec.userEditedLiveFields = {};
+  }
+  rec.userEditedLiveFields[`${sectionKey}.${fieldKey}`] = {
+    value: cleanVal,
+    updatedAt: new Date().toISOString(),
+  };
+  rec.updatedAt = new Date().toISOString();
   await persistLiveStateRecord(rec, ctx);
   return rec;
 }
