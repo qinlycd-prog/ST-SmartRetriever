@@ -3081,6 +3081,96 @@
   opacity: 0.78;
 }
 
+/* v2.0.10 S2/S3：任务分组折叠、三态切换徽章与 AM/AR 分段视图 */
+#st_sr_situation .sr-sit-group-details {
+  margin-top: 10px;
+  border: 1px solid var(--sit-line);
+  border-radius: 11px;
+  padding: 6px 10px;
+  background: rgba(255, 255, 255, 0.02);
+}
+
+#st_sr_situation .sr-sit-group-details > summary {
+  cursor: pointer;
+  font-size: 12px;
+  font-weight: 650;
+  color: var(--sit-accent);
+  padding: 4px 2px;
+  user-select: none;
+}
+
+#st_sr_situation .sr-sit-group-details .sr-sit-char-list {
+  padding: 8px 0 4px;
+}
+
+#st_sr_situation .sr-sit-status-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 28px;
+  padding: 2px 10px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 650;
+  border: 1px solid color-mix(in srgb, var(--sit-accent) 45%, var(--sit-line));
+  background: rgba(146, 215, 202, 0.14);
+  color: var(--sit-accent);
+}
+
+#st_sr_situation .sr-sit-status-btn.is-shelved {
+  border-color: var(--sit-line);
+  background: rgba(255, 255, 255, 0.08);
+  color: inherit;
+  opacity: 0.85;
+}
+
+#st_sr_situation .sr-sit-status-btn.is-completed {
+  border-color: color-mix(in srgb, #6bd69b 45%, var(--sit-line));
+  background: rgba(107, 214, 155, 0.14);
+  color: #8ee5b4;
+}
+
+#st_sr_situation .sr-sit-detail-headbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+#st_sr_situation .sr-sit-ar-link-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 30px;
+  margin-top: 8px;
+  padding: 0 10px;
+  border-radius: 8px;
+  font-size: 12px;
+  border: 1px solid color-mix(in srgb, var(--sit-accent) 40%, var(--sit-line));
+  background: rgba(146, 215, 202, 0.1);
+  color: var(--sit-accent);
+}
+
+#st_sr_situation .sr-sit-linked-ar-box {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 10px;
+}
+
+#st_sr_situation .sr-sit-item-card-block {
+  margin-bottom: 14px;
+}
+
+#st_sr_situation .sr-sit-item-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin: 0 0 6px 2px;
+}
+
 /* v2.0.8 U5：人物一级简要列表 */
 #st_sr_situation .sr-sit-char-list {
   display: flex;

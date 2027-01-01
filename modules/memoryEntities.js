@@ -17,7 +17,7 @@ import { sanitizeDiagnosticText } from './parser.js';
  */
 
 /**
- * @typedef {'active' | 'completed' | 'failed'} QuestStatus
+ * @typedef {'active' | 'shelved' | 'completed' | 'failed'} QuestStatus
  */
 
 /**
@@ -42,9 +42,237 @@ import { sanitizeDiagnosticText } from './parser.js';
 
 const QUEST_STATUS_LABELS = Object.freeze({
   active: '进行中',
+  shelved: '搁置中',
   completed: '已完成',
-  failed: '已失效',
+  failed: '搁置中',
 });
+
+const UNICODE_ROMANS = ['', 'Ⅰ', 'Ⅱ', 'Ⅲ', 'Ⅳ', 'Ⅴ', 'Ⅵ', 'Ⅶ', 'Ⅷ', 'Ⅸ', 'Ⅹ', 'Ⅺ', 'Ⅻ'];
+const UNICODE_TO_ASCII_ROMAN = Object.freeze({
+  'Ⅰ': 'I',
+  'Ⅱ': 'II',
+  'Ⅲ': 'III',
+  'Ⅳ': 'IV',
+  'Ⅴ': 'V',
+  'Ⅵ': 'VI',
+  'Ⅶ': 'VII',
+  'Ⅷ': 'VIII',
+  'Ⅸ': 'IX',
+  'Ⅹ': 'X',
+  'Ⅺ': 'XI',
+  'Ⅻ': 'XII',
+});
+
+/**
+ * 正整数转规范 Unicode 罗马数字（1→Ⅰ, 2→Ⅱ, …, 12→Ⅻ，v2.0.10 S2）
+ * @param {number} num
+ * @returns {string}
+ */
+export function toRomanNumeral(num) {
+  const n = Math.max(1, Math.floor(Number(num) || 1));
+  if (n < UNICODE_ROMANS.length) return UNICODE_ROMANS[n];
+  const pairs = [
+    [1000, 'M'],
+    [900, 'CM'],
+    [500, 'D'],
+    [400, 'CD'],
+    [100, 'C'],
+    [90, 'XC'],
+    [50, 'L'],
+    [40, 'XL'],
+    [10, 'X'],
+    [9, 'IX'],
+    [5, 'V'],
+    [4, 'IV'],
+    [1, 'I'],
+  ];
+  let rem = n;
+  let out = '';
+  for (const [val, sym] of pairs) {
+    while (rem >= /** @type {number} */ (val)) {
+      out += sym;
+      rem -= /** @type {number} */ (val);
+    }
+  }
+  return out;
+}
+
+/**
+ * 解析 Unicode 或 ASCII 罗马数字（以及阿拉伯数字）为正整数（v2.0.10 S2）
+ * @param {string} raw
+ * @returns {number}
+ */
+export function parseRomanNumeral(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return 0;
+  if (/^\d+$/.test(s)) return parseInt(s, 10) || 0;
+  let ascii = '';
+  for (const ch of s) {
+    ascii += UNICODE_TO_ASCII_ROMAN[ch] || ch.toUpperCase();
+  }
+  if (!/^[IVXLCDM]+$/.test(ascii)) return 0;
+  const map = { I: 1, V: 5, X: 10, L: 50, C: 100, D: 500, M: 1000 };
+  let total = 0;
+  for (let i = 0; i < ascii.length; i += 1) {
+    const cur = map[ascii[i]] || 0;
+    const next = map[ascii[i + 1]] || 0;
+    total += cur < next ? -cur : cur;
+  }
+  return total > 0 ? total : 0;
+}
+
+/**
+ * 任务编号等价归一化（MQ-I / MQ.I / MQ_Ⅰ → MQ-Ⅰ；SQ.1 / sq_2 → SQ-1 / SQ-2，v2.0.10 S2）
+ * @param {string} rawCode
+ * @returns {string}
+ */
+export function normalizeQuestCode(rawCode) {
+  const s = String(rawCode || '').trim();
+  if (!s) return '';
+  const mq = s.match(/^MQ[\s._-]*([0-9IVXLCDMⅠⅡⅢⅣⅤⅥⅦⅧⅨⅩⅪⅫ]+)$/i);
+  if (mq) {
+    const n = parseRomanNumeral(mq[1]);
+    return n > 0 ? `MQ-${toRomanNumeral(n)}` : '';
+  }
+  const sq = s.match(/^SQ[\s._-]*(\d+)$/i);
+  if (sq) {
+    const n = parseInt(sq[1], 10);
+    return n > 0 ? `SQ-${n}` : '';
+  }
+  return '';
+}
+
+/**
+ * 从任务标题/名称中拆出规范编号、类型与纯净任务名（兼容 `MQ-Ⅰ_xxx`、`MQ.I_xxx`、`任务 · xxx`）
+ * @param {string} rawTitle
+ * @returns {{ code: string; type: 'main' | 'side' | ''; number: number; cleanName: string }}
+ */
+export function extractQuestCodeFromTitle(rawTitle) {
+  const trimmed = String(rawTitle || '')
+    .trim()
+    .replace(/^任务\s*[·:：-]\s*/, '')
+    .trim();
+  const m = trimmed.match(/^(MQ|SQ)[\s._-]*([0-9IVXLCDMⅠⅡⅢⅣⅤⅥⅦⅧⅨⅩⅪⅫ]+)(?:[\s_·:：-]+(.*))?$/i);
+  if (m) {
+    const prefix = m[1].toUpperCase();
+    const num = prefix === 'MQ' ? parseRomanNumeral(m[2]) : parseInt(m[2], 10) || 0;
+    if (num > 0) {
+      const code = prefix === 'MQ' ? `MQ-${toRomanNumeral(num)}` : `SQ-${num}`;
+      const cleanName = String(m[3] || '').trim();
+      return {
+        code,
+        type: prefix === 'MQ' ? 'main' : 'side',
+        number: num,
+        cleanName,
+      };
+    }
+  }
+  return { code: '', type: '', number: 0, cleanName: trimmed };
+}
+
+/**
+ * 由插件代码自增分配下一个规范任务编号（绝不让 AI 自己数数，v2.0.10 S2）
+ * @param {{ nextMqIndex?: number; nextSqIndex?: number }} counters
+ * @param {'main' | 'side'} questType
+ * @returns {string}
+ */
+export function allocateNextQuestCode(counters, questType) {
+  if (questType === 'main') {
+    const cur = Math.max(1, Math.floor(Number(counters.nextMqIndex) || 1));
+    counters.nextMqIndex = cur + 1;
+    return `MQ-${toRomanNumeral(cur)}`;
+  }
+  const cur = Math.max(1, Math.floor(Number(counters.nextSqIndex) || 1));
+  counters.nextSqIndex = cur + 1;
+  return `SQ-${cur}`;
+}
+
+/**
+ * 格式化展示用任务标题：`编号_任务名`
+ * @param {string} code
+ * @param {string} cleanName
+ * @returns {string}
+ */
+export function formatQuestTitleWithCode(code, cleanName) {
+  const normCode = normalizeQuestCode(code);
+  const name = String(cleanName || '').trim();
+  if (normCode && name) return `${normCode}_${name}`;
+  return normCode || name || '未命名任务';
+}
+
+/**
+ * 计算两段短语的二元组 Jaccard 相似度（用于搁置中任务原号复活防呆查重，v2.0.10 S2）
+ * @param {string} a
+ * @param {string} b
+ * @returns {number}
+ */
+function computeBigramSimilarity(a, b) {
+  const clean = (/** @type {string} */ s) =>
+    String(s || '')
+      .toLowerCase()
+      .replace(/[\s\p{P}\p{S}]+/gu, '');
+  const sa = clean(a);
+  const sb = clean(b);
+  if (!sa || !sb) return 0;
+  if (sa === sb) return 1;
+  if (sa.length >= 3 && sb.length >= 3 && (sa.includes(sb) || sb.includes(sa))) return 0.85;
+  const toBigrams = (/** @type {string} */ s) => {
+    const set = new Set();
+    if (s.length < 2) {
+      set.add(s);
+      return set;
+    }
+    for (let i = 0; i < s.length - 1; i += 1) {
+      set.add(s.slice(i, i + 2));
+    }
+    return set;
+  };
+  const ba = toBigrams(sa);
+  const bb = toBigrams(sb);
+  let inter = 0;
+  for (const g of ba) {
+    if (bb.has(g)) inter += 1;
+  }
+  const union = ba.size + bb.size - inter;
+  return union > 0 ? inter / union : 0;
+}
+
+/**
+ * 在「搁置中」任务清单中查找高度重合的任务，防止辅助 AI 误发 create 导致重复建单（v2.0.10 S2）
+ * @param {string} candidateName
+ * @param {string} candidateNature
+ * @param {ReadonlyArray<Record<string, any>>} shelvedQuests
+ * @returns {Record<string, any> | null}
+ */
+export function findSimilarShelvedQuest(candidateName, candidateNature, shelvedQuests) {
+  if (!candidateName || !Array.isArray(shelvedQuests) || shelvedQuests.length === 0) return null;
+  const parsedCand = extractQuestCodeFromTitle(candidateName);
+  const candClean = parsedCand.cleanName || candidateName;
+  let best = null;
+  let bestScore = 0;
+  for (const q of shelvedQuests) {
+    if (!q) continue;
+    const qCode = normalizeQuestCode(q.questCode || extractQuestCodeFromTitle(q.title || q.name || '').code);
+    if (parsedCand.code && qCode && parsedCand.code === qCode) {
+      return q;
+    }
+    const qClean = extractQuestCodeFromTitle(q.name || q.title || '').cleanName || String(q.name || q.title || '');
+    let score = computeBigramSimilarity(candClean, qClean);
+    const qDesc = String(q.description || q.fields?.description || '');
+    if (qDesc) {
+      score = Math.max(score, computeBigramSimilarity(candClean, qDesc) * 0.9);
+    }
+    const qNature = String(q.nature || q.fields?.nature || '');
+    if (candidateNature && qNature && computeBigramSimilarity(candidateNature, qNature) >= 0.5) {
+      score += 0.12;
+    }
+    if (score >= 0.42 && score > bestScore) {
+      bestScore = score;
+      best = q;
+    }
+  }
+  return best;
+}
 
 const QUEST_EVIDENCE_LABELS = Object.freeze({
   plan: '计划',
@@ -152,6 +380,14 @@ export function normalizeQuestStatus(raw) {
     return 'completed';
   }
   if (
+    s === 'shelved' ||
+    s === 'paused' ||
+    s === 'hold' ||
+    s === 'on_hold' ||
+    s === '搁置中' ||
+    s === '搁置' ||
+    s === '暂缓' ||
+    s === '挂起' ||
     s === 'failed' ||
     s === 'expired' ||
     s === 'cancelled' ||
@@ -164,7 +400,7 @@ export function normalizeQuestStatus(raw) {
     s === '已放弃' ||
     s === '已取消'
   ) {
-    return 'failed';
+    return 'shelved';
   }
   return 'active';
 }
@@ -500,20 +736,22 @@ export function formatCharacterCardContent(fields) {
 }
 
 /**
- * 格式化任务与约定卡的 6 个固定结构化字段正文 (§2.2.1)
+ * 格式化任务与约定卡的 4 个标准字段正文（描述 / 性质 / 时限 / 进度，v2.0.10 S2）
  * @param {Record<string, any>} fields
  * @returns {string}
  */
 export function formatQuestCardContent(fields) {
-  const status = normalizeQuestStatus(fields.questStatus);
-  const evidence = normalizeQuestEvidenceLevel(fields.evidenceLevel);
+  const rawDeadline = String(fields.deadline || fields.deadlineOrTrigger || '').trim();
+  const deadline =
+    !rawDeadline || /^(?:未明确|无|暂无|无明确时限|不限)$/i.test(rawDeadline)
+      ? '长期'
+      : rawDeadline;
+  const nature = String(fields.nature || fields.category || '').trim() || '事务 / 进展';
   return [
-    `名称：${fields.name || '未命名任务'}`,
     `描述：${fields.description || '待补充'}`,
-    `时限/触发条件：${fields.deadlineOrTrigger || '未明确'}`,
-    `状态：${getQuestStatusLabel(status)}`,
-    `当前进度：${fields.progress || '初始阶段'}`,
-    `证据力度：${getQuestEvidenceLabel(evidence)}`,
+    `性质：${nature}`,
+    `时限：${deadline}`,
+    `进度：${fields.progress || '初始阶段'}`,
   ].join('\n');
 }
 
@@ -812,26 +1050,101 @@ export function buildCharacterProposal(rawChar, ctxInfo) {
 export function buildQuestProposal(rawQuest, ctxInfo) {
   if (!rawQuest || typeof rawQuest !== 'object') return null;
 
-  const rawName = sanitizeDiagnosticText(
+  const rawTitleInput = sanitizeDiagnosticText(
     rawQuest.name || rawQuest.title || rawQuest.quest_name || '',
     { maxChars: 60, preserveNewlines: false },
   );
-  if (!rawName) return null;
+  const parsedInput = extractQuestCodeFromTitle(rawTitleInput);
+  const explicitCode = normalizeQuestCode(
+    rawQuest.code || rawQuest.questCode || rawQuest.quest_code || parsedInput.code || '',
+  );
+  const cleanName = parsedInput.cleanName || rawTitleInput;
+  if (!cleanName && !explicitCode) return null;
 
   const incomingAliases = cleanStringList(rawQuest.aliases || [], 4, 40)
-    .filter((a) => normalizeEntityNameKey(a) !== normalizeEntityNameKey(rawName));
+    .filter((a) => normalizeEntityNameKey(a) !== normalizeEntityNameKey(cleanName));
 
-  const existing = matchExistingEntity(ctxInfo.existingEntities, 'quest', {
-    entityId: rawQuest.entity_id || rawQuest.entityId || '',
-    name: rawName,
-    aliases: incomingAliases,
-  });
+  const existingQuests = (ctxInfo.existingEntities || []).filter((e) => e && e.kind === 'quest');
 
-  const canonicalName = existing?.name || rawName;
+  // 1. 优先按归一化编号匹配（MQ-I / MQ.I === MQ-Ⅰ，杜绝全半角分裂）
+  let existing = explicitCode
+    ? existingQuests.find((q) => {
+        const qCode = normalizeQuestCode(
+          q.questCode || q.fields?.questCode || extractQuestCodeFromTitle(q.title || q.name || '').code,
+        );
+        return qCode && qCode === explicitCode;
+      }) || null
+    : null;
+
+  // 2. 其次按 entityId / 规范名 / 别名匹配
+  if (!existing) {
+    existing = matchExistingEntity(ctxInfo.existingEntities, 'quest', {
+      entityId: rawQuest.entity_id || rawQuest.entityId || '',
+      name: cleanName,
+      aliases: incomingAliases,
+    });
+  }
+
+  const cleanField = (/** @type {any} */ v, maxChars = 200) =>
+    sanitizeDiagnosticText(typeof v === 'string' ? v : '', { maxChars, preserveNewlines: false });
+
+  const rawNature = cleanField(rawQuest.nature || rawQuest.category || rawQuest.domain, 24)
+    .replace(/^(?:主线任务|支线任务|主线|支线)\s*[·/:：-]?\s*/g, '')
+    .trim();
+
+  // 3. 代码层防呆查重：若未命中已有任务，检查是否与「搁置中」任务高度重合，命中则强制原号复活
+  const rawAction = String(rawQuest.action || '').trim().toLowerCase();
+  if (!existing) {
+    const shelvedPool = existingQuests.filter((q) => normalizeQuestStatus(q.questStatus) === 'shelved');
+    const similarShelved = findSimilarShelvedQuest(cleanName, rawNature, shelvedPool);
+    if (similarShelved) {
+      existing = similarShelved;
+    }
+  }
+
+  const canonicalName =
+    extractQuestCodeFromTitle(existing?.name || existing?.title || '').cleanName ||
+    existing?.name ||
+    cleanName ||
+    explicitCode;
+
+  const rawType = String(rawQuest.type || rawQuest.quest_type || rawQuest.questType || '').trim().toLowerCase();
+  /** @type {'main' | 'side'} */
+  const questType =
+    existing?.questType === 'main' ||
+    existing?.fields?.questType === 'main' ||
+    explicitCode.startsWith('MQ-') ||
+    parsedInput.type === 'main' ||
+    rawType === 'main' ||
+    rawType === 'mq' ||
+    rawType === '主线'
+      ? 'main'
+      : 'side';
+
+  // 编号归属：已有任务沿用原号（归一化）；若 AI 明确引用实时层已有编号做 update/shelve/reactivate 也沿用该归一化编号；仅新建任务由代码自增分配
+  let questCode =
+    normalizeQuestCode(
+      existing?.questCode ||
+        existing?.fields?.questCode ||
+        extractQuestCodeFromTitle(existing?.title || existing?.name || '').code,
+    ) || '';
+  if (!questCode && explicitCode && rawAction !== 'create') {
+    questCode = explicitCode;
+  }
+  if (!questCode) {
+    if (ctxInfo.questCounters && typeof ctxInfo.questCounters === 'object') {
+      questCode = allocateNextQuestCode(ctxInfo.questCounters, questType);
+    } else if (explicitCode) {
+      questCode = explicitCode;
+    } else {
+      questCode = questType === 'main' ? 'MQ-Ⅰ' : 'SQ-1';
+    }
+  }
+
   const mergedAliases = cleanStringList(
     [
       ...(existing?.aliases || []),
-      ...(normalizeEntityNameKey(rawName) !== normalizeEntityNameKey(canonicalName) ? [rawName] : []),
+      ...(cleanName && normalizeEntityNameKey(cleanName) !== normalizeEntityNameKey(canonicalName) ? [cleanName] : []),
       ...incomingAliases,
     ],
     6,
@@ -839,17 +1152,19 @@ export function buildQuestProposal(rawQuest, ctxInfo) {
   ).filter((a) => normalizeEntityNameKey(a) !== normalizeEntityNameKey(canonicalName));
 
   const prevFields = existing?.fields && typeof existing.fields === 'object' ? existing.fields : {};
-  const cleanField = (/** @type {any} */ v, maxChars = 200) =>
-    sanitizeDiagnosticText(typeof v === 'string' ? v : '', { maxChars, preserveNewlines: false });
 
   const description =
     cleanField(rawQuest.description || rawQuest.desc || rawQuest.summary, 240) ||
     prevFields.description ||
     '';
-  const deadlineOrTrigger =
+  const nature = rawNature || prevFields.nature || '事务 / 进展';
+  const rawDeadline =
     cleanField(rawQuest.deadline_or_trigger || rawQuest.deadlineOrTrigger || rawQuest.deadline || rawQuest.trigger, 120) ||
+    prevFields.deadline ||
     prevFields.deadlineOrTrigger ||
-    '未明确';
+    '';
+  const deadline =
+    !rawDeadline || /^(?:未明确|无|暂无|无明确时限|不限)$/i.test(rawDeadline) ? '长期' : rawDeadline;
   const progress =
     cleanField(rawQuest.progress || rawQuest.current_progress, 200) ||
     prevFields.progress ||
@@ -859,7 +1174,11 @@ export function buildQuestProposal(rawQuest, ctxInfo) {
     rawQuest.evidence_level || rawQuest.evidenceLevel || rawQuest.evidence || prevFields.evidenceLevel || 'plan',
   );
   let questStatus = normalizeQuestStatus(
-    rawQuest.status || rawQuest.quest_status || rawQuest.questStatus || prevFields.questStatus || 'active',
+    rawAction === 'shelve'
+      ? 'shelved'
+      : rawAction === 'reactivate'
+        ? 'active'
+        : rawQuest.status || rawQuest.quest_status || rawQuest.questStatus || (existing ? 'active' : prevFields.questStatus || 'active'),
   );
 
   // 防幻觉约束：计划 / 转述 / 推测 不得直接标为 已完成！
@@ -875,15 +1194,19 @@ export function buildQuestProposal(rawQuest, ctxInfo) {
 
   const fields = {
     name: canonicalName,
+    questCode,
+    questType,
     description,
-    deadlineOrTrigger,
+    nature,
+    deadline,
+    deadlineOrTrigger: deadline,
     questStatus,
     progress,
     evidenceLevel,
   };
   const mergedContent = formatQuestCardContent(fields);
-  const entityId = existing?.entityId || computeStableEntityId('quest', canonicalName);
-  const title = `任务 · ${canonicalName}`;
+  const entityId = existing?.entityId || computeStableEntityId('quest', `${questCode}_${canonicalName}`);
+  const title = formatQuestTitleWithCode(questCode, canonicalName);
   const userEditedConflict = Boolean(existing?.userEdited);
   const statusLabel = getQuestStatusLabel(questStatus);
 
@@ -891,6 +1214,8 @@ export function buildQuestProposal(rawQuest, ctxInfo) {
     kind: /** @type {const} */ ('quest'),
     action: existing ? /** @type {const} */ ('update') : /** @type {const} */ ('create'),
     entityId,
+    questCode,
+    questType,
     existingEntryId: existing?.entryId || '',
     existingUid: existing?.uid || 0,
     name: canonicalName,
@@ -901,7 +1226,7 @@ export function buildQuestProposal(rawQuest, ctxInfo) {
     content: userEditedConflict ? existing.content : mergedContent,
     suggestedContent: mergedContent,
     fields,
-    tags: cleanStringList(['任务', statusLabel, getQuestEvidenceLabel(evidenceLevel), canonicalName, ...mergedAliases], 8, 30),
+    tags: cleanStringList(['任务', questCode, statusLabel, nature, canonicalName, ...mergedAliases], 8, 30),
     hasUnverifiedQuotes: false,
     userEdited: Boolean(existing?.userEdited),
     userEditedConflict,

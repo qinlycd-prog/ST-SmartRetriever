@@ -1,7 +1,7 @@
 <div id="st_smart_retriever_settings" class="st-sr-root">
   <div class="inline-drawer">
     <div class="inline-drawer-toggle inline-drawer-header">
-          <b>ST-SmartRetriever 智能设定检索 (v2.0.9)</b>
+          <b>ST-SmartRetriever 智能设定检索 (v2.0.10)</b>
       <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
     </div>
 
@@ -11,7 +11,7 @@
         <div class="st-sr-entry-head">
           <div class="st-sr-entry-brand">
             <span class="st-sr-entry-title">ST-SmartRetriever</span>
-          <span id="st_sr_drawer_version_badge" class="st-sr-badge st-sr-badge-accent">v2.0.9</span>
+          <span id="st_sr_drawer_version_badge" class="st-sr-badge st-sr-badge-accent">v2.0.10</span>
           </div>
           <label class="checkbox_label st-sr-entry-switch" for="st_sr_enabled" title="启用/暂停 ST-SmartRetriever 生成前检索">
             <input id="st_sr_enabled" type="checkbox" />
@@ -78,7 +78,7 @@
           </svg>
         </button>
         <span class="st-sr-ws-brand-title">ST-SmartRetriever</span>
-        <span id="st_sr_ws_version_badge" class="st-sr-badge st-sr-badge-accent">v2.0.9</span>
+        <span id="st_sr_ws_version_badge" class="st-sr-badge st-sr-badge-accent">v2.0.10</span>
       </div>
 
       <div class="st-sr-ws-topbar-right">
@@ -784,10 +784,31 @@
                       <input id="st_sr_mem_auto_batch_floors" type="number" class="text_pole" min="4" max="8" step="1" value="6" />
                     </div>
                   </div>
+                  <div class="st-sr-grid-2" style="margin-top:8px;">
+                    <div class="st-sr-field">
+                      <label for="st_sr_quest_max_main">活跃主线上限（默认 3，仅计未完成）</label>
+                      <input id="st_sr_quest_max_main" type="number" class="text_pole" min="1" max="20" step="1" value="3" />
+                    </div>
+                    <div class="st-sr-field">
+                      <label for="st_sr_quest_max_side">活跃支线软上限（默认 6，0 为不限）</label>
+                      <input id="st_sr_quest_max_side" type="number" class="text_pole" min="0" max="50" step="1" value="6" />
+                    </div>
+                    <div class="st-sr-field">
+                      <label for="st_sr_archive_every_n">每轮存档 AR 频率（默认 1，0 为关闭）</label>
+                      <input id="st_sr_archive_every_n" type="number" class="text_pole" min="0" max="20" step="1" value="1" />
+                    </div>
+                  </div>
                   <label class="checkbox_label st-sr-check-row" for="st_sr_mem_enable_factions">
                     <input id="st_sr_mem_enable_factions" type="checkbox" />
                     <span>启用「势力局势卡」（民国/权谋/商战按需开启，日常向保持关闭省预算）</span>
                   </label>
+                  <details class="st-sr-sub-details" style="margin-top:8px;">
+                    <summary>辅助 AI 自定义过滤正则（可选兜底，日常留空）</summary>
+                    <div class="st-sr-field" style="margin-top:6px;">
+                      <label for="st_sr_custom_sanitize_regex">每行一条正则（支持 /pattern/flags，异常规则自动跳过）</label>
+                      <textarea id="st_sr_custom_sanitize_regex" class="text_pole" rows="3" placeholder="例如：/<custom_tag>[\s\S]*?<\/custom_tag>/gi"></textarea>
+                    </div>
+                  </details>
                 </div>
               </div>
             </div>

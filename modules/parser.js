@@ -490,11 +490,26 @@ export function extractMemorySummaryPayload(rawText) {
       .filter((/** @type {any} */ f) => f && typeof f === 'object' && !Array.isArray(f))
       .slice(0, 12);
 
+    const overviewText =
+      normalizeTextFieldValue(rawParsed.overview) ||
+      normalizeTextFieldValue(rawParsed.memo_overview) ||
+      normalizeTextFieldValue(rawParsed.brief) ||
+      (nestedSummary ? normalizeTextFieldValue(nestedSummary.overview) : '');
+    const timeSpanText =
+      normalizeTextFieldValue(rawParsed.time_span) ||
+      normalizeTextFieldValue(rawParsed.timeSpan) ||
+      (nestedSummary
+        ? normalizeTextFieldValue(nestedSummary.time_span) ||
+          normalizeTextFieldValue(nestedSummary.timeSpan)
+        : '');
+
     return {
       ok: true,
       rawPreview: '',
       data: {
         title: titleText,
+        overview: overviewText,
+        timeSpan: timeSpanText,
         summary: bodyText,
         tags: cleanTags,
         characters,
@@ -787,6 +802,14 @@ export function extractLiveStatePayload(rawText) {
       ? parsed.fact_events
       : [];
 
+  const arRaw =
+    (parsed.archiveRecord && typeof parsed.archiveRecord === 'object' && !Array.isArray(parsed.archiveRecord)
+      ? parsed.archiveRecord
+      : null) ||
+    (parsed.archive_record && typeof parsed.archive_record === 'object' && !Array.isArray(parsed.archive_record)
+      ? parsed.archive_record
+      : null);
+
   return {
     ok: true,
     data: {
@@ -807,13 +830,22 @@ export function extractLiveStatePayload(rawText) {
         .slice(0, 20),
       activeQuests: questsRaw
         .filter((/** @type {any} */ q) => q && typeof q === 'object' && !Array.isArray(q))
-        .slice(0, 15),
+        .slice(0, 20),
       situationFocus: normalizeTextFieldValue(
         parsed.situationFocus ?? parsed.situation_focus ?? '',
       ),
       factEvents: eventsRaw
         .filter((/** @type {any} */ e) => e && typeof e === 'object' && !Array.isArray(e))
-        .slice(0, 24),
+        .slice(0, 20),
+      archiveRecord: arRaw
+        ? {
+            timeSpan: normalizeTextFieldValue(arRaw.timeSpan ?? arRaw.time_span ?? ''),
+            summary: normalizeTextFieldValue(arRaw.summary ?? arRaw.brief ?? arRaw.content ?? ''),
+            keyDialogue: normalizeTextFieldValue(
+              arRaw.keyDialogue ?? arRaw.key_dialogue ?? arRaw.dialogue ?? '',
+            ),
+          }
+        : null,
     },
   };
 }

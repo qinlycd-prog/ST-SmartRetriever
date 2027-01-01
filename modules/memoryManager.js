@@ -57,6 +57,7 @@ import {
 import {
   formatLiveStateForPrompt,
   loadLiveStateForSpace,
+  markArchiveRecordsMergedIntoAm,
   reconcileLiveStateWithVisibleFloors,
   removeFinishedQuestsFromLiveState,
   restoreLiveStateRecordFromAnchorPayload,
@@ -73,11 +74,22 @@ export const MEMORY_META_SCHEMA_VERSION = 1;
 const SPACE_RECORD_PREFIX = 'space_';
 
 /**
- * 构建手动/自动区间纪要联合提炼提示词（enableFactionCards 开启时追加势力局势卡字段，v2.0.9 T2 拆分简洁字段与年龄推算规则）
+ * 构建手动/自动区间纪要联合提炼提示词（v2.0.10 S1-S4：跨预设防污染、记忆准入闸门、动态任务上限与原号复活、AM/AR 字段）
  * @param {boolean} enableFactionCards
+ * @param {Record<string, any>} [cfg]
  * @returns {string}
  */
-export function buildManualSummarySystemPrompt(enableFactionCards) {
+export function buildManualSummarySystemPrompt(enableFactionCards, cfg = {}) {
+  const maxMain = Math.max(1, Math.min(20, Math.floor(Number(cfg?.memoryConfig?.questMaxMain ?? 3) || 3)));
+  const rawMaxSide = cfg?.memoryConfig?.questMaxSide;
+  const maxSide = Number.isFinite(Number(rawMaxSide))
+    ? Math.max(0, Math.min(50, Math.floor(Number(rawMaxSide))))
+    : 6;
+  const sideLimitDesc =
+    maxSide === 0
+      ? '活跃支线数量不限制，但仍应合并同类琐碎项'
+      : `活跃支线软上限 ${maxSide} 条（超限时优先合并相近支线或将长期无进展的转入 action:"shelve" 搁置）`;
+
   const factionRule = enableFactionCards
     ? [
         '5. 势力与局势卡（factions，允许空数组 []）：',
@@ -87,16 +99,20 @@ export function buildManualSummarySystemPrompt(enableFactionCards) {
     : '';
   const charSchema =
     '{"entity_id":"","name":"规范姓名","aliases":[],"source_origin":"new_npc","gender":"","age":"","identity":"","appearance":"","intro":"","relationship":"","location":"","recent_status":"","key_experiences":[],"tone":"","quotes":[]}';
+  const questSchema =
+    '{"entity_id":"","code":"","type":"side","action":"update","name":"任务名称","description":"","nature":"","deadline":"长期","status":"进行中","progress":"","evidence_level":"计划"}';
   const schemaJson = enableFactionCards
-    ? `{"title":"纪要标题","summary":"1-3句精炼纪要正文（非空）","tags":["关键词1"],"characters":[${charSchema}],"quests":[{"entity_id":"","name":"任务名称","description":"","deadline_or_trigger":"","status":"进行中","progress":"","evidence_level":"计划"}],"factions":[{"entity_id":"","name":"势力名","aliases":[],"domain":"","stance":"","recent_moves":""}]}`
-    : `{"title":"纪要标题","summary":"1-3句精炼纪要正文（非空）","tags":["关键词1"],"characters":[${charSchema}],"quests":[{"entity_id":"","name":"任务名称","description":"","deadline_or_trigger":"","status":"进行中","progress":"","evidence_level":"计划"}]}`;
+    ? `{"title":"","time_span":"起止剧情时间","overview":"10-20字极简概括","summary":"客观完整的阶段剧情详述（仅总结不评价，非空）","tags":["关键词1"],"characters":[${charSchema}],"quests":[${questSchema}],"factions":[{"entity_id":"","name":"势力名","aliases":[],"domain":"","stance":"","recent_moves":""}]}`
+    : `{"title":"","time_span":"起止剧情时间","overview":"10-20字极简概括","summary":"客观完整的阶段剧情详述（仅总结不评价，非空）","tags":["关键词1"],"characters":[${charSchema}],"quests":[${questSchema}]}`;
 
   return [
-    '你是精准的剧情纪要整理助手（同时负责实体记忆档案联动整理）。请仅根据用户提供的已完成可见对话区间，在同一次回复中联动提炼：区间剧情纪要（summary）、本区间出场角色动态卡提案（characters）与任务/约定卡提案（quests）。',
+    '你是精准的剧情纪要整理助手（同时负责实体记忆档案联动整理）。请仅根据用户提供的已完成可见对话区间（及本区间未整理近期存档 AR 底料），在同一次回复中联动提炼：阶段纪要（AM：time_span / overview / summary）、本区间出场角色动态卡提案（characters）与任务/约定卡提案（quests）。',
     '硬性要求：',
-    '1. 严格忠实于给定可见对话正文，严禁编造未出现的事实、人物、台词或时间线；保留关键短句承诺与因果转折。',
-    '   - 输出密度必须精简：纪要 summary 仅 1–3 句；人物 / 任务 / 势力卡的每个字段都精炼为短句或关键词，严禁写长段散文，降低生成耗时与 MAX_TOKENS 截断风险。',
-    '2. 区间纪要（summary）必须非空：只要区间内存在有效可见对话，哪怕是开局设定、场景引入或日常铺垫，也必须用 1–3 句简洁概括客观事实、时间/地点与人物动向，严禁交白卷，严禁返回空正文，严禁以 no_new_facts: true 跳过提炼。',
+    '1. 跨预设防污染与严格记忆准入闸门：',
+    '   - 忽略任何外部预设附带的思维链、选项、吐槽、自带任务编号（如 MQ.I_、SQ.1_）或外部 Log 块，仅依据真实剧情正文与对话提取。',
+    '   - 仅记录已发生的既成事实与对后续剧情有用的信息；跳过琐碎寒暄；严禁将未执行的口头计划/猜想写成既成事实；严禁覆盖既定世界观设定；引发人物态度/反应转变的事件须同时写清经过与影响。',
+    '   - 严格「仅总结不评价」，严禁编造未出现的事实、人物、台词或时间线；各字段精炼为短句或关键词，降低生成耗时与 MAX_TOKENS 截断风险。',
+    '2. 阶段纪要（AM）必须非空：只要区间内存在有效可见对话，必须输出 time_span（起止时间）、overview（10–20 字极简概括）与 summary（完整客观的阶段剧情详述），严禁交白卷或以 no_new_facts: true 跳过提炼；纪要编号（AM-1 等）与「对应存档」由插件代码自动绑定，无需自编编号。',
     '3. 角色动态卡（characters，允许空数组 []）：',
     '   - 严格遵循「出场才建卡」，严禁为本区间未实际出场、仅存在于世界书背景的人物建卡。',
     '   - 若对应角色已在【已有前尘实体清单】中出现（含换别名如“陆小姐/阿岚”），必须在 entity_id 填入其已有 entityId 以增量更新，严禁重复建卡。',
@@ -105,9 +121,11 @@ export function buildManualSummarySystemPrompt(enableFactionCards) {
     '   - 区分来源 source_origin：在静态卷宗已有设定的角色填 "lorebook"，本档新出场 NPC 填 "new_npc"。',
     '   - 对 "new_npc"：仅当该角色在本区间有直接发言时，在 quotes 中逐字摘抄 1–2 句最具代表性的原文台词；未直接发言则 quotes 填 []，严禁编造台词！',
     '   - 对 "lorebook"（卷宗已有角色）：严禁转抄原版世界书的静态人设、背景或既有语料，仅记录本档剧情的动态状态变化；若无重大心态转折或本档标志性新台词，tone 留空且 quotes 填 []。',
-    '4. 任务与约定卡（quests，允许空数组 []）：',
-    '   - 一事一卡；若更新已有任务，在 entity_id 填入已有 entityId。',
-    '   - 必须严格区分证据力度 evidence_level（"计划" / "转述" / "推测" / "已承诺" / "已完成"）与状态 status（"进行中" / "已完成" / "已失效"），严禁把未经证实的口头计划、转述或主观推测直接标为 "已承诺" 或 "已完成"。',
+    `4. 任务与约定卡（quests，允许空数组 []；活跃主线上限 ${maxMain} 条，${sideLimitDesc}）：`,
+    '   - 仅影响主角命运或大局的长期核心目标才归 type:"main"（主线默认 1–2 条、宁缺毋滥），日常事务、单次社交或局部麻烦一律归 type:"side"。',
+    '   - 动作协议 action："update"（更新进度/完成）、"shelve"（转搁置）、"reactivate"（原号复活回进行中）、"create"（新建，code 留空由代码自动递增分配）。',
+    '   - 原号复活硬约束：新建任何任务前必须先核对【已有前尘实体清单】与【搁置中任务轻量索引】；只要新剧情属于某条搁置任务的延续或同一线索，严禁 "create"，必须使用 "reactivate" 恢复原编号并续写进度！',
+    '   - 4 个标准字段：description（目标与背景）、nature（2–8 字领域短标签，严禁写「主线任务/支线任务」）、deadline（明确时限，无明确时限统一写「长期」）、progress（当前最新进度）；严格区分 evidence_level（"计划"/"转述"/"推测"/"已承诺"/"已完成"）与 status（"进行中"/"搁置中"/"已完成"）。',
     ...(factionRule ? [factionRule] : []),
     `${enableFactionCards ? '6' : '5'}. 必须仅输出一个合法 JSON 对象（严禁输出额外解释），结构如下：`,
     schemaJson,
@@ -466,7 +484,7 @@ export function getVisibleChatFloors(ctx = getHostContext()) {
     const isUser = isUserMessage(msg);
     const isAssistant = !isUser && isAssistantMessage(msg);
     if (!isUser && !isAssistant) continue;
-    const cleanRaw = extractCleanVisibleText(msg);
+    const cleanRaw = extractCleanVisibleText(msg, ctx);
     if (cleanRaw === null) continue;
     const cleanText = stripPluginInjectedBlocks(cleanRaw);
     if (!cleanText) continue;
@@ -1753,6 +1771,47 @@ export async function extractManualSummaryProposal(getContextFn, params) {
   const liveStateRec = await loadLiveStateForSpace(space.spaceId, ctx).catch(() => null);
   const currentStoryTime = String(liveStateRec?.currentState?.timeAndPlace?.currentDateTime || '').trim();
 
+  // 收集本区间未归并的近期存档 AR 底料（供辅助 AI 归并生成 AM 与提取台词/经历，严禁直灌主 AI，v2.0.10 S3）
+  const unmergedArList = Array.isArray(liveStateRec?.archiveRecords)
+    ? liveStateRec.archiveRecords.filter((ar) => {
+        if (!ar || !ar.arCode || ar.mergedIntoAm) return false;
+        const fls = Array.isArray(ar.sourceFloors) ? ar.sourceFloors : [];
+        if (fls.length === 0) return true;
+        return fls.some((f) => Number(f) >= startFloor && Number(f) <= endFloor);
+      })
+    : [];
+  const linkedArIds = unmergedArList.map((ar) => ar.arCode);
+  const linkedArRange =
+    linkedArIds.length === 0
+      ? ''
+      : linkedArIds.length === 1
+        ? linkedArIds[0]
+        : `${linkedArIds[0]} ~ ${linkedArIds[linkedArIds.length - 1]}`;
+
+  // 收集搁置中任务轻量索引（书库 + 实时层合并去重）
+  const shelvedIndexLines = [];
+  const seenShelvedCodes = new Set();
+  for (const ent of existingEntities) {
+    if (ent.kind === 'quest' && ent.questStatus === 'shelved') {
+      const code = String(ent.questCode || ent.fields?.questCode || ent.title || '').trim();
+      if (code && seenShelvedCodes.has(code)) continue;
+      if (code) seenShelvedCodes.add(code);
+      shelvedIndexLines.push(
+        `- ${ent.title || ent.name}（${ent.fields?.nature || '未分类'} | ${String(ent.fields?.progress || '已搁置').slice(0, 40)}）`,
+      );
+    }
+  }
+  for (const sq of Array.isArray(liveStateRec?.currentState?.shelvedQuests)
+    ? liveStateRec.currentState.shelvedQuests
+    : []) {
+    const code = String(sq.questCode || sq.title || '').trim();
+    if (code && seenShelvedCodes.has(code)) continue;
+    if (code) seenShelvedCodes.add(code);
+    shelvedIndexLines.push(
+      `- ${sq.title || sq.name}（${sq.nature || '未分类'} | ${String(sq.progress || '已搁置').slice(0, 40)}）`,
+    );
+  }
+
   const userPayloadParts = [
     `【目标整理区间】：第 ${startFloor} 楼至第 ${endFloor} 楼（共 ${selectedFloors.length} 条可见消息）。`,
     `【建议标题锚点】：${anchorPrefix}`,
@@ -1760,6 +1819,23 @@ export async function extractManualSummaryProposal(getContextFn, params) {
   ];
   if (existingHintLines.length > 0) {
     userPayloadParts.push('', '【已有前尘实体清单（若再次出场或进度变化，请复用对应 entity_id 增量更新）】：', ...existingHintLines);
+  }
+  if (shelvedIndexLines.length > 0) {
+    userPayloadParts.push(
+      '',
+      '【搁置中任务轻量索引（若新剧情延续其中线索，必须用 action:"reactivate" 恢复原编号，严禁 create 重复建单）】：',
+      ...shelvedIndexLines.slice(0, 20),
+    );
+  }
+  if (unmergedArList.length > 0) {
+    userPayloadParts.push(
+      '',
+      `【本区间未整理近期存档 (AR) 底料（共 ${unmergedArList.length} 档：${linkedArRange}）】：`,
+      ...unmergedArList.map(
+        (ar) =>
+          `- [${ar.arCode}] (${ar.timeSpan || '时间未明'}) ${ar.summary}${ar.keyDialogue ? ` | 重要对话：${ar.keyDialogue}` : ''}`,
+      ),
+    );
   }
   userPayloadParts.push(
     '',
@@ -1824,7 +1900,7 @@ export async function extractManualSummaryProposal(getContextFn, params) {
 
   try {
     const res = await requestAuxiliarySelection(cfg, {
-      systemPrompt: buildManualSummarySystemPrompt(Boolean(cfg.memoryConfig?.enableFactionCards)),
+      systemPrompt: buildManualSummarySystemPrompt(Boolean(cfg.memoryConfig?.enableFactionCards), cfg),
       userPayload,
       entriesCount: selectedFloors.length,
       candidateIds: [],
@@ -1908,17 +1984,32 @@ export async function extractManualSummaryProposal(getContextFn, params) {
       };
     }
 
-    const finalTitle =
-      cleanModelTitle && cleanModelTitle.includes(`${startFloor}`) && cleanModelTitle.includes(`${endFloor}`)
-        ? cleanModelTitle
-        : cleanModelTitle
-          ? `${anchorPrefix} · ${cleanModelTitle}`
-          : anchorPrefix;
+    const nextAmNum = Math.max(
+      1,
+      Math.floor(Number(/** @type {any} */ (space).nextAmIndex) || (space.entries?.length || 0) + 1),
+    );
+    const amCode = `AM-${nextAmNum}`;
+    const cleanOverview = sanitizeDiagnosticText(
+      data.overview || cleanModelTitle || cleanSummary.slice(0, 24),
+      { maxChars: 60, preserveNewlines: false },
+    );
+    const cleanTimeSpan = sanitizeDiagnosticText(
+      data.timeSpan ||
+        (unmergedArList.length > 0
+          ? [unmergedArList[0].timeSpan, unmergedArList[unmergedArList.length - 1].timeSpan]
+              .filter(Boolean)
+              .join(' → ')
+          : currentStoryTime) ||
+        '',
+      { maxChars: 120, preserveNewlines: false },
+    );
+    const finalTitle = amCode;
 
     const rawTags = Array.isArray(data.tags) ? data.tags : [];
     const cleanTags = Array.from(
       new Set([
         '纪要',
+        amCode,
         `${startFloor}-${endFloor}层`,
         ...rawTags
           .map((/** @type {any} */ t) => sanitizeDiagnosticText(String(t || ''), { maxChars: 30 }))
@@ -1944,6 +2035,17 @@ export async function extractManualSummaryProposal(getContextFn, params) {
       characterProposals.push(builtChar);
     }
 
+    const questCounters = {
+      nextMqIndex: Math.max(
+        1,
+        Math.floor(Number(/** @type {any} */ (space).nextMqIndex) || Number(liveStateRec?.nextMqIndex) || 1),
+      ),
+      nextSqIndex: Math.max(
+        1,
+        Math.floor(Number(/** @type {any} */ (space).nextSqIndex) || Number(liveStateRec?.nextSqIndex) || 1),
+      ),
+    };
+
     /** @type {Array<Record<string, any>>} */
     const questProposals = [];
     const seenQuestEntityIds = new Set();
@@ -1952,6 +2054,7 @@ export async function extractManualSummaryProposal(getContextFn, params) {
         existingEntities,
         startFloor,
         endFloor,
+        questCounters,
       });
       if (!builtQuest || seenQuestEntityIds.has(builtQuest.entityId)) continue;
       seenQuestEntityIds.add(builtQuest.entityId);
@@ -2014,6 +2117,18 @@ export async function extractManualSummaryProposal(getContextFn, params) {
       entityProposals: [...characterProposals, ...questProposals, ...factionProposals],
       createdAt: now,
       updatedAt: now,
+      /** @type {any} */
+      amCode,
+      /** @type {any} */
+      timeSpan: cleanTimeSpan,
+      /** @type {any} */
+      overview: cleanOverview,
+      /** @type {any} */
+      linkedArIds,
+      /** @type {any} */
+      linkedArRange,
+      /** @type {any} */
+      questCounters,
       /** @type {any} */
       spaceId: space.spaceId,
       /** @type {any} */
@@ -2613,6 +2728,26 @@ export async function commitMemorySummaryProposal(getContextFn, proposalInput, o
     const prevBookSnapshot = JSON.parse(JSON.stringify(space));
     let committedEntities = [];
     try {
+      const pAny = /** @type {any} */ (pending);
+      if (pAny.amCode) {
+        const amNum = parseInt(String(pAny.amCode).replace(/^AM-/i, ''), 10) || 0;
+        if (amNum > 0) {
+          /** @type {any} */ (space).nextAmIndex = Math.max(
+            Number(/** @type {any} */ (space).nextAmIndex || 1),
+            amNum + 1,
+          );
+        }
+      }
+      if (pAny.questCounters && typeof pAny.questCounters === 'object') {
+        /** @type {any} */ (space).nextMqIndex = Math.max(
+          Number(/** @type {any} */ (space).nextMqIndex || 1),
+          Number(pAny.questCounters.nextMqIndex || 1),
+        );
+        /** @type {any} */ (space).nextSqIndex = Math.max(
+          Number(/** @type {any} */ (space).nextSqIndex || 1),
+          Number(pAny.questCounters.nextSqIndex || 1),
+        );
+      }
       committedEntities = applyConfirmedBatchToSpace(space, pending, null);
       await persistSpaceState(space);
     } catch (persistErr) {
@@ -2635,6 +2770,19 @@ export async function commitMemorySummaryProposal(getContextFn, proposalInput, o
         space,
         entry: pending,
       };
+    }
+
+    // 将本批次归并进 AM 的近期存档 AR 标记为已归并（v2.0.10 S3）
+    const committedArIds = Array.isArray(/** @type {any} */ (pending).linkedArIds)
+      ? /** @type {any} */ (pending).linkedArIds
+      : [];
+    const committedAmCode = String(/** @type {any} */ (pending).amCode || pending.title || '').trim();
+    if (committedArIds.length > 0 && committedAmCode) {
+      try {
+        await markArchiveRecordsMergedIntoAm(space.spaceId, committedArIds, committedAmCode, liveCtx);
+      } catch {
+        // ignore
+      }
     }
 
     const finishedQuestIds = committedEntities
@@ -3421,6 +3569,30 @@ export async function updateManagedMemoryBookEntry(spaceId, entryId, updates) {
     }
     target.title = nextTitle;
     target.content = cleanContent;
+    if (typeof updates?.questStatus === 'string' && updates.questStatus.trim()) {
+      target.questStatus = updates.questStatus.trim();
+      if (target.fields && typeof target.fields === 'object') {
+        target.fields.questStatus = target.questStatus;
+      }
+    }
+    if (typeof updates?.overview === 'string') {
+      target.overview = sanitizeDiagnosticText(updates.overview.trim(), {
+        maxChars: 120,
+        preserveNewlines: false,
+      });
+    }
+    if (typeof updates?.timeSpan === 'string') {
+      target.timeSpan = sanitizeDiagnosticText(updates.timeSpan.trim(), {
+        maxChars: 120,
+        preserveNewlines: false,
+      });
+    }
+    if (typeof updates?.linkedArRange === 'string') {
+      target.linkedArRange = sanitizeDiagnosticText(updates.linkedArRange.trim(), {
+        maxChars: 80,
+        preserveNewlines: false,
+      });
+    }
     target.userEdited = true;
     target.contentHash = computeSummaryContentHash(target.title, target.content);
     target.lastPluginContentHash = target.contentHash;
@@ -3442,6 +3614,45 @@ export async function updateManagedMemoryBookEntry(spaceId, entryId, updates) {
       return { ok: false, reason: 'memory_book_write_failed', userMessage: '手改记忆卡片写入 IndexedDB 核验失败，请重试。' };
     }
   });
+}
+
+/**
+ * 辅助 AI 定向精准还原：按已命中阶段纪要 AM 的「对应存档」指针读取对应 AR（含重要对话），
+ * 仅用于辅助侧细节核对，绝不将 AR 直灌主 AI 提示词（v2.0.10 S3-2）。
+ * @param {string} spaceId
+ * @param {Record<string, any>} memoEntry
+ * @param {any} [ctx]
+ * @returns {Promise<Array<Record<string, any>>>}
+ */
+export async function resolveLinkedArchiveRecordsForMemo(spaceId, memoEntry, ctx = getHostContext()) {
+  if (!spaceId || !memoEntry || typeof memoEntry !== 'object') return [];
+  const liveRec = await loadLiveStateForSpace(spaceId, ctx).catch(() => null);
+  const allAr = Array.isArray(liveRec?.archiveRecords) ? liveRec.archiveRecords : [];
+  if (allAr.length === 0) return [];
+
+  const linkedIds = Array.isArray(memoEntry.linkedArIds) ? memoEntry.linkedArIds.filter(Boolean) : [];
+  if (linkedIds.length > 0) {
+    const idSet = new Set(linkedIds);
+    return allAr.filter((ar) => ar && idSet.has(ar.arCode));
+  }
+
+  // 兜底：按 linkedArRange（如 "AR-1 ~ AR-5"）解析起止编号定向读取
+  const rangeStr = String(memoEntry.linkedArRange || '').trim();
+  const rangeMatch = rangeStr.match(/AR-(\d+)\s*[~～-]\s*AR-(\d+)/i);
+  if (rangeMatch) {
+    const lo = parseInt(rangeMatch[1], 10);
+    const hi = parseInt(rangeMatch[2], 10);
+    return allAr.filter((ar) => {
+      const n = parseInt(String(ar?.arCode || '').replace(/^AR-/i, ''), 10) || 0;
+      return n >= lo && n <= hi;
+    });
+  }
+  const singleMatch = rangeStr.match(/AR-(\d+)/i);
+  if (singleMatch) {
+    const code = `AR-${parseInt(singleMatch[1], 10)}`;
+    return allAr.filter((ar) => ar && ar.arCode === code);
+  }
+  return [];
 }
 
 /**

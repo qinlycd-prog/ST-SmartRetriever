@@ -15,21 +15,55 @@ import { loadMemoryRecord, saveMemoryRecord } from './storage.js';
 import { requestAuxiliarySelection } from './apiClient.js';
 import { extractLiveStatePayload, sanitizeDiagnosticText } from './parser.js';
 import { estimateTokensConservative } from './promptBuilder.js';
-import { computeStableEntityId, normalizeEntityNameKey } from './memoryEntities.js';
+import {
+  allocateNextQuestCode,
+  computeStableEntityId,
+  extractQuestCodeFromTitle,
+  findSimilarShelvedQuest,
+  formatQuestTitleWithCode,
+  normalizeEntityNameKey,
+  normalizeQuestCode,
+  normalizeQuestStatus,
+} from './memoryEntities.js';
 import { getActiveMemorySpaceId, getVisibleChatFloors } from './memoryManager.js';
 
 export const LIVE_STATE_RECORD_PREFIX = 'livestate_';
 export const MAX_LIVE_STATE_SNAPSHOTS = 20;
 
-const LIVE_STATE_SYSTEM_PROMPT = [
-  '你是精准的剧情实时状态表更新助手。请仅根据【上一份实时状态表】与【最新已完成可见对话】，输出更新后的 5 区块紧凑实时状态表 JSON。',
-  '硬性要求：',
-  '1. 严格忠实于给定可见对话正文，严禁编造未出现的物品、持有者、地点或时间；',
-  '2. 仅保留当前仍在生效的「进行中」任务（activeQuests）；已完结或已失效的任务请从 activeQuests 移出；',
-  '3. keyItems 仅记录关键剧情物品/凭证/重要财产及当前持有者（holder）；若发生持有权转交，务必在 factEvents 中记录 {"item_name":"物品名","attr":"holder","value":"新持有人"}；',
-  '4. 仅输出一个合法纯 JSON 对象（严禁额外解释），格式如下：',
-  '{"timeAndPlace":{"currentDateTime":"","timeElapsed":"","region":"","scene":""},"protagonist":{"nameAndRole":"","age":"","condition":"","recentStatus":""},"keyItems":[{"itemId":"","name":"","holder":"","status":""}],"activeQuests":[{"entityId":"","title":"","deadline":"","evidenceLevel":"进行中","progress":""}],"situationFocus":"","factEvents":[{"item_name":"","attr":"holder","value":""}]}',
-].join('\n');
+/**
+ * 动态构建高频实时状态表更新提示词（v2.0.10 S1-S4：跨预设防污染、可配任务上限与原号复活、AR 顺风车存档、物品 3 字段）
+ * @param {Record<string, any>} [cfg]
+ * @returns {string}
+ */
+export function buildLiveStateSystemPrompt(cfg = {}) {
+  const maxMain = Math.max(1, Math.min(20, Math.floor(Number(cfg?.memoryConfig?.questMaxMain ?? 3) || 3)));
+  const rawMaxSide = cfg?.memoryConfig?.questMaxSide;
+  const maxSide = Number.isFinite(Number(rawMaxSide)) ? Math.max(0, Math.min(50, Math.floor(Number(rawMaxSide)))) : 6;
+  const arEveryN = Number.isFinite(Number(cfg?.memoryConfig?.archiveRecordEveryNTurns))
+    ? Math.max(0, Math.min(20, Math.floor(Number(cfg.memoryConfig.archiveRecordEveryNTurns))))
+    : 1;
+  const sideLimitDesc =
+    maxSide === 0
+      ? '不限制活跃支线数量，但仍应避免琐碎重复'
+      : `活跃支线软上限 ${maxSide} 条（超限时优先合并相近支线或将长期无进展的转入 action:"shelve" 搁置）`;
+
+  return [
+    '你是精准的剧情实时状态表更新助手。请仅根据【上一份实时状态表】与【最新已完成可见对话】，输出更新后的紧凑实时状态表 JSON。',
+    '硬性要求：',
+    '1. 跨预设防污染与忠实正文：忽略任何外部预设附带的思维链、选项、吐槽、自带任务编号（如 MQ.I_、SQ.1_）或外部 Log 块，仅依据真实剧情正文与对话提取；严禁编造未出现的事实、物品或台词。',
+    '2. 关键物品（keyItems）：仅记录关键剧情物品/凭证/重要财产；字段含 name、holder、status、origin（来历：何时何地如何获得）、features（特征：外观与介绍）、usage（用途：实际作用或剧情影响）；若发生持有权转交，在 factEvents 记录 {"item_name":"物品名","attr":"holder","value":"新持有人"}。',
+    `3. 任务系统规则（activeQuests，活跃主线上限 ${maxMain} 条；${sideLimitDesc}）：`,
+    '   - 仅影响主角命运或大局的长期核心目标才归 type:"main"（主线默认 1–2 条、宁缺毋滥），日常事务、单次社交或局部麻烦一律归 type:"side"。',
+    '   - 动作协议 action：更新进度/完成用 "update"，转搁置用 "shelve"，恢复搁置任务用 "reactivate"，新建用 "create"（新建时 code 留空，由代码自动编号；更新/搁置/复活必须填原 code）。',
+    '   - 防重硬约束：新建任何任务前必须先核对【上一份实时状态表】与【搁置中任务轻量索引】；只要新剧情属于某条搁置任务的延续或同一线索，严禁 "create"，必须使用 "reactivate" 恢复原编号并续写进度！',
+    '   - 4 个标准字段：description（任务目标与背景）、nature（2–8 字领域短标签如「军务 / 整编」，严禁写「主线任务/支线任务」）、deadline（明确时限，无明确时限统一写「长期」）、progress（当前最新进度）；status 取 "进行中" / "搁置中" / "已完成"。',
+    arEveryN > 0
+      ? '4. 顺风车每轮存档（archiveRecord）：同次输出本轮细粒度存档（仅总结不评价，纯水寒暄无推进可留空 summary）：timeSpan（本轮起止剧情时间）、summary（客观浓缩本轮事件/新增物品/人物态度变化）、keyDialogue（仅摘录推进剧情、体现立场/承诺/伏笔的 1–2 句原话并标明说话人；无关键台词必须留空 ""，严禁抄写普通寒暄）。'
+      : '4. 当前已关闭每轮存档，archiveRecord 填 null。',
+    '5. 仅输出一个合法纯 JSON 对象（严禁额外解释），格式如下：',
+    '{"timeAndPlace":{"currentDateTime":"","timeElapsed":"","region":"","scene":""},"protagonist":{"nameAndRole":"","age":"","condition":"","recentStatus":""},"keyItems":[{"itemId":"","name":"","holder":"","status":"","origin":"","features":"","usage":""}],"activeQuests":[{"entityId":"","code":"","type":"side","action":"update","title":"","description":"","nature":"","deadline":"长期","status":"进行中","progress":""}],"situationFocus":"","factEvents":[{"item_name":"","attr":"holder","value":""}],"archiveRecord":{"timeSpan":"","summary":"","keyDialogue":""}}',
+  ].join('\n');
+}
 
 /** @type {Map<string, any>} */
 const liveStateRuntimeCache = new Map();
@@ -556,6 +590,20 @@ export async function reconcileLiveStateWithVisibleFloors(spaceId, ctx = getHost
     }
   }
 
+  // 回滚超出当前可见楼层的近期存档 AR（支持删楼/重生成回滚，v2.0.10 S3）
+  if (Array.isArray(rec.archiveRecords) && rec.archiveRecords.length > 0) {
+    const beforeAr = rec.archiveRecords.length;
+    rec.archiveRecords = rec.archiveRecords.filter((ar) => {
+      if (!ar || typeof ar !== 'object') return false;
+      const floors = Array.isArray(ar.sourceFloors) ? ar.sourceFloors : [];
+      if (floors.length === 0) return true;
+      return floors.every((fl) => Number(fl) <= maxFloor);
+    });
+    if (rec.archiveRecords.length !== beforeAr) {
+      changed = true;
+    }
+  }
+
   recomputeLiveStateEffectiveView(rec, {
     maxValidFloor: maxFloor,
     disabledEntityIds: opts.disabledEntityIds,
@@ -690,16 +738,33 @@ export async function updateLiveStateForTurn(getContextFn, spaceId, opts = {}) {
       name: it.name,
       holder: it.holder,
       status: it.status,
+      origin: it.origin || '',
+      features: it.features || '',
+      usage: it.usage || '',
     })),
     activeQuests: (rec.currentState.activeQuests || []).filter((q) => !q.userDisabled).map((q) => ({
       entityId: q.entityId,
+      code: q.questCode || extractQuestCodeFromTitle(q.title || '').code || '',
+      type: q.questType || 'side',
       title: q.title,
-      deadline: q.deadline,
-      evidenceLevel: q.evidenceLevel,
-      progress: q.progress,
+      description: q.description || '',
+      nature: q.nature || '',
+      deadline: q.deadline || '长期',
+      progress: q.progress || '',
     })),
     situationFocus: rec.currentState.situationFocus || '',
   };
+
+  // 搁置中任务轻量索引（仅传给辅助 AI，严禁直灌主 AI，v2.0.10 S2）
+  const prevShelvedQuests = Array.isArray(rec.currentState.shelvedQuests)
+    ? rec.currentState.shelvedQuests.filter((q) => q && !q.userDisabled)
+    : [];
+  const shelvedIndexLines = prevShelvedQuests.slice(0, 20).map((q) => {
+    const code = normalizeQuestCode(q.questCode || extractQuestCodeFromTitle(q.title || '').code);
+    const cleanName = extractQuestCodeFromTitle(q.title || q.name || '').cleanName || q.title || '';
+    const titleStr = formatQuestTitleWithCode(code, cleanName);
+    return `- ${titleStr}（${q.nature || '未分类'} | ${String(q.progress || '已搁置').slice(0, 40)}）`;
+  });
 
   // 宿主事件可能迟到。每次外发和应用响应前重读实际会话与本次更新依赖的可见楼层。
   const stillCurrent = () => {
@@ -713,13 +778,23 @@ export async function updateLiveStateForTurn(getContextFn, spaceId, opts = {}) {
     });
   };
 
-  const userPrompt = [
+  const userPromptParts = [
     `【上一份实时状态表（已核对至第 ${rec.checkedFloor || 0} 楼）】：`,
     JSON.stringify(compactPrevState),
+  ];
+  if (shelvedIndexLines.length > 0) {
+    userPromptParts.push(
+      '',
+      '【搁置中任务轻量索引（若新剧情延续其中线索，必须使用 action:"reactivate" 恢复原编号，严禁 create 重复建单）】：',
+      ...shelvedIndexLines,
+    );
+  }
+  userPromptParts.push(
     '',
     `【最新已完成可见轮次（截至第 ${latestFloor.floor} 楼）】：`,
     turnText,
-  ].join('\n');
+  );
+  const userPrompt = userPromptParts.join('\n');
 
   const isBeforeSend = triggerSource === 'before_send';
   const beforeSendTimeoutMs = Math.max(
@@ -745,7 +820,7 @@ export async function updateLiveStateForTurn(getContextFn, spaceId, opts = {}) {
   });
 
   const auxRes = await requestAuxiliarySelection(cfg, {
-    systemPrompt: LIVE_STATE_SYSTEM_PROMPT,
+    systemPrompt: buildLiveStateSystemPrompt(cfg),
     userPayload: userPrompt,
     entriesCount: recentTurnFloors.length,
     candidateIds: [],
@@ -838,6 +913,9 @@ export async function updateLiveStateForTurn(getContextFn, spaceId, opts = {}) {
       name: itemName,
       holder,
       status: String(rawItem.status || '持有中').trim(),
+      origin: String(rawItem.origin || prevItem?.origin || '').trim(),
+      features: String(rawItem.features || prevItem?.features || '').trim(),
+      usage: String(rawItem.usage || prevItem?.usage || '').trim(),
       lastChangedFloor: latestFloor.floor,
     });
   }
@@ -867,23 +945,112 @@ export async function updateLiveStateForTurn(getContextFn, spaceId, opts = {}) {
     }
   }
 
-  const nextQuests = [];
+  // 任务编码自增、归一化匹配与搁置中任务原号复活（v2.0.10 S2）
+  const questCounters = {
+    nextMqIndex: Math.max(1, Number(rec.nextMqIndex) || 1),
+    nextSqIndex: Math.max(1, Number(rec.nextSqIndex) || 1),
+  };
+  const allPrevQuests = [
+    ...(Array.isArray(rec.currentState.activeQuests) ? rec.currentState.activeQuests : []),
+    ...prevShelvedQuests,
+  ];
+
+  const nextActiveQuests = [];
+  const nextShelvedMap = new Map(
+    prevShelvedQuests.map((sq) => [sq.entityId, { ...sq, status: 'shelved' }]),
+  );
+
   for (const rawQ of data.activeQuests) {
-    const title = String(rawQ.title || rawQ.name || '').trim();
-    if (!title) continue;
-    const statusRaw = String(rawQ.status || '进行中').trim();
-    if (statusRaw === '已完成' || statusRaw === '已失效' || statusRaw === 'completed' || statusRaw === 'failed') {
+    const rawTitle = String(rawQ.title || rawQ.name || '').trim();
+    const parsedT = extractQuestCodeFromTitle(rawTitle);
+    const explicitCode = normalizeQuestCode(rawQ.code || rawQ.questCode || parsedT.code || '');
+    const cleanName = parsedT.cleanName || rawTitle;
+    if (!cleanName && !explicitCode) continue;
+
+    const action = String(rawQ.action || '').trim().toLowerCase();
+    const rawNature = String(rawQ.nature || rawQ.category || '')
+      .replace(/^(?:主线任务|支线任务|主线|支线)\s*[·/:：-]?\s*/g, '')
+      .trim();
+
+    let matched =
+      (explicitCode &&
+        allPrevQuests.find((p) => {
+          const pc = normalizeQuestCode(p.questCode || extractQuestCodeFromTitle(p.title || '').code);
+          return pc && pc === explicitCode;
+        })) ||
+      allPrevQuests.find((p) => rawQ.entityId && p.entityId === rawQ.entityId) ||
+      null;
+
+    // 防呆查重：若未匹配已有任务，检查是否与搁置中任务高度重合 → 强制原号复活
+    if (!matched) {
+      matched = findSimilarShelvedQuest(cleanName, rawNature, prevShelvedQuests);
+    }
+
+    const rawStatus =
+      action === 'shelve'
+        ? 'shelved'
+        : action === 'reactivate'
+          ? 'active'
+          : normalizeQuestStatus(rawQ.status || 'active');
+
+    if (rawStatus === 'completed') {
+      if (matched) nextShelvedMap.delete(matched.entityId);
       continue;
     }
-    const entityId = String(rawQ.entityId || rawQ.entity_id || computeStableEntityId('quest', title)).trim();
-    nextQuests.push({
+
+    const rawType = String(rawQ.type || rawQ.questType || '').trim().toLowerCase();
+    /** @type {'main' | 'side'} */
+    const questType =
+      matched?.questType === 'main' ||
+      explicitCode.startsWith('MQ-') ||
+      parsedT.type === 'main' ||
+      rawType === 'main' ||
+      rawType === 'mq' ||
+      rawType === '主线'
+        ? 'main'
+        : 'side';
+
+    let questCode =
+      normalizeQuestCode(
+        matched?.questCode || extractQuestCodeFromTitle(matched?.title || '').code,
+      ) || '';
+    if (!questCode) {
+      questCode = allocateNextQuestCode(questCounters, questType);
+    }
+
+    const finalCleanName =
+      cleanName || extractQuestCodeFromTitle(matched?.title || '').cleanName || questCode;
+    const entityId =
+      matched?.entityId ||
+      String(rawQ.entityId || rawQ.entity_id || computeStableEntityId('quest', `${questCode}_${finalCleanName}`)).trim();
+    const rawDeadline = String(rawQ.deadline || rawQ.deadline_or_trigger || matched?.deadline || '').trim();
+    const deadline =
+      !rawDeadline || /^(?:未明确|无|暂无|无明确时限|不限)$/i.test(rawDeadline) ? '长期' : rawDeadline;
+
+    const questObj = {
       entityId,
-      title,
-      deadline: String(rawQ.deadline || rawQ.deadline_or_trigger || '').trim(),
-      evidenceLevel: String(rawQ.evidenceLevel || rawQ.evidence_level || '进行中').trim(),
-      progress: String(rawQ.progress || '').trim(),
-    });
+      questCode,
+      questType,
+      title: formatQuestTitleWithCode(questCode, finalCleanName),
+      name: finalCleanName,
+      description: String(rawQ.description || rawQ.desc || matched?.description || '').trim(),
+      nature: rawNature || matched?.nature || '事务 / 进展',
+      deadline,
+      progress: String(rawQ.progress || matched?.progress || '').trim(),
+      status: rawStatus,
+      evidenceLevel: String(rawQ.evidenceLevel || rawQ.evidence_level || matched?.evidenceLevel || '进行中').trim(),
+    };
+
+    if (rawStatus === 'shelved') {
+      nextShelvedMap.set(entityId, questObj);
+    } else {
+      nextShelvedMap.delete(entityId);
+      nextActiveQuests.push(questObj);
+    }
   }
+
+  rec.nextMqIndex = questCounters.nextMqIndex;
+  rec.nextSqIndex = questCounters.nextSqIndex;
 
   const prevCurrentDateTime = String(rec.currentState?.timeAndPlace?.currentDateTime || '').trim();
   const prevPreviousDateTime = String(rec.currentState?.timeAndPlace?.previousDateTime || '').trim();
@@ -892,11 +1059,43 @@ export async function updateLiveStateForTurn(getContextFn, spaceId, opts = {}) {
     previousDateTime: prevCurrentDateTime || prevPreviousDateTime,
   };
 
+  // 顺风车每轮细粒度存档 AR（0 额外请求，严格遵守可配频率，绝不直灌主 AI，v2.0.10 S3）
+  const arEveryN = Number.isFinite(Number(cfg.memoryConfig?.archiveRecordEveryNTurns))
+    ? Math.max(0, Math.min(20, Math.floor(Number(cfg.memoryConfig.archiveRecordEveryNTurns))))
+    : 1;
+  if (!Array.isArray(rec.archiveRecords)) rec.archiveRecords = [];
+  if (arEveryN > 0 && data.archiveRecord && data.archiveRecord.summary) {
+    const turnsSince = Number(rec.turnsSinceLastAr || 0) + 1;
+    if (turnsSince >= arEveryN) {
+      const nextArNum = Math.max(1, Math.floor(Number(rec.nextArIndex) || 1));
+      const arCode = `AR-${nextArNum}`;
+      const timeSpan =
+        data.archiveRecord.timeSpan ||
+        [prevCurrentDateTime, nextTimeAndPlace.currentDateTime].filter(Boolean).join(' → ') ||
+        nextTimeAndPlace.currentDateTime ||
+        '';
+      rec.archiveRecords.push({
+        arCode,
+        sourceFloors: recentTurnFloors.map((f) => f.floor),
+        timeSpan,
+        summary: data.archiveRecord.summary,
+        keyDialogue: data.archiveRecord.keyDialogue || '',
+        mergedIntoAm: '',
+        createdAt: new Date().toISOString(),
+      });
+      rec.nextArIndex = nextArNum + 1;
+      rec.turnsSinceLastAr = 0;
+    } else {
+      rec.turnsSinceLastAr = turnsSince;
+    }
+  }
+
   rec.currentState = {
     timeAndPlace: nextTimeAndPlace,
     protagonist: data.protagonist,
     keyItems: nextItems,
-    activeQuests: nextQuests,
+    activeQuests: nextActiveQuests,
+    shelvedQuests: Array.from(nextShelvedMap.values()),
     situationFocus: data.situationFocus,
     checkedFloor: latestFloor.floor,
     replyFingerprint: latestFp,
@@ -1047,6 +1246,131 @@ export async function updateLiveStateFieldManual(
     value: cleanVal,
     updatedAt: new Date().toISOString(),
   };
+  rec.updatedAt = new Date().toISOString();
+  await persistLiveStateRecord(rec, ctx);
+  return rec;
+}
+
+/**
+ * 单格就地手改近期存档 AR（绝不触发 LLM 请求，v2.0.10 S3）
+ * @param {string} spaceId
+ * @param {string} arCode
+ * @param {{ timeSpan?: string; summary?: string; keyDialogue?: string }} patch
+ * @param {any} [ctx]
+ */
+export async function updateArchiveRecordManual(spaceId, arCode, patch, ctx = getHostContext()) {
+  const rec = await loadLiveStateForSpace(spaceId, ctx);
+  if (!Array.isArray(rec.archiveRecords)) rec.archiveRecords = [];
+  const target = rec.archiveRecords.find((ar) => ar && ar.arCode === arCode);
+  if (!target) return rec;
+  if (typeof patch.timeSpan === 'string') {
+    target.timeSpan = sanitizeDiagnosticText(patch.timeSpan.trim(), { maxChars: 120, preserveNewlines: false });
+  }
+  if (typeof patch.summary === 'string') {
+    target.summary = sanitizeDiagnosticText(patch.summary.trim(), { maxChars: 400, preserveNewlines: true });
+  }
+  if (typeof patch.keyDialogue === 'string') {
+    target.keyDialogue = sanitizeDiagnosticText(patch.keyDialogue.trim(), { maxChars: 300, preserveNewlines: true });
+  }
+  target.userEdited = true;
+  rec.updatedAt = new Date().toISOString();
+  await persistLiveStateRecord(rec, ctx);
+  return rec;
+}
+
+/**
+ * 将已归并进阶段纪要 AM 的 AR 存档标记为已归并（v2.0.10 S3）
+ * @param {string} spaceId
+ * @param {string[]} arCodes
+ * @param {string} amCode
+ * @param {any} [ctx]
+ */
+export async function markArchiveRecordsMergedIntoAm(spaceId, arCodes, amCode, ctx = getHostContext()) {
+  if (!spaceId || !Array.isArray(arCodes) || arCodes.length === 0 || !amCode) return;
+  const rec = await loadLiveStateForSpace(spaceId, ctx);
+  if (!Array.isArray(rec.archiveRecords) || rec.archiveRecords.length === 0) return;
+  const codeSet = new Set(arCodes);
+  let changed = false;
+  for (const ar of rec.archiveRecords) {
+    if (ar && codeSet.has(ar.arCode) && ar.mergedIntoAm !== amCode) {
+      ar.mergedIntoAm = amCode;
+      changed = true;
+    }
+  }
+  if (changed) {
+    rec.updatedAt = new Date().toISOString();
+    await persistLiveStateRecord(rec, ctx);
+  }
+}
+
+/**
+ * 单格就地手改物品字段（holder / status / origin / features / usage，v2.0.10 S4）
+ * @param {string} spaceId
+ * @param {string} itemId
+ * @param {'holder' | 'status' | 'origin' | 'features' | 'usage'} fieldKey
+ * @param {string} rawValue
+ * @param {any} [ctx]
+ */
+export async function updateLiveItemFieldManual(spaceId, itemId, fieldKey, rawValue, ctx = getHostContext()) {
+  const cleanVal = sanitizeDiagnosticText(String(rawValue || '').trim(), {
+    maxChars: 240,
+    preserveNewlines: false,
+  });
+  if (fieldKey === 'holder') {
+    return updateLiveStateOverrideManual(spaceId, itemId, { holder: cleanVal }, ctx);
+  }
+  const rec = await loadLiveStateForSpace(spaceId, ctx);
+  const target = (rec.currentState?.keyItems || []).find((it) => it && it.itemId === itemId);
+  if (!target) return rec;
+  target[fieldKey] = cleanVal;
+  target.userEdited = true;
+  rec.updatedAt = new Date().toISOString();
+  await persistLiveStateRecord(rec, ctx);
+  return rec;
+}
+
+/**
+ * 单格就地手改或切换实时层任务状态（active / shelved / completed，v2.0.10 S2）
+ * @param {string} spaceId
+ * @param {string} entityId
+ * @param {{ description?: string; nature?: string; deadline?: string; progress?: string; status?: 'active' | 'shelved' | 'completed' }} patch
+ * @param {any} [ctx]
+ */
+export async function updateLiveQuestManual(spaceId, entityId, patch, ctx = getHostContext()) {
+  const rec = await loadLiveStateForSpace(spaceId, ctx);
+  if (!rec.currentState || typeof rec.currentState !== 'object') return rec;
+  const activeList = Array.isArray(rec.currentState.activeQuests) ? rec.currentState.activeQuests : [];
+  const shelvedList = Array.isArray(rec.currentState.shelvedQuests) ? rec.currentState.shelvedQuests : [];
+  let idxActive = activeList.findIndex((q) => q && q.entityId === entityId);
+  let idxShelved = shelvedList.findIndex((q) => q && q.entityId === entityId);
+  let target = idxActive >= 0 ? activeList[idxActive] : idxShelved >= 0 ? shelvedList[idxShelved] : null;
+  if (!target) return rec;
+
+  const clean = (/** @type {any} */ v, max = 240) =>
+    sanitizeDiagnosticText(String(v || '').trim(), { maxChars: max, preserveNewlines: false });
+  if (typeof patch.description === 'string') target.description = clean(patch.description, 240);
+  if (typeof patch.nature === 'string') target.nature = clean(patch.nature, 40) || '事务 / 进展';
+  if (typeof patch.deadline === 'string') target.deadline = clean(patch.deadline, 80) || '长期';
+  if (typeof patch.progress === 'string') target.progress = clean(patch.progress, 240);
+  target.userEdited = true;
+
+  if (patch.status) {
+    const nextSt = normalizeQuestStatus(patch.status);
+    target.status = nextSt;
+    if (nextSt === 'shelved') {
+      if (idxActive >= 0) activeList.splice(idxActive, 1);
+      if (idxShelved < 0) shelvedList.push(target);
+    } else if (nextSt === 'active') {
+      if (idxShelved >= 0) shelvedList.splice(idxShelved, 1);
+      if (idxActive < 0) activeList.push(target);
+    } else if (nextSt === 'completed') {
+      if (idxActive >= 0) activeList.splice(idxActive, 1);
+      if (idxShelved >= 0) shelvedList.splice(idxShelved, 1);
+    }
+    rec.currentState.activeQuests = activeList;
+    rec.currentState.shelvedQuests = shelvedList;
+  }
+
   rec.updatedAt = new Date().toISOString();
   await persistLiveStateRecord(rec, ctx);
   return rec;

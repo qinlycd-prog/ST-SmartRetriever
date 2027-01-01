@@ -2795,6 +2795,10 @@ function syncFormFromConfig() {
   setVal('st_sr_mem_auto_every_n', cfg.memoryConfig?.autoSummarizeEveryNTurns ?? 6);
   setVal('st_sr_mem_auto_min_chars', cfg.memoryConfig?.autoSummarizeMinChars ?? 600);
   setVal('st_sr_mem_auto_batch_floors', cfg.memoryConfig?.autoMemoryBatchMaxFloors ?? 6);
+  setVal('st_sr_quest_max_main', cfg.memoryConfig?.questMaxMain ?? 3);
+  setVal('st_sr_quest_max_side', cfg.memoryConfig?.questMaxSide ?? 6);
+  setVal('st_sr_archive_every_n', cfg.memoryConfig?.archiveRecordEveryNTurns ?? 1);
+  setVal('st_sr_custom_sanitize_regex', cfg.memoryConfig?.customSanitizeRegex || '');
   setCheck('st_sr_mem_enable_factions', Boolean(cfg.memoryConfig?.enableFactionCards));
 
   setCheck('st_sr_mock_enabled', cfg.stage1Mock?.enabled);
@@ -4466,6 +4470,54 @@ function bindPanelControls() {
       d.memoryConfig.autoMemoryBatchMaxFloors = Math.max(4, Math.min(8, Math.floor(Number(v) || 6)));
     },
     { bumpVersion: true, reason: 'auto_memory_batch_floors_changed' },
+  );
+
+  bindValue(
+    'st_sr_quest_max_main',
+    (d, _ch, v) => {
+      if (!d.memoryConfig || typeof d.memoryConfig !== 'object') {
+        d.memoryConfig = {};
+      }
+      d.memoryConfig.questMaxMain = Math.max(1, Math.min(20, Math.floor(Number(v) || 3)));
+    },
+    { bumpVersion: true, reason: 'quest_max_main_changed' },
+  );
+
+  bindValue(
+    'st_sr_quest_max_side',
+    (d, _ch, v) => {
+      if (!d.memoryConfig || typeof d.memoryConfig !== 'object') {
+        d.memoryConfig = {};
+      }
+      const n = Number(v);
+      d.memoryConfig.questMaxSide = Number.isFinite(n) ? Math.max(0, Math.min(50, Math.floor(n))) : 6;
+    },
+    { bumpVersion: true, reason: 'quest_max_side_changed' },
+  );
+
+  bindValue(
+    'st_sr_archive_every_n',
+    (d, _ch, v) => {
+      if (!d.memoryConfig || typeof d.memoryConfig !== 'object') {
+        d.memoryConfig = {};
+      }
+      const n = Number(v);
+      d.memoryConfig.archiveRecordEveryNTurns = Number.isFinite(n)
+        ? Math.max(0, Math.min(20, Math.floor(n)))
+        : 1;
+    },
+    { bumpVersion: true, reason: 'archive_record_freq_changed' },
+  );
+
+  bindValue(
+    'st_sr_custom_sanitize_regex',
+    (d, _ch, v) => {
+      if (!d.memoryConfig || typeof d.memoryConfig !== 'object') {
+        d.memoryConfig = {};
+      }
+      d.memoryConfig.customSanitizeRegex = typeof v === 'string' ? v.slice(0, 2000) : '';
+    },
+    { bumpVersion: true, reason: 'custom_sanitize_regex_changed' },
   );
 
   bindValue(

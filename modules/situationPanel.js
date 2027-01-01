@@ -16,11 +16,22 @@ import {
   verifyBatchSourceIntegrity,
 } from './memoryManager.js';
 import {
+  extractQuestCodeFromTitle,
+  formatQuestCardContent,
+  formatQuestTitleWithCode,
+  getQuestStatusLabel,
+  normalizeQuestCode,
+  normalizeQuestStatus,
+} from './memoryEntities.js';
+import {
   loadLiveStateForSpace,
   reconcileLiveStateWithVisibleFloors,
   resolveMultiHopFactValue,
   setLiveStateFactDisabled,
   subscribeLiveState,
+  updateArchiveRecordManual,
+  updateLiveItemFieldManual,
+  updateLiveQuestManual,
   updateLiveStateFieldManual,
   updateLiveStateForTurn,
   updateLiveStateOverrideManual,
@@ -590,18 +601,20 @@ const HUB_ICONS = Object.freeze({
 });
 
 /**
- * @typedef {'hub' | 'status' | 'protagonist' | 'items' | 'quests' | 'characters' | 'character_detail' | 'factions' | 'summaries'} ArchiveView
+ * @typedef {'hub' | 'status' | 'protagonist' | 'items' | 'quests' | 'quest_detail' | 'characters' | 'character_detail' | 'factions' | 'summaries' | 'summary_detail'} ArchiveView
  */
 
 const DETAIL_TITLES = Object.freeze({
   status: '全局',
   protagonist: '主角',
   items: '关键物品',
-  quests: '任务追踪',
+  quests: '任务',
+  quest_detail: '任务详情',
   characters: '人物',
   character_detail: '人物详情',
   factions: '势力局势',
-  summaries: '前尘纪要',
+  summaries: '纪要',
+  summary_detail: '纪要详情',
 });
 
 /**
@@ -636,8 +649,10 @@ export function mountSituationPanel(root, hooks = {}) {
   /** @type {ArchiveView} */
   let view = 'hub';
   let selectedCharacterEntryId = '';
-  /** @type {'all' | 'active' | 'completed'} */
-  let questFilter = 'all';
+  let selectedQuestKey = '';
+  let selectedSummaryEntryId = '';
+  /** @type {'am' | 'ar'} */
+  let summaryTab = 'am';
   /** @type {'desc' | 'asc'} */
   let summarySort = 'desc';
   let generating = false;
@@ -1274,38 +1289,87 @@ export function mountSituationPanel(root, hooks = {}) {
     body.append(wrap);
   }
 
+  // ==================== 「物品」外框表格详情页（v2.0.10 S4：来历/特征/用途 3 字段 + 单格 ✎ 编辑） ====================
   function renderItemsDetail(rec) {
     const s = rec.currentState || {};
     const disabled = new Set(rec.disabledFactIds || []);
-    const group = section(body, '关键物品');
     const facts = s.keyItems || [];
+    const wrap = element('div', 'sr-sit-table-wrap');
     if (!facts.length) {
-      group.append(element('p', 'sr-sit-muted', '暂无关键物品记录'));
+      wrap.append(element('p', 'sr-sit-muted', '暂无关键物品记录'));
+      body.append(wrap);
       return;
     }
     for (const fact of facts) {
       const target = fact.itemId;
-      const row = element('article', 'sr-sit-row');
       const held = fact.needsReverify || fact.userDisabled;
-      const value = [fact.holder, fact.status];
-      row.append(
-        element('strong', '', text(fact.name)),
-        element(
-          'p',
-          '',
-          held
-            ? fact.needsReverify
-              ? '未知 · 待重核'
-              : '未知 · 已停用'
-            : value.map(text).filter(Boolean).join(' · ') || '未知',
-        ),
-      );
+      const block = element('div', 'sr-sit-item-card-block');
+      const head = element('div', 'sr-sit-item-card-head');
+      head.append(element('h4', 'sr-sit-subtable-title', text(fact.name) || '未命名物品'));
+      if (held) {
+        head.append(
+          element(
+            'span',
+            'sr-sit-status-pill is-disabled',
+            fact.needsReverify ? '待重核' : '已停用',
+          ),
+        );
+      }
+      block.append(head);
+
+      const saveItemCell = (/** @type {'holder' | 'status' | 'origin' | 'features' | 'usage'} */ fk, /** @type {string} */ v) =>
+        run(async (space, ctx) => {
+          if (fk === 'holder' && v && !isSafeHolderName(v)) {
+            return '请输入持有者名称，避免包含凭证';
+          }
+          await updateLiveItemFieldManual(space.spaceId, target, fk, v, ctx);
+          activeCellEditClose = null;
+          return '物品字段已保存';
+        }, 'live');
+
+      const itemRows = [
+        {
+          label: '持有者',
+          value: held ? '未知' : text(fact.holder) || '未知',
+          rawValue: held ? '' : text(fact.holder),
+          onSave: held ? undefined : (v) => saveItemCell('holder', v),
+        },
+        {
+          label: '状态',
+          value: held ? (fact.needsReverify ? '待重核' : '已停用') : text(fact.status) || '持有中',
+          rawValue: text(fact.status),
+          onSave: held ? undefined : (v) => saveItemCell('status', v),
+        },
+        {
+          label: '来历',
+          value: text(fact.origin) || '暂无记录',
+          rawValue: text(fact.origin),
+          onSave: held ? undefined : (v) => saveItemCell('origin', v),
+        },
+        {
+          label: '特征',
+          value: text(fact.features) || '暂无记录',
+          rawValue: text(fact.features),
+          multiline: true,
+          onSave: held ? undefined : (v) => saveItemCell('features', v),
+        },
+        {
+          label: '用途',
+          value: text(fact.usage) || '暂无记录',
+          rawValue: text(fact.usage),
+          multiline: true,
+          onSave: held ? undefined : (v) => saveItemCell('usage', v),
+        },
+      ];
+      block.append(createKvTable(itemRows, { onOpenEditor: registerCellEditor }));
+
       const actions = element('div', 'sr-sit-actions');
-      if (!held) actions.append(button('改持有者', () => editHolder(row, fact)));
       if (!held || disabled.has(target)) {
         actions.append(
-          button(disabled.has(target) ? '重新启用' : '停用', () =>
-            toggleLiveFact(target, disabled.has(target)),
+          button(
+            disabled.has(target) ? '重新启用' : '停用',
+            () => toggleLiveFact(target, disabled.has(target)),
+            'sr-sit-btn-subtle',
           ),
         );
       }
@@ -1313,115 +1377,347 @@ export function mountSituationPanel(root, hooks = {}) {
         const event = resolveMultiHopFactValue(rec, target, 'holder');
         if (event.eventId && (!held || disabled.has(event.eventId))) {
           actions.append(
-            button(disabled.has(event.eventId) ? '启用本次交接' : '停用本次交接', () =>
-              toggleLiveFact(event.eventId, disabled.has(event.eventId)),
+            button(
+              disabled.has(event.eventId) ? '启用本次交接' : '停用本次交接',
+              () => toggleLiveFact(event.eventId, disabled.has(event.eventId)),
+              'sr-sit-btn-subtle',
             ),
           );
         }
       }
-      row.append(actions);
-      group.append(row);
+      if (actions.childElementCount > 0) block.append(actions);
+      wrap.append(block);
     }
+    body.append(wrap);
   }
 
-  function renderQuestsDetail(space, rec) {
-    const filterBar = element('div', 'sr-sit-subfilter');
-    for (const [key, label] of [
-      ['all', '全部'],
-      ['active', '进行中'],
-      ['completed', '已完成'],
-    ]) {
-      const btn = button(
-        label,
-        () => {
-          questFilter = /** @type {any} */ (key);
-          void render();
-        },
-        questFilter === key ? 'is-active' : '',
-      );
-      filterBar.append(btn);
-    }
-    body.append(filterBar);
+  /**
+   * 合并实时层与独立记忆书库任务列表并按规范编号去重（消除「进行中 · 进行中」重复与双表割裂，v2.0.10 S2）
+   * @param {any} space
+   * @param {any} rec
+   */
+  function buildMergedQuestItems(space, rec) {
+    /** @type {Map<string, any>} */
+    const map = new Map();
 
-    const liveQuests = Array.isArray(rec.currentState?.activeQuests)
-      ? rec.currentState.activeQuests
-      : [];
-    const disabledLive = new Set(rec.disabledFactIds || []);
-    if (questFilter !== 'completed') {
-      const liveGroup = section(body, '实时进行中任务');
-      if (!liveQuests.length) {
-        liveGroup.append(element('p', 'sr-sit-muted', '暂无实时进行中任务'));
+    const parseQuestContentFields = (/** @type {string} */ content) => {
+      const out = { description: '', nature: '', deadline: '', progress: '' };
+      const lines = String(content || '').split(/\r?\n/);
+      for (const line of lines) {
+        const m = line.match(/^([^：:]{1,12})[：:]\s*(.+)$/);
+        if (!m) continue;
+        const k = m[1].trim();
+        const v = m[2].trim();
+        if (k === '描述') out.description = v;
+        else if (k === '性质') out.nature = v;
+        else if (k === '时限' || k === '时限/触发条件') out.deadline = v;
+        else if (k === '进度' || k === '当前进度') out.progress = v;
       }
-      for (const q of liveQuests) {
-        const row = element('article', 'sr-sit-row');
-        const held = q.needsReverify || q.userDisabled;
-        row.append(
-          element('strong', '', text(q.title)),
-          element(
-            'p',
-            '',
-            held
-              ? q.needsReverify
-                ? '未知 · 待重核'
-                : '未知 · 已停用'
-              : [q.progress, q.deadline, q.evidenceLevel].map(text).filter(Boolean).join(' · ') ||
-                  '进行中',
-          ),
-        );
-        const actions = element('div', 'sr-sit-actions');
-        if (!held || disabledLive.has(q.entityId)) {
-          actions.append(
-            button(disabledLive.has(q.entityId) ? '重新启用' : '停用', () =>
-              toggleLiveFact(q.entityId, disabledLive.has(q.entityId)),
-            ),
-          );
-        }
-        row.append(actions);
-        liveGroup.append(row);
-      }
-    }
+      return out;
+    };
 
+    // 1. 先载入独立记忆书库中的已落盘任务卡
     const storedQuests = (space.entities || []).filter(
-      (e) => e.kind === 'quest' && e.status === 'confirmed',
+      (e) => e && e.kind === 'quest' && e.status === 'confirmed',
     );
-    const filtered = storedQuests.filter((q) => {
-      if (questFilter === 'active') return q.questStatus === 'active' || !q.questStatus;
-      if (questFilter === 'completed') {
-        return q.questStatus === 'completed' || q.questStatus === 'failed';
+    for (const q of storedQuests) {
+      const parsedT = extractQuestCodeFromTitle(q.title || q.name || '');
+      const code = normalizeQuestCode(q.questCode || q.fields?.questCode || parsedT.code || '');
+      const cleanName = parsedT.cleanName || text(q.name || q.title);
+      const key = code || q.entityId || q.entryId;
+      const parsedBody = parseQuestContentFields(q.content);
+      const questType =
+        q.questType === 'main' || q.fields?.questType === 'main' || code.startsWith('MQ-')
+          ? 'main'
+          : 'side';
+      const rawDeadline = text(
+        parsedBody.deadline || q.fields?.deadline || q.fields?.deadlineOrTrigger || '',
+      );
+      map.set(key, {
+        key,
+        code,
+        questType,
+        title: formatQuestTitleWithCode(code, cleanName),
+        cleanName,
+        status: normalizeQuestStatus(q.questStatus || q.fields?.questStatus || 'active'),
+        description: text(parsedBody.description || q.fields?.description || ''),
+        nature: text(parsedBody.nature || q.fields?.nature || '') || '事务 / 进展',
+        deadline:
+          !rawDeadline || /^(?:未明确|无|暂无|无明确时限|不限)$/i.test(rawDeadline)
+            ? '长期'
+            : rawDeadline,
+        progress: text(parsedBody.progress || q.fields?.progress || '') || '初始阶段',
+        memoryEntity: q,
+        liveQuest: null,
+        userEdited: Boolean(q.userEdited),
+      });
+    }
+
+    // 2. 合并实时层活跃任务与搁置中任务（同编号优先融合最新实时进度）
+    const liveAll = [
+      ...(Array.isArray(rec.currentState?.activeQuests) ? rec.currentState.activeQuests : []).map(
+        (q) => ({ ...q, _liveStatus: 'active' }),
+      ),
+      ...(Array.isArray(rec.currentState?.shelvedQuests) ? rec.currentState.shelvedQuests : []).map(
+        (q) => ({ ...q, _liveStatus: 'shelved' }),
+      ),
+    ];
+    for (const lq of liveAll) {
+      if (!lq || lq.userDisabled || lq.needsReverify) continue;
+      const parsedT = extractQuestCodeFromTitle(lq.title || lq.name || '');
+      const code = normalizeQuestCode(lq.questCode || parsedT.code || '');
+      const cleanName = parsedT.cleanName || text(lq.name || lq.title);
+      const key =
+        (code && map.has(code) ? code : '') ||
+        Array.from(map.values()).find((x) => x.memoryEntity?.entityId === lq.entityId)?.key ||
+        code ||
+        lq.entityId ||
+        cleanName;
+      const existing = map.get(key);
+      const questType =
+        existing?.questType === 'main' ||
+        lq.questType === 'main' ||
+        code.startsWith('MQ-') ||
+        parsedT.type === 'main'
+          ? 'main'
+          : 'side';
+      const rawDeadline = text(lq.deadline || existing?.deadline || '');
+      const deadline =
+        !rawDeadline || /^(?:未明确|无|暂无|无明确时限|不限)$/i.test(rawDeadline)
+          ? '长期'
+          : rawDeadline;
+
+      if (existing) {
+        existing.liveQuest = lq;
+        if (!existing.userEdited) {
+          if (lq.progress) existing.progress = text(lq.progress);
+          if (lq.description && !existing.description) existing.description = text(lq.description);
+          if (lq.nature && existing.nature === '事务 / 进展') existing.nature = text(lq.nature);
+          if (deadline) existing.deadline = deadline;
+          if (lq._liveStatus === 'shelved' && existing.status === 'active') {
+            existing.status = 'shelved';
+          }
+        }
+      } else {
+        map.set(key, {
+          key,
+          code,
+          questType,
+          title: formatQuestTitleWithCode(code, cleanName),
+          cleanName,
+          status: normalizeQuestStatus(lq.status || lq._liveStatus || 'active'),
+          description: text(lq.description || ''),
+          nature: text(lq.nature || '') || '事务 / 进展',
+          deadline,
+          progress: text(lq.progress || '') || '初始阶段',
+          memoryEntity: null,
+          liveQuest: lq,
+          userEdited: Boolean(lq.userEdited),
+        });
       }
-      return true;
-    });
-    const bookGroup = section(body, '前尘任务档案');
-    if (!filtered.length) {
-      bookGroup.append(element('p', 'sr-sit-muted', '暂无已落盘任务卡'));
+    }
+
+    return Array.from(map.values());
+  }
+
+  // ==================== 「任务」一级分组紧凑列表（v2.0.10 S2） ====================
+  function renderQuestsDetail(space, rec) {
+    const allQuests = buildMergedQuestItems(space, rec);
+    const wrap = element('div', 'sr-sit-table-wrap');
+    if (!allQuests.length) {
+      wrap.append(element('p', 'sr-sit-muted', '暂无进行中或已归档任务'));
+      body.append(wrap);
       return;
     }
-    for (const q of filtered) {
-      const row = element('article', 'sr-sit-row');
-      const statusLabel =
-        q.questStatus === 'completed'
-          ? '已完成'
-          : q.questStatus === 'failed'
-            ? '已失效'
-            : '进行中';
-      const head = element('div', 'sr-sit-row-head');
-      head.append(
-        element('strong', '', text(q.title || q.name)),
-        element(
-          'span',
-          'sr-sit-muted',
-          `${statusLabel}${q.disableReason ? ' · 已停用' : ''}${q.userEdited ? ' · 已手改' : ''}`,
-        ),
-      );
-      row.append(head, element('p', '', text(q.content)));
+
+    const activeMain = allQuests.filter((q) => q.status === 'active' && q.questType === 'main');
+    const activeSide = allQuests.filter((q) => q.status === 'active' && q.questType !== 'main');
+    const shelvedList = allQuests.filter((q) => q.status === 'shelved');
+    const completedList = allQuests.filter((q) => q.status === 'completed');
+
+    const renderQuestCard = (/** @type {any} */ q) => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'sr-sit-char-item';
+      btn.dataset.questKey = q.key;
+      const top = element('div', 'sr-sit-char-item-top');
+      top.append(element('span', 'sr-sit-char-item-name', q.title));
+      const right = element('span', 'sr-sit-char-item-right');
+      const statusLabel = getQuestStatusLabel(q.status);
+      const pillCls =
+        q.status === 'shelved'
+          ? 'sr-sit-status-pill is-disabled'
+          : 'sr-sit-status-pill';
+      right.append(element('span', pillCls, statusLabel), element('span', 'sr-sit-chevron', '›'));
+      top.append(right);
+      btn.append(top);
+      const briefParts = [q.nature, q.deadline, q.progress].filter(Boolean);
+      if (briefParts.length > 0) {
+        btn.append(element('p', 'sr-sit-char-item-brief', briefParts.join(' · ')));
+      }
+      btn.addEventListener('click', () => {
+        selectedQuestKey = q.key;
+        selectView('quest_detail');
+      });
+      return btn;
+    };
+
+    if (activeMain.length > 0) {
+      wrap.append(element('h4', 'sr-sit-subtable-title', `活跃主线 (${activeMain.length})`));
+      const listEl = element('div', 'sr-sit-char-list');
+      listEl.style.paddingTop = '2px';
+      for (const q of activeMain) listEl.append(renderQuestCard(q));
+      wrap.append(listEl);
+    }
+
+    if (activeSide.length > 0) {
+      wrap.append(element('h4', 'sr-sit-subtable-title', `活跃支线 (${activeSide.length})`));
+      const listEl = element('div', 'sr-sit-char-list');
+      listEl.style.paddingTop = '2px';
+      for (const q of activeSide) listEl.append(renderQuestCard(q));
+      wrap.append(listEl);
+    }
+
+    if (shelvedList.length > 0) {
+      const det = document.createElement('details');
+      det.className = 'sr-sit-group-details';
+      det.dataset.questGroup = 'shelved';
+      det.append(element('summary', '', `搁置中 (${shelvedList.length})`));
+      const listEl = element('div', 'sr-sit-char-list');
+      for (const q of shelvedList) listEl.append(renderQuestCard(q));
+      det.append(listEl);
+      wrap.append(det);
+    }
+
+    if (completedList.length > 0) {
+      const det = document.createElement('details');
+      det.className = 'sr-sit-group-details';
+      det.dataset.questGroup = 'completed';
+      det.append(element('summary', '', `已完成 (${completedList.length})`));
+      const listEl = element('div', 'sr-sit-char-list');
+      for (const q of completedList) listEl.append(renderQuestCard(q));
+      det.append(listEl);
+      wrap.append(det);
+    }
+
+    body.append(wrap);
+  }
+
+  // ==================== 「任务」二级 4 行外框表格详情页（v2.0.10 S2） ====================
+  function renderQuestDetail(space, rec) {
+    const allQuests = buildMergedQuestItems(space, rec);
+    const q = allQuests.find((item) => item.key === selectedQuestKey) || null;
+    if (!q) {
+      selectedQuestKey = '';
+      view = 'quests';
+      body.append(element('p', 'sr-sit-muted', '该任务已不存在，请返回任务列表。'));
+      return null;
+    }
+
+    const wrap = element('div', 'sr-sit-table-wrap');
+
+    const saveQuestPatch = (/** @type {Record<string, any>} */ patch) =>
+      run(async (sp, ctx) => {
+        const nextFields = {
+          description: typeof patch.description === 'string' ? patch.description : q.description,
+          nature: typeof patch.nature === 'string' ? patch.nature : q.nature,
+          deadline: typeof patch.deadline === 'string' ? patch.deadline : q.deadline,
+          progress: typeof patch.progress === 'string' ? patch.progress : q.progress,
+        };
+        const nextStatus = patch.status || q.status;
+        if (q.memoryEntity) {
+          const nextContent = formatQuestCardContent(nextFields);
+          const res = await updateManagedMemoryBookEntry(sp.spaceId, q.memoryEntity.entryId, {
+            title: q.title,
+            content: nextContent,
+            questStatus: nextStatus,
+          });
+          if (!res.ok) return res.userMessage || '保存失败';
+        }
+        if (q.liveQuest) {
+          await updateLiveQuestManual(
+            sp.spaceId,
+            q.liveQuest.entityId,
+            { ...nextFields, status: nextStatus },
+            ctx,
+          );
+        }
+        activeCellEditClose = null;
+        return '任务已保存（已标记手改保护）';
+      }, 'live');
+
+    // 顶部三态徽章（可点击切换：进行中 → 搁置中 → 已完成 → 进行中）
+    const headBar = element('div', 'sr-sit-detail-headbar');
+    headBar.append(
+      element(
+        'span',
+        'sr-sit-muted',
+        `${q.questType === 'main' ? '主线任务' : '支线任务'}${q.userEdited ? ' · 已手改' : ''}`,
+      ),
+    );
+    const nextStatusMap = { active: 'shelved', shelved: 'completed', completed: 'active' };
+    const statusBtn = document.createElement('button');
+    statusBtn.type = 'button';
+    statusBtn.className = `sr-sit-status-btn${q.status === 'shelved' ? ' is-shelved' : q.status === 'completed' ? ' is-completed' : ''}`;
+    statusBtn.dataset.questStatus = q.status;
+    statusBtn.textContent = getQuestStatusLabel(q.status);
+    statusBtn.title = '点击切换状态（进行中 / 搁置中 / 已完成）';
+    statusBtn.addEventListener('click', () => {
+      const nextSt = nextStatusMap[q.status] || 'active';
+      void saveQuestPatch({ status: nextSt });
+    });
+    headBar.append(statusBtn);
+    wrap.append(headBar);
+
+    const rows = [
+      {
+        label: '描述',
+        value: q.description || '待补充',
+        rawValue: q.description,
+        multiline: true,
+        onSave: (v) => saveQuestPatch({ description: v }),
+      },
+      {
+        label: '性质',
+        value: q.nature || '事务 / 进展',
+        rawValue: q.nature,
+        onSave: (v) => saveQuestPatch({ nature: v }),
+      },
+      {
+        label: '时限',
+        value: q.deadline || '长期',
+        rawValue: q.deadline,
+        onSave: (v) => saveQuestPatch({ deadline: v || '长期' }),
+      },
+      {
+        label: '进度',
+        value: q.progress || '初始阶段',
+        rawValue: q.progress,
+        multiline: true,
+        onSave: (v) => saveQuestPatch({ progress: v }),
+      },
+    ];
+    wrap.append(createKvTable(rows, { onOpenEditor: registerCellEditor }));
+
+    if (q.memoryEntity) {
       const actions = element('div', 'sr-sit-actions');
       actions.append(
-        button('手改', () => openMemoryEntryEditor(row, space.spaceId, q)),
-        button(q.disableReason ? '恢复' : '停用', () => toggleMemoryEntry(space.spaceId, q)),
+        button(
+          '全文编辑',
+          () => openMemoryEntryEditor(wrap, space.spaceId, q.memoryEntity),
+          'sr-sit-btn-subtle',
+        ),
+        button(
+          q.memoryEntity.disableReason ? '恢复' : '停用',
+          () => toggleMemoryEntry(space.spaceId, q.memoryEntity),
+          'sr-sit-btn-subtle',
+        ),
       );
-      row.append(actions);
-      bookGroup.append(row);
+      wrap.append(actions);
     }
+
+    body.append(wrap);
+    return q;
   }
 
   // ==================== 「人物」一级简要列表（v2.0.8 U5） ====================
@@ -1551,29 +1847,60 @@ export function mountSituationPanel(root, hooks = {}) {
     }
   }
 
-  function renderSummariesDetail(space) {
-    const sortBar = element('div', 'sr-sit-subfilter');
-    sortBar.append(
-      button(
-        '最新在前 ↓',
-        () => {
-          summarySort = 'desc';
-          void render();
-        },
-        summarySort === 'desc' ? 'is-active' : '',
-      ),
-      button(
-        '时间正序 ↑',
-        () => {
-          summarySort = 'asc';
-          void render();
-        },
-        summarySort === 'asc' ? 'is-active' : '',
-      ),
-    );
-    body.append(sortBar);
+  /**
+   * 渲染单条近期存档 AR 的紧凑外框表（无重要对话时自动隐藏该行，支持单格 ✎ 编辑，v2.0.10 S3）
+   * @param {any} ar
+   * @returns {HTMLElement}
+   */
+  function buildArchiveRecordCard(ar) {
+    const block = element('div', 'sr-sit-item-card-block');
+    block.dataset.arCode = String(ar.arCode || '');
+    const head = element('div', 'sr-sit-item-card-head');
+    head.append(element('h4', 'sr-sit-subtable-title', text(ar.arCode || 'AR')));
+    if (ar.mergedIntoAm) {
+      head.append(element('span', 'sr-sit-status-pill is-disabled', `已归并 ${ar.mergedIntoAm}`));
+    }
+    block.append(head);
 
-    const list = (space.entries || [])
+    const saveArField = (/** @type {'timeSpan' | 'summary' | 'keyDialogue'} */ fk, /** @type {string} */ v) =>
+      run(async (sp, ctx) => {
+        await updateArchiveRecordManual(sp.spaceId, ar.arCode, { [fk]: v }, ctx);
+        activeCellEditClose = null;
+        return `${ar.arCode} 已保存`;
+      }, 'live');
+
+    const rows = [
+      {
+        label: '时间跨度',
+        value: text(ar.timeSpan) || '暂无记录',
+        rawValue: text(ar.timeSpan),
+        onSave: (v) => saveArField('timeSpan', v),
+      },
+      {
+        label: '简要概括',
+        value: text(ar.summary) || '暂无记录',
+        rawValue: text(ar.summary),
+        multiline: true,
+        onSave: (v) => saveArField('summary', v),
+      },
+    ];
+    const cleanDialogue = text(ar.keyDialogue || '').trim();
+    if (cleanDialogue && !QUOTE_PLACEHOLDER_RE.test(cleanDialogue)) {
+      rows.push({
+        label: '重要对话',
+        value: cleanDialogue,
+        rawValue: cleanDialogue,
+        multiline: true,
+        onSave: (v) => saveArField('keyDialogue', v),
+      });
+    }
+    block.append(createKvTable(rows, { onOpenEditor: registerCellEditor }));
+    return block;
+  }
+
+  // ==================== 「纪要」页双视图（阶段纪要 AM / 近期存档 AR，v2.0.10 S3） ====================
+  function renderSummariesDetail(space, rec) {
+    const amList = (space.entries || [])
       .filter((e) => e && e.status === 'confirmed' && !e.noNewFacts)
       .slice()
       .sort((a, b) =>
@@ -1581,31 +1908,205 @@ export function mountSituationPanel(root, hooks = {}) {
           ? (b.endFloor || 0) - (a.endFloor || 0)
           : (a.endFloor || 0) - (b.endFloor || 0),
       );
-    const group = section(body, '前尘纪要');
-    if (!list.length) {
-      group.append(element('p', 'sr-sit-muted', '尚无已落盘纪要'));
+    const arAll = (Array.isArray(rec?.archiveRecords) ? rec.archiveRecords : []).slice().reverse();
+
+    const tabBar = element('div', 'sr-sit-subfilter');
+    const amTabBtn = button(
+      `阶段纪要 (AM · ${amList.length})`,
+      () => {
+        summaryTab = 'am';
+        void render();
+      },
+      summaryTab === 'am' ? 'is-active' : '',
+    );
+    amTabBtn.dataset.summaryTab = 'am';
+    const arTabBtn = button(
+      `近期存档 (AR · ${arAll.length})`,
+      () => {
+        summaryTab = 'ar';
+        void render();
+      },
+      summaryTab === 'ar' ? 'is-active' : '',
+    );
+    arTabBtn.dataset.summaryTab = 'ar';
+    tabBar.append(amTabBtn, arTabBtn);
+    body.append(tabBar);
+
+    const wrap = element('div', 'sr-sit-table-wrap');
+
+    if (summaryTab === 'ar') {
+      const unmerged = arAll.filter((ar) => ar && !ar.mergedIntoAm);
+      const merged = arAll.filter((ar) => ar && ar.mergedIntoAm);
+      if (!unmerged.length && !merged.length) {
+        wrap.append(element('p', 'sr-sit-muted', '暂无近期存档（刷新实时状态后自动生成 AR-1）'));
+        body.append(wrap);
+        return;
+      }
+      if (unmerged.length > 0) {
+        wrap.append(element('h4', 'sr-sit-subtable-title', `未归并存档 (${unmerged.length})`));
+        for (const ar of unmerged) {
+          wrap.append(buildArchiveRecordCard(ar));
+        }
+      }
+      if (merged.length > 0) {
+        const det = document.createElement('details');
+        det.className = 'sr-sit-group-details';
+        det.dataset.arGroup = 'merged';
+        det.append(element('summary', '', `已归并历史存档 (${merged.length})`));
+        const inner = element('div', 'sr-sit-linked-ar-box');
+        for (const ar of merged) {
+          inner.append(buildArchiveRecordCard(ar));
+        }
+        det.append(inner);
+        wrap.append(det);
+      }
+      body.append(wrap);
       return;
     }
-    for (const entry of list) {
-      const row = element('article', 'sr-sit-row');
-      const head = element('div', 'sr-sit-row-head');
-      head.append(
-        element('strong', '', `${text(entry.title)}（${entry.startFloor}–${entry.endFloor}楼）`),
-        element(
-          'span',
-          'sr-sit-muted',
-          `${entry.disableReason ? '已停用' : '有效'}${entry.userEdited ? ' · 已手改' : ''}`,
-        ),
-      );
-      row.append(head, element('p', '', text(entry.content)));
-      const actions = element('div', 'sr-sit-actions');
-      actions.append(
-        button('手改', () => openMemoryEntryEditor(row, space.spaceId, entry)),
-        button(entry.disableReason ? '恢复' : '停用', () => toggleMemoryEntry(space.spaceId, entry)),
-      );
-      row.append(actions);
-      group.append(row);
+
+    // AM 视图
+    if (!amList.length) {
+      wrap.append(element('p', 'sr-sit-muted', '尚无已落盘阶段纪要'));
+      body.append(wrap);
+      return;
     }
+
+    const listEl = element('div', 'sr-sit-char-list');
+    listEl.style.paddingTop = '2px';
+    for (const entry of amList) {
+      const amLabel = text(entry.amCode || entry.title || `AM`);
+      const timeSpan = text(entry.timeSpan || `${entry.startFloor}–${entry.endFloor}楼`);
+      const overview = text(entry.overview || String(entry.content || '').slice(0, 36));
+      const itemBtn = document.createElement('button');
+      itemBtn.type = 'button';
+      itemBtn.className = 'sr-sit-char-item';
+      itemBtn.dataset.summaryEntryId = String(entry.entryId || '');
+      const top = element('div', 'sr-sit-char-item-top');
+      top.append(element('span', 'sr-sit-char-item-name', amLabel));
+      const right = element('span', 'sr-sit-char-item-right');
+      if (entry.linkedArRange) {
+        right.append(element('span', 'sr-sit-status-pill', text(entry.linkedArRange)));
+      } else {
+        right.append(
+          element(
+            'span',
+            `sr-sit-status-pill${entry.disableReason ? ' is-disabled' : ''}`,
+            entry.disableReason ? '已停用' : `${entry.startFloor}–${entry.endFloor}F`,
+          ),
+        );
+      }
+      right.append(element('span', 'sr-sit-chevron', '›'));
+      top.append(right);
+      itemBtn.append(top);
+      const briefText = [timeSpan, overview].filter(Boolean).join(' · ');
+      if (briefText) {
+        itemBtn.append(element('p', 'sr-sit-char-item-brief', briefText));
+      }
+      itemBtn.addEventListener('click', () => {
+        selectedSummaryEntryId = String(entry.entryId || '');
+        selectView('summary_detail');
+      });
+      listEl.append(itemBtn);
+    }
+    wrap.append(listEl);
+    body.append(wrap);
+  }
+
+  // ==================== 「阶段纪要 AM」二级 4 行外框表 + 对应存档跳转（v2.0.10 S3） ====================
+  function renderSummaryDetail(space, rec) {
+    const entry = (space.entries || []).find((e) => e && e.entryId === selectedSummaryEntryId) || null;
+    if (!entry) {
+      selectedSummaryEntryId = '';
+      view = 'summaries';
+      body.append(element('p', 'sr-sit-muted', '该纪要已不存在，请返回纪要列表。'));
+      return null;
+    }
+
+    const wrap = element('div', 'sr-sit-table-wrap');
+    const saveAmField = (/** @type {Record<string, any>} */ patch) =>
+      run(async (sp) => {
+        const res = await updateManagedMemoryBookEntry(sp.spaceId, entry.entryId, {
+          title: entry.title,
+          content: typeof patch.content === 'string' ? patch.content : entry.content,
+          ...(typeof patch.timeSpan === 'string' ? { timeSpan: patch.timeSpan } : {}),
+          ...(typeof patch.overview === 'string' ? { overview: patch.overview } : {}),
+          ...(typeof patch.linkedArRange === 'string' ? { linkedArRange: patch.linkedArRange } : {}),
+        });
+        activeCellEditClose = null;
+        return res.ok ? '纪要已保存（已标记手改保护）' : res.userMessage || '保存失败';
+      }, 'live');
+
+    const rows = [
+      {
+        label: '时间跨度',
+        value: text(entry.timeSpan || `${entry.startFloor}–${entry.endFloor}楼`),
+        rawValue: text(entry.timeSpan || ''),
+        onSave: (v) => saveAmField({ timeSpan: v }),
+      },
+      {
+        label: '纪要概览',
+        value: text(entry.overview || String(entry.content || '').slice(0, 28)),
+        rawValue: text(entry.overview || ''),
+        onSave: (v) => saveAmField({ overview: v }),
+      },
+      {
+        label: '详细纪要',
+        value: text(entry.content),
+        rawValue: String(entry.content || ''),
+        multiline: true,
+        onSave: (v) => saveAmField({ content: v }),
+      },
+      {
+        label: '对应存档',
+        value: text(entry.linkedArRange) || '无对应存档',
+        rawValue: text(entry.linkedArRange || ''),
+        onSave: (v) => saveAmField({ linkedArRange: v }),
+      },
+    ];
+    wrap.append(createKvTable(rows, { onOpenEditor: registerCellEditor }));
+
+    // 若存在对应存档（linkedArIds / linkedArRange），提供点击直接展开对应 AR 详情
+    const allAr = Array.isArray(rec?.archiveRecords) ? rec.archiveRecords : [];
+    const linkedIds = Array.isArray(entry.linkedArIds) ? entry.linkedArIds : [];
+    const matchedArs =
+      linkedIds.length > 0
+        ? allAr.filter((ar) => ar && linkedIds.includes(ar.arCode))
+        : entry.linkedArRange
+          ? allAr.filter((ar) => ar && ar.mergedIntoAm === (entry.amCode || entry.title))
+          : [];
+    if (matchedArs.length > 0) {
+      const arBox = element('div', 'sr-sit-linked-ar-box');
+      arBox.hidden = true;
+      for (const ar of matchedArs) {
+        arBox.append(buildArchiveRecordCard(ar));
+      }
+      const toggleArBtn = document.createElement('button');
+      toggleArBtn.type = 'button';
+      toggleArBtn.className = 'sr-sit-ar-link-btn';
+      toggleArBtn.dataset.toggleLinkedAr = '1';
+      toggleArBtn.textContent = `查看对应存档：${text(entry.linkedArRange || matchedArs.map((a) => a.arCode).join(', '))}`;
+      toggleArBtn.addEventListener('click', () => {
+        arBox.hidden = !arBox.hidden;
+      });
+      wrap.append(toggleArBtn, arBox);
+    }
+
+    const actions = element('div', 'sr-sit-actions');
+    actions.append(
+      button(
+        '全文编辑',
+        () => openMemoryEntryEditor(wrap, space.spaceId, entry),
+        'sr-sit-btn-subtle',
+      ),
+      button(
+        entry.disableReason ? '恢复' : '停用',
+        () => toggleMemoryEntry(space.spaceId, entry),
+        'sr-sit-btn-subtle',
+      ),
+    );
+    wrap.append(actions);
+    body.append(wrap);
+    return entry;
   }
 
   function triggerManualExtract(space, ctx, signal, pendingRange) {
@@ -1677,7 +2178,7 @@ export function mountSituationPanel(root, hooks = {}) {
         ? Math.max(0, pendingRange.endFloor - pendingRange.startFloor + 1)
         : 0;
 
-      // 人物二级详情页前置解析（若人物已不存在则回退到人物列表）
+      // 二级详情页前置解析（若目标已不存在则自动回退到对应一级列表）
       let activeCharEntity = null;
       if (view === 'character_detail') {
         const validChars = getValidCharacterEntities(space, ctx);
@@ -1688,6 +2189,24 @@ export function mountSituationPanel(root, hooks = {}) {
           view = 'characters';
         }
       }
+      let activeQuestItem = null;
+      if (view === 'quest_detail') {
+        const allQ = buildMergedQuestItems(space, rec);
+        activeQuestItem = allQ.find((q) => q.key === selectedQuestKey) || null;
+        if (!activeQuestItem) {
+          selectedQuestKey = '';
+          view = 'quests';
+        }
+      }
+      let activeSummaryEntry = null;
+      if (view === 'summary_detail') {
+        activeSummaryEntry =
+          (space.entries || []).find((e) => e && e.entryId === selectedSummaryEntryId) || null;
+        if (!activeSummaryEntry) {
+          selectedSummaryEntryId = '';
+          view = 'summaries';
+        }
+      }
 
       // 头部渲染（U2：总览彻底隐藏返回，详情页隐藏角色徽章且标题单行不换行）
       const isHub = view === 'hub';
@@ -1695,7 +2214,13 @@ export function mountSituationPanel(root, hooks = {}) {
         backBtn.hidden = isHub;
         backBtn.setAttribute(
           'aria-label',
-          view === 'character_detail' ? '返回人物列表' : '返回档案总览',
+          view === 'character_detail'
+            ? '返回人物列表'
+            : view === 'quest_detail'
+              ? '返回任务列表'
+              : view === 'summary_detail'
+                ? '返回纪要列表'
+                : '返回档案总览',
         );
       }
       if (titleEl) {
@@ -1704,6 +2229,10 @@ export function mountSituationPanel(root, hooks = {}) {
         } else if (view === 'character_detail' && activeCharEntity) {
           titleEl.textContent =
             stripCharacterNamePrefix(activeCharEntity.name || activeCharEntity.title) || '人物详情';
+        } else if (view === 'quest_detail' && activeQuestItem) {
+          titleEl.textContent = activeQuestItem.title || '任务详情';
+        } else if (view === 'summary_detail' && activeSummaryEntry) {
+          titleEl.textContent = text(activeSummaryEntry.amCode || activeSummaryEntry.title || '纪要详情');
         } else {
           titleEl.textContent = DETAIL_TITLES[view] || '本局档案';
         }
@@ -1735,10 +2264,12 @@ export function mountSituationPanel(root, hooks = {}) {
       else if (view === 'protagonist') renderProtagonistDetail(space, rec, ctx);
       else if (view === 'items') renderItemsDetail(rec);
       else if (view === 'quests') renderQuestsDetail(space, rec);
+      else if (view === 'quest_detail') renderQuestDetail(space, rec);
       else if (view === 'characters') renderCharactersList(space, rec, ctx);
       else if (view === 'character_detail') renderCharacterDetail(space, ctx);
       else if (view === 'factions') renderFactionsDetail(space, ctx);
-      else if (view === 'summaries') renderSummariesDetail(space);
+      else if (view === 'summaries') renderSummariesDetail(space, rec);
+      else if (view === 'summary_detail') renderSummaryDetail(space, rec);
       body.scrollTop = scroll;
 
       // 底部联动操作栏
@@ -1826,6 +2357,8 @@ export function mountSituationPanel(root, hooks = {}) {
     syncSession();
     if (!id || dialog.open) return;
     selectedCharacterEntryId = '';
+    selectedQuestKey = '';
+    selectedSummaryEntryId = '';
     dialog.showModal();
     dock.setAttribute('aria-expanded', 'true');
     selectView('hub');
@@ -1835,8 +2368,16 @@ export function mountSituationPanel(root, hooks = {}) {
     if (view === 'character_detail') {
       selectedCharacterEntryId = '';
       selectView('characters');
+    } else if (view === 'quest_detail') {
+      selectedQuestKey = '';
+      selectView('quests');
+    } else if (view === 'summary_detail') {
+      selectedSummaryEntryId = '';
+      selectView('summaries');
     } else if (view !== 'hub') {
       selectedCharacterEntryId = '';
+      selectedQuestKey = '';
+      selectedSummaryEntryId = '';
       selectView('hub');
     }
   });

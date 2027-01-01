@@ -18,6 +18,7 @@ import {
   hashStringFNV1a,
   normalizeMarkdownDocMeta,
 } from './config.js';
+import { sanitizeMessageForAuxiliary } from './messageSanitizer.js';
 import { FOLLOW_MAIN_NOT_CONNECTED_MESSAGE } from './constants.js';
 
 const FALLBACK_PROMPT_TYPES = Object.freeze({
@@ -991,7 +992,7 @@ export function isAssistantMessage(msg) {
  * @param {any} liveMsg
  * @returns {string | null} 无法确认为合法文本消息时返回 null
  */
-export function extractCleanVisibleText(liveMsg) {
+export function extractCleanVisibleText(liveMsg, ctxOverride = null) {
   if (!liveMsg || typeof liveMsg !== 'object') {
     return null;
   }
@@ -1005,11 +1006,15 @@ export function extractCleanVisibleText(liveMsg) {
     return null;
   }
 
-  const cleaned = liveMsg.mes
-    .replace(/<think>[\s\S]*?<\/think>/gi, '')
-    .replace(/<thinking>[\s\S]*?<\/thinking>/gi, '')
-    .replace(/<think>[\s\S]*$/gi, '')
-    .trim();
+  const ctx = ctxOverride || getHostContext();
+  const customRegexText = String(
+    ctx?.extensionSettings?.st_smart_retriever?.memoryConfig?.customSanitizeRegex || '',
+  );
+  const cleaned = sanitizeMessageForAuxiliary(liveMsg.mes, {
+    ctx,
+    customRegexText,
+    isAssistant: !isUserMessage(liveMsg),
+  });
 
   return cleaned;
 }

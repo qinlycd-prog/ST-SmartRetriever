@@ -840,6 +840,10 @@ export function createDefaultConfig() {
       autoSummarizeEveryNTurns: 6,
       autoSummarizeMinChars: 600,
       autoMemoryBatchMaxFloors: 6,
+      questMaxMain: 3,
+      questMaxSide: 6,
+      archiveRecordEveryNTurns: 1,
+      customSanitizeRegex: '',
       enableFactionCards: false,
       knownSpaceBooks: {},
     },
@@ -1630,6 +1634,28 @@ export function migrateAndNormalizeConfig(raw) {
         8,
         defaults.memoryConfig.autoMemoryBatchMaxFloors,
       ),
+      questMaxMain: clampInt(
+        memRaw.questMaxMain,
+        1,
+        20,
+        defaults.memoryConfig.questMaxMain,
+      ),
+      questMaxSide: clampInt(
+        memRaw.questMaxSide,
+        0,
+        50,
+        defaults.memoryConfig.questMaxSide,
+      ),
+      archiveRecordEveryNTurns: clampInt(
+        memRaw.archiveRecordEveryNTurns,
+        0,
+        20,
+        defaults.memoryConfig.archiveRecordEveryNTurns,
+      ),
+      customSanitizeRegex:
+        typeof memRaw.customSanitizeRegex === 'string'
+          ? memRaw.customSanitizeRegex.slice(0, 2000)
+          : '',
       enableFactionCards: Boolean(memRaw.enableFactionCards),
       knownSpaceBooks: (() => {
         /** @type {Record<string, string>} */
