@@ -1237,6 +1237,11 @@ export function computeLiveTurnDependencySignature(ctx, normalizedType, historyF
   }
   const scopeCtx = getActiveDocumentScopeContext(ctx);
   const accountScope = getHostAccountScope(ctx);
+  const meta = ctx?.chatMetadata && typeof ctx.chatMetadata === 'object' ? ctx.chatMetadata : null;
+  const memoryMetaSpaceId = String(meta?.st_sr_memory_space_id || '').trim();
+  const branchId = String(
+    meta?.branch_id || meta?.branchId || meta?.main_chat || ctx?.branchId || '',
+  ).trim();
   return JSON.stringify({
     turnKey: buildTurnKey(located, liveChat[located]),
     latestInput: snap.latestInput,
@@ -1245,6 +1250,8 @@ export function computeLiveTurnDependencySignature(ctx, normalizedType, historyF
     accountHandle: accountScope.confirmed ? accountScope.handle : '',
     chatScopeKey: scopeCtx.chatScopeKey,
     charScopeKey: scopeCtx.charScopeKey,
+    memoryMetaSpaceId,
+    branchId,
     activeDocs: computeActiveScopedDocsTokens(ctx, scopeCtx),
   });
 }

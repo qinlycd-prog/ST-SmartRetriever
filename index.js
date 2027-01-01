@@ -87,6 +87,8 @@ import {
   isDedicatedMemoryBook,
   isImportSessionSnapshotMatching,
   listManagedMemoryBooks,
+  listPreOverwriteBackupSnapshots,
+  restorePreOverwriteBackupSnapshot,
   retrySyncPendingMemoryBatch,
   setManagedMemoryBookEntryDisabled,
   setMemoryEntryUserDisabled,
@@ -5313,6 +5315,40 @@ async function renderMemoryBooksUI() {
   setText('st_sr_ws_badge_memory_books', String(books.length));
   setText('st_sr_ml_total_badge', `${books.length} 本`);
 
+  // 渲染覆盖前本地备份副本一键恢复入口（不混入常规记忆书列表与全量导出）
+  const backupBar = queryPanelEl('st_sr_ml_backup_restore_bar');
+  const backupText = queryPanelEl('st_sr_ml_backup_restore_text');
+  const backupSel = /** @type {HTMLSelectElement | null} */ (queryPanelEl('st_sr_ml_backup_select'));
+  if (backupBar && backupSel) {
+    try {
+      const backups = await listPreOverwriteBackupSnapshots();
+      if (gen !== memoryBooksRenderGen) return;
+      if (backups.length > 0) {
+        backupBar.hidden = false;
+        if (backupText) {
+          backupText.textContent = `本地留存 ${backups.length} 份覆盖前副本（不参与全量导出），可一键回滚：`;
+        }
+        const prevVal = backupSel.value;
+        backupSel.replaceChildren();
+        for (const bk of backups.slice(0, 20)) {
+          const opt = document.createElement('option');
+          opt.value = bk.backupKey;
+          const timeShort = bk.backedUpAt ? bk.backedUpAt.slice(0, 19).replace('T', ' ') : '';
+          opt.textContent = `${bk.bookName}（${bk.cardCount} 卡 · ${timeShort}）`;
+          backupSel.appendChild(opt);
+        }
+        if (prevVal && backups.some((b) => b.backupKey === prevVal)) {
+          backupSel.value = prevVal;
+        }
+      } else {
+        backupBar.hidden = true;
+        backupSel.replaceChildren();
+      }
+    } catch {
+      backupBar.hidden = true;
+    }
+  }
+
   // 角色筛选项（全部角色 / 具体角色）
   if (roleSelect) {
     const roleMap = new Map();
@@ -5787,8 +5823,23 @@ function bindMemoryBookLibraryControls() {
 
       if (statusEl) {
         statusEl.textContent = res.ok
-          ? `已导入恢复 ${res.count || 0} 本记忆书。`
+          ? res.userMessage || `已导入恢复 ${res.count || 0} 本记忆书。`
           : res.userMessage || res.reason || '导入失败：未识别记忆书备份。';
+      }
+      await renderMemoryBooksUI();
+    });
+  }
+
+  const backupRestoreBtn = queryPanelEl('st_sr_ml_backup_restore_btn');
+  if (backupRestoreBtn) {
+    backupRestoreBtn.addEventListener('click', async () => {
+      const backupSel = /** @type {HTMLSelectElement | null} */ (queryPanelEl('st_sr_ml_backup_select'));
+      const statusEl = queryPanelEl('st_sr_ml_status');
+      const key = backupSel?.value || '';
+      if (!key) return;
+      const res = await restorePreOverwriteBackupSnapshot(key);
+      if (statusEl) {
+        statusEl.textContent = res.userMessage || (res.ok ? '已恢复覆盖前副本。' : '恢复覆盖前副本失败。');
       }
       await renderMemoryBooksUI();
     });
@@ -6387,6 +6438,8 @@ function bindMemoryManagementControls() {
       const myToken = memoryExtractToken;
       const extractAbort = new AbortController();
       memoryExtractAbortController = extractAbort;
+      const mySessionGen = uiSessionGeneration;
+      const lockedExtractSession = captureMemoryImportSessionSnapshot(getHostContext());
       extractBtn.disabled = false;
       extractBtn.textContent = '取消提炼';
       setCommitFeedback('');
@@ -6408,7 +6461,13 @@ function bindMemoryManagementControls() {
           triggerSource: 'manual',
           signal: extractAbort.signal,
         });
-        if (myToken !== memoryExtractToken) return;
+        if (
+          myToken !== memoryExtractToken ||
+          mySessionGen !== uiSessionGeneration ||
+          !isImportSessionSnapshotMatching(lockedExtractSession, getHostContext())
+        ) {
+          return;
+        }
         if (!res.ok || !res.proposal || !String(res.proposal.content || '').trim()) {
           activeMemoryDraft = null;
           setFeedback(
@@ -6461,6 +6520,14 @@ function bindMemoryManagementControls() {
   if (commitBtn) {
     commitBtn.addEventListener('click', async () => {
       if (memoryOpInProgress || !activeMemoryDraft) return;
+      const draftSnapshot = /** @type {any} */ (activeMemoryDraft).sourceSessionSnapshot;
+      if (draftSnapshot && !isImportSessionSnapshotMatching(draftSnapshot, getHostContext())) {
+        activeMemoryDraft = null;
+        setFeedback('已阻止落盘：草稿所属会话与当前会话不一致，已清空旧草稿。');
+        setCommitFeedback('落盘已中止：会话已切换');
+        await renderMemoryManagementUI();
+        return;
+      }
       memoryOpInProgress = true;
       commitBtn.disabled = true;
       const commitStartedAt = performance.now();
@@ -6700,7 +6767,26 @@ async function initExtension() {
         uiSessionGeneration += 1;
         mdImportOpSeq += 1;
         vertexImportOpSeq += 1;
+        memoryExtractToken += 1;
+        if (memoryExtractAbortController) {
+          try {
+            memoryExtractAbortController.abort(new DOMException('Chat changed during extraction', 'AbortError'));
+          } catch {
+            // ignore
+          }
+          memoryExtractAbortController = null;
+        }
+        memoryOpInProgress = false;
         activeMemoryDraft = null;
+        const extractBtnEl = /** @type {HTMLButtonElement | null} */ (queryPanelEl('st_sr_mem_extract_btn'));
+        if (extractBtnEl) {
+          extractBtnEl.disabled = false;
+          extractBtnEl.textContent = '提炼纪要';
+        }
+        const draftBoxEl = queryPanelEl('st_sr_mem_draft_box');
+        if (draftBoxEl) draftBoxEl.hidden = true;
+        const draftContentEl = /** @type {HTMLTextAreaElement | null} */ (queryPanelEl('st_sr_mem_draft_content'));
+        if (draftContentEl) draftContentEl.value = '';
         wbCharSelectionTouched = false;
         mdImportCharSelectionTouched = false;
         closeMarkdownDocEditorUI();

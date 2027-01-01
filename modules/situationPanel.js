@@ -899,13 +899,13 @@ export function mountSituationPanel(root, hooks = {}) {
         }
       }
 
-      const hostGenerating =
-        generating || Boolean(ctx?.is_generating || ctx?.isGenerating);
+      const hostGenerating = isHostCurrentlyGenerating(ctx);
+      const hasCompletedReply = hasCompletedAssistantReply(floors);
 
       refreshBtn.textContent = isHub ? '刷新状态' : '刷新实时状态';
-      if (floors.length === 0) {
+      if (!hasCompletedReply) {
         refreshBtn.disabled = true;
-        refreshBtn.title = '暂无已完成回复';
+        refreshBtn.title = '暂无已完成的角色回复';
       } else if (!cred.ready) {
         refreshBtn.disabled = true;
         refreshBtn.title = `缺少辅助模型凭证（${cred.label}）`;
@@ -920,7 +920,11 @@ export function mountSituationPanel(root, hooks = {}) {
       if (extractBtn) {
         extractBtn.dataset.pendingStart = pendingRange ? String(pendingRange.startFloor) : '';
         extractBtn.dataset.pendingEnd = pendingRange ? String(pendingRange.endFloor) : '';
-        if (!pendingRange) {
+        if (!hasCompletedReply) {
+          extractBtn.disabled = true;
+          extractBtn.textContent = isHub ? '提炼前尘' : '提炼未整理楼层';
+          extractBtn.title = '暂无已完成的角色回复';
+        } else if (!pendingRange) {
           extractBtn.disabled = true;
           extractBtn.textContent = '已落盘';
           extractBtn.title = '当前可见楼层已全部落盘';
@@ -989,17 +993,51 @@ export function mountSituationPanel(root, hooks = {}) {
   });
 
   /**
+   * 兼容 SillyTavern 函数型 isGenerating() 与布尔型 is_generating 的生成状态读取（v2.0.6 R08）
+   * @param {any} liveCtx
+   * @returns {boolean}
+   */
+  function isHostCurrentlyGenerating(liveCtx) {
+    if (generating) return true;
+    const raw =
+      liveCtx && typeof liveCtx.isGenerating !== 'undefined'
+        ? liveCtx.isGenerating
+        : liveCtx?.is_generating;
+    if (typeof raw === 'function') {
+      try {
+        return Boolean(raw.call(liveCtx));
+      } catch {
+        return false;
+      }
+    }
+    return Boolean(raw);
+  }
+
+  /**
+   * 校验聊天中是否存在至少 1 条非开场白、已完成的角色回复（v2.0.6 R08）
+   * @param {any[]} floors
+   * @returns {boolean}
+   */
+  function hasCompletedAssistantReply(floors) {
+    if (!Array.isArray(floors) || floors.length === 0) return false;
+    const hasAssistant = floors.some((f) => f && f.role === 'assistant');
+    if (!hasAssistant) return false;
+    const hasUser = floors.some((f) => f && f.role === 'user');
+    return hasUser || floors.length > 1;
+  }
+
+  /**
    * 刷新实时状态与提炼前尘共用的「主模型未生成中且最新回复已完成」前置守卫（R08）
    * @param {any} liveCtx
    * @param {any[]} floors
    * @returns {string}
    */
   function getCompletedReplyGuardReason(liveCtx, floors) {
-    if (generating || Boolean(liveCtx?.is_generating || liveCtx?.isGenerating)) {
+    if (isHostCurrentlyGenerating(liveCtx)) {
       return '请等待角色完成回复';
     }
-    if (!Array.isArray(floors) || floors.length === 0) {
-      return '暂无已完成回复';
+    if (!hasCompletedAssistantReply(floors)) {
+      return '暂无已完成的角色回复';
     }
     return '';
   }

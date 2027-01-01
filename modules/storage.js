@@ -670,6 +670,33 @@ export async function listMemoryBookRecords() {
 }
 
 /**
+ * 列出所有覆盖前自动保留的本地备份副本（按备份时间倒序，绝不混入常规记忆书列表与全量导出，v2.0.6 R01）
+ * @returns {Promise<Array<Record<string, any>>>}
+ */
+export async function listMemoryBookBackupSnapshots() {
+  let list = [];
+  if (typeof indexedDB === 'undefined') {
+    list = Array.from(memoryBookFallbackStore.values()).map((v) => cloneMemoryBookJson(v));
+  } else {
+    const db = await openMemoryBookIndexedDB();
+    try {
+      list = await new Promise((resolve, reject) => {
+        const tx = db.transaction(IDB_MEMORY_BOOK_STORE_NAME, 'readonly');
+        const req = tx.objectStore(IDB_MEMORY_BOOK_STORE_NAME).getAll();
+        req.onsuccess = () =>
+          resolve(Array.isArray(req.result) ? req.result.map(cloneMemoryBookJson) : []);
+        req.onerror = () => reject(req.error || new Error('memory_books backup getAll failed'));
+      });
+    } finally {
+      db.close();
+    }
+  }
+  return list
+    .filter((rec) => rec && rec._isMetaRecord === true && rec.kind === 'pre_overwrite_backup' && rec.book)
+    .sort((a, b) => String(b?.backedUpAt || b?.updatedAt || '').localeCompare(String(a?.backedUpAt || a?.updatedAt || '')));
+}
+
+/**
  * 按 spaceId 写入插件独立记忆书库并在 IndexedDB 写入后立即回读核验（v2.0.3 P0）
  * - 回读必须匹配本次唯一 writeToken / spaceId / updatedAt，防止假成功或旧数据回读；
  * - 任何异常会抛出，由上层保留 pendingBatch 草稿供「仅重试同步」。
@@ -759,6 +786,94 @@ export function deleteMemoryBookRecord(spaceId, options = {}) {
     }
     const after = await loadMemoryBookRecord(cleanId);
     if (after) throw new Error('memory_book_delete_verify_failed');
+    if (options.bumpVersion !== false) {
+      bumpDataVersion('memory_book_deleted', `memorybook:${cleanId}:`);
+    }
+    return true;
+  });
+}
+
+/**
+ * 在单一 IndexedDB readwrite 事务内原子执行「删除目标记忆书 + 写入持久化墓碑」，
+ * 任意一步失败则整事务回滚，保证热缓存与冷读永不分裂（v2.0.6 R06）
+ * @param {string} spaceId
+ * @param {Record<string, any>} tombstoneRecord
+ * @param {{ bumpVersion?: boolean }} [options]
+ * @returns {Promise<boolean>}
+ */
+export function deleteMemoryBookRecordWithTombstone(spaceId, tombstoneRecord, options = {}) {
+  const cleanId = String(spaceId || '').trim();
+  const tombstoneKey = String(tombstoneRecord?.spaceId || '').trim();
+  if (!cleanId || !tombstoneKey) return Promise.reject(new Error('invalid_tombstone_delete_args'));
+  return runSerialDocTask(`membook:${cleanId}`, async () => {
+    const writeToken = `mbw_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+    const payload = {
+      ...cloneMemoryBookJson(tombstoneRecord),
+      spaceId: tombstoneKey,
+      _isMetaRecord: true,
+      _memoryBookWriteToken: writeToken,
+      savedAt: new Date().toISOString(),
+    };
+
+    if (typeof indexedDB === 'undefined') {
+      const prevBook = memoryBookFallbackStore.has(cleanId)
+        ? cloneMemoryBookJson(memoryBookFallbackStore.get(cleanId))
+        : null;
+      const prevTombstone = memoryBookFallbackStore.has(tombstoneKey)
+        ? cloneMemoryBookJson(memoryBookFallbackStore.get(tombstoneKey))
+        : null;
+      try {
+        memoryBookFallbackStore.delete(cleanId);
+        memoryBookFallbackStore.set(tombstoneKey, cloneMemoryBookJson(payload));
+      } catch (err) {
+        if (prevBook) memoryBookFallbackStore.set(cleanId, prevBook);
+        if (prevTombstone) memoryBookFallbackStore.set(tombstoneKey, prevTombstone);
+        else memoryBookFallbackStore.delete(tombstoneKey);
+        throw err;
+      }
+    } else {
+      const db = await openMemoryBookIndexedDB();
+      try {
+        await new Promise((resolve, reject) => {
+          const tx = db.transaction(IDB_MEMORY_BOOK_STORE_NAME, 'readwrite');
+          let settled = false;
+          const fail = (err) => {
+            if (settled) return;
+            settled = true;
+            reject(err);
+          };
+          tx.oncomplete = () => {
+            if (settled) return;
+            settled = true;
+            resolve(undefined);
+          };
+          tx.onerror = () => fail(tx.error || new Error('memory_books atomic delete failed'));
+          tx.onabort = () => fail(tx.error || new Error('memory_books atomic delete aborted'));
+          try {
+            const store = tx.objectStore(IDB_MEMORY_BOOK_STORE_NAME);
+            store.delete(cleanId);
+            store.put(payload);
+          } catch (err) {
+            try {
+              tx.abort();
+            } catch {
+              // ignore abort error
+            }
+            fail(err);
+          }
+        });
+      } finally {
+        db.close();
+      }
+    }
+
+    const [afterBook, afterTombstone] = await Promise.all([
+      loadMemoryBookRecord(cleanId),
+      loadMemoryBookRecord(tombstoneKey),
+    ]);
+    if (afterBook || !afterTombstone || afterTombstone._memoryBookWriteToken !== writeToken) {
+      throw new Error('memory_book_atomic_delete_verify_failed');
+    }
     if (options.bumpVersion !== false) {
       bumpDataVersion('memory_book_deleted', `memorybook:${cleanId}:`);
     }

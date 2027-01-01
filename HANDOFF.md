@@ -13,8 +13,8 @@
 | --- | --- | --- |
 | **远程仓库** | `https://github.com/qinlycd-prog/ST-SmartRetriever` | 原生 ES Module JS + HTML + CSS 扩展 |
 | **主分支 `main`** | `0d75246` | **严禁未经用户明确授权擅自合并或推送** |
-| **当前开发分支** | `wip/codex-v2`（远端 `origin/wip/codex-v2`） | `v2.0.0` 至 `v2.0.5` 全部在此分支演进 |
-| **最新版本号** | `2.0.5` | 基于 `fa354cb`（`v2.0.4` 代码基线 `419eb75`）完成 10 项审核缺陷修复与稳定性加固 |
+| **当前开发分支** | `wip/codex-v2`（远端 `origin/wip/codex-v2`） | `v2.0.0` 至 `v2.0.6` 全部在此分支演进 |
+| **最新版本号** | `2.0.6` | 基于 `38186d9`（`v2.0.5`）闭环跨聊一致性、并发原子化、两处回归与 5 项边界缺口 |
 | **首要真机环境** | Android TauriTavern `v2.5.1+`（`360×800` 玫瑰深色主题） | 辅以桌面 SillyTavern `1.20.1+`（`1280×800`） |
 
 **反重力接手第一条 Git 同步命令**（请先同步远端最新 `wip/codex-v2`，切勿基于本地旧 `d4dfef5` 继续写代码）：
@@ -30,7 +30,7 @@ git log -n 8 --oneline
 
 ## 二、自反重力停手点（`d4dfef5`）以来的演进脉络
 
-反重力此前完成了 `2.0.0-alpha.3`、`2.0.0-alpha.4`（全屏工作台重构）和 `2.0.0-beta.1`（`d4dfef5` 双频记忆初版）。此后演进了以下 6 个关键版本：
+反重力此前完成了 `2.0.0-alpha.3`、`2.0.0-alpha.4`（全屏工作台重构）和 `2.0.0-beta.1`（`d4dfef5` 双频记忆初版）。此后演进了以下 7 个关键版本：
 
 | 版本 | Commit | 执行方 | 核心变更摘要 |
 | --- | --- | --- | --- |
@@ -39,7 +39,8 @@ git log -n 8 --oneline
 | `2.0.2` | `7c99cdd` | `dsh` | 提升结构化输出下限（前尘 `maxOutputTokens >= 4096`，实时状态 `>= 2048`）；Gemini/Vertex 结构化抽取默认附加 `thinkingConfig: { thinkingBudget: 0 }` 并支持不支持模型 `400 INVALID_ARGUMENT` 单次剥离重试；按触发源拆分超时；统一 `MAX_TOKENS` 截断提示。真机实测高频实时状态稳定在 `4.6s–6.2s` 出高质量 5 区块结果。 |
 | `2.0.3` | `6a5732e` | `dsh` | **架构级转向（方案 A）**：彻底移除前尘对宿主酒馆世界书的写入（根治 TauriTavern 建书冲突与误触污染），改由插件独立 IndexedDB `ST_SmartRetriever_memory_books_v1.memory_books` 按 `spaceId` 隔离托管；左侧导航新增「记忆书库」（`data-panel="memory_books"`）支持跨角色筛选、手改、停用、面板二次确认删书及标准酒馆世界书兼容 `.json` 导入导出；`manual` 提炼放宽至 `300000ms` 且支持「取消提炼」，`after_reply` 单次 `60s`（最多 1 次）并按 `autoMemoryBatchMaxFloors`（4–8，默认 6）分批推进。 |
 | `2.0.4` | `419eb75` | `dsh` | 右下角悬浮入口由「局势」重构为常驻「档案」（解除与势力卡开关绑定）；弹窗改为 **3×2 纯净入口总览页 → 点哪个跳哪个全高详情页 → 左上角「← 返回」**，拆分 6 张独立表（状态/物品/任务/人物/势力/纪要），头部新增一键直达全屏工作台，底部操作栏随高频/前尘层动态联动。 |
-| `2.0.5` | 本轮提交 | Antigravity | 闭环分支审核 **10 项有效缺陷（`R01–R03`、`R05–R11`）** 与 `situationPanel.js:2` 注释禁词清理（导入会话锁与内联覆盖二次确认+覆盖前本地副本、`needs_confirm` 全路径拦截、400 思考参数降级收窄与授权复核、并发编辑串行化、迁移/删除墓碑防复活、中止信号提交守卫、生成期打开档案禁用、开场白/历史重绘过滤、自动分批缺口尾部补全、消除纪要锚点重复副本）；`R04` 按单账号场景明确豁免。 |
+| `2.0.5` | `38186d9` | Antigravity | 闭环分支审核 10 项有效缺陷（`R01–R03`、`R05–R11`）与 `situationPanel.js:2` 注释禁词清理；`R04` 按单账号场景明确豁免。 |
+| `2.0.6` | 本轮提交 | Antigravity | 最终闭环跨聊一致性、并发原子化、2 项回归与 5 项边界缺口（手动提炼跨聊锁与 `CHAT_CHANGED` 中止清场；在途 `spaceId`/`branch_id` 复核与 `needs_confirm` 禁写原书；提交与书库管理统一入队 + 删书世代失效 + 单事务原子删书写墓碑；全量包跳空书 + 排队期中止 0 空壳；兼容函数型 `isGenerating()` + 已完成回复守卫；原位置批内重复 `spaceId` 冲突、严格卡种校验、恢复覆盖前副本入口、备份后二次会话核对、孤立 `GENERATION_ENDED` 拦截）；`R04` 继续豁免。 |
 
 ---
 
@@ -82,14 +83,14 @@ git log -n 8 --oneline
 
 ---
 
-## 五、`v2.0.5` 分支审核修复实测记录
+## 五、`v2.0.6` 最终闭环实测记录
 
 | 项目 | 实测结果 | 备注 / 实测详情 |
 | --- | --- | --- |
-| 闭环缺陷清单 | **10 项全闭环** | `R01–R03`（P0）、`R05–R10`（P1）、`R11` + `situationPanel.js:2` 注释禁词（P2）全部修复并通过验证；**`R04`（同源多账号串库）按单人单账号场景明确豁免**。 |
-| 离线复核包（Node） | `PASS` | `node check.mjs` 全项通过（`R02/R03/R05/R06/R07/R09/R10/R11` 全绿，回归条件未满足 `0`）；另补测 `R09` 切聊历史重绘 0 请求 + 真实回复多事件去重 1 次、`R02` 显式确认后恢复召回全绿。 |
-| Headless Chrome 真实 IndexedDB & UI | `PASS` (`14/14`) | 真实 `ST_SmartRetriever_memory_books_v1` 验证：`R01` 切聊竞态两端原卡不变、空书拦截、已有书弹出 `#st_sr_ml_import_confirm` 确认后自动保留 `__meta_backup__:*` 副本且 0 宿主世界书写入；`R08` 生成期打开「档案」刷新/提炼禁用且 0 请求；`R02/R05/R06/R07/R11` 全绿；`320/360/1280×800` 零横向溢出、0 页面/控制台报错。 |
-| 静态审计 | `PASS` | 19 个 JS `node --check` 通过；0 `console.*`（含注释）；0 `generateQuietPrompt`；0 `window.confirm/alert/prompt`；CSS `377/377` 花括号配平；HTML `307` 个唯一 ID 无重复；`git diff --check` 通过。 |
+| 闭环缺陷清单 | **10 项全闭环** | 3 项 P0（手动提炼跨聊锁与清场、`needs_confirm` 在途注入与禁写原书、提交与书库管理统一队列原子化）+ 2 项 `v2.0.5` 回归（全量包跳过空书 & 排队中止 0 空壳、兼容函数型 `isGenerating()` & 已完成回复守卫）+ 5 项边界收口（原位置批内重复 `spaceId`、严格卡种校验与覆盖前副本恢复入口、单事务原子删书写墓碑、孤立 `GENERATION_ENDED` 拦截、覆盖前备份后实时二次会话核对）；`R04` 继续豁免。 |
+| `v2.0.5` 独立复核包 12 组扩展断言 | **12/12 `PASS`** | `R01-bundle`、`R01-duplicate`、`R01-structure`、`R01-confirm`、`R02-inflight`、`R02-reconcile`、`R03-workbench`、`R05-mixed`、`R06-failed-write`、`R07-queued`、`R08-host`、`R09-late` 全部在 Node 与 Headless Chrome 真实 IndexedDB 下通过。 |
+| 上轮 10 组断言与 UI 回归 | **100% `PASS`** | `check.mjs`（9/9）、`audit.mjs` 真实 IndexedDB、`BACKUP_RESTORE_UI_HELPER`、以及 `320/360/1280×800` 零横向溢出、0 页面报错全部通过；`R10` / `R11` 无回退。 |
+| 静态审计 | **`PASS`** | 19 个 JS `node --check` 通过；0 `console.*`（含注释）；0 `generateQuietPrompt`；0 `window.confirm/alert/prompt`；CSS `377/377` 花括号配平；HTML `311` 个唯一 ID 无重复；`git diff --check` 通过。 |
 
 **已知非缺陷历史项（请勿误修）**：
 
@@ -102,7 +103,7 @@ git log -n 8 --oneline
 ## 六、下一步计划
 
 1. **Android TauriTavern 真机闭环验收（最高优先）**：
-   * 待用户在手机端拉取最新 `origin/wip/codex-v2`（含 `v2.0.3 + v2.0.4 + v2.0.5`）后，重点核验以下 5 项真机行为并按反馈热修（若有）：
+   * 待用户在手机端拉取最新 `origin/wip/codex-v2`（含 `v2.0.3–v2.0.6`）后，重点核验以下 5 项真机行为并按反馈热修（若有）：
      1. IndexedDB 记忆书库在 **彻底杀后台冷重启 TauriTavern** 后的持久化表现；
      2. Android WebView / DocumentsUI 下「记忆书库」`.json` 单本与全量导出/导入兼容性（含切聊防护与覆盖内联二次确认）；
      3. 真机长文下 `after_reply` 6 楼/批是否在 `60s` 内稳定完成，且开场白/历史重绘不误触发；

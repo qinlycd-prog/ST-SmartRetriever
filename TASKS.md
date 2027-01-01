@@ -93,6 +93,23 @@
 
 ---
 
+## 阶段十：v2.0.6 跨聊一致性、并发原子化与最终闭环修复（`wip/codex-v2`，未合并 `main`）
+- [x] **P0 · 1 手动提炼跨聊重发、回填与落盘（`R03`、`R02`）**：启动即锁定会话快照与楼层指纹，`CHAT_CHANGED` 立即 `abort()` 在途提炼、递增失效旧令牌并清空草稿框；`extractManualSummaryProposal` 传入 `beforeNetworkSend` 实时校验，返回前与确认落盘前全链路复核，复制历史跨聊亦 0 降级重发、0 回填、0 写入。
+- [x] **P0 · 2 待确认归属（`needs_confirm`）在途注入与误毁原书（`R02`）**：`hostAdapter.computeLiveTurnDependencySignature` 纳入 `st_sr_memory_space_id` 与 `branch_id`，在途变动即刻拦截旧纪要注入；`handleLiveChatMutationForMemory` 与 `inspectCurrentMemorySpaceForUI` 在 `needs_confirm` 态彻底禁写原书，还原历史并确认后完整召回。
+- [x] **P0 · 3 书库管理与纪要提交并发覆盖及删书复活（`R05`、`R06`）**：`commitMemorySummaryProposal` 完整「队列内实时读盘→校验归属/中止/删书世代→合并→写回回读→更新缓存」移入 `memspace:<spaceId>` 串行队列；`deleteManagedMemoryBook` 递增 `deletedSpaceGenerations` 令排队旧提案失效，4 组并发（手改/停用/删卡/删整书）全部无丢失、无复活。
+- [x] **P1 回归 · 4 全量备份跳过空书 + 排队期取消 0 空壳（`R01`、`R07`）**：全量备份包宽容跳过 0 卡空书并正常恢复其余有效书；首次提交排队期被中止后 0 磁盘写入、不残留空壳。
+- [x] **P1 回归 · 5 兼容函数型 `ctx.isGenerating()` + 已完成角色回复守卫（`R08`）**：`situationPanel.js` 兼容函数/布尔两种宿主生成状态，且要求存在非开场白已完成角色回复才允许点击刷新/提炼，流式生成重开面板保持禁用 0 请求。
+- [x] **P1/P2 边界收口（5 项）**：
+  - `R01` 原位置多文件批量导入批内同 `spaceId` 冲突检测（阻止静默顺序覆盖）；
+  - `R01` 按纪要/实体卡种严格校验必需身份/楼层/状态字段，并在「记忆书库」新增「恢复覆盖前副本」一键回滚入口；
+  - `R06` IndexedDB 单 `readwrite` 事务原子执行「删书 + 写墓碑」（`deleteMemoryBookRecordWithTombstone`），失败整事务回滚、热缓存与冷读绝不分裂；
+  - `R09` 孤立 `GENERATION_ENDED` 相对入聊楼层指纹无新增变化且无本轮生成证据时 0 触发 `after_reply`；
+  - `R01` 覆盖前副本写完后实时调用 `getHostContext()` 二次核对当前会话，切聊立即中止写目标书。
+- [x] **保持项与豁免项**：`R10` / `R11` 全通无回退；`R04`（同源多账号串库）按单人单账号场景继续豁免。
+- [x] **独立复核包全量验收**：`v2.0.5` 独立复核包 12 组扩展断言（`R01-bundle`、`R01-duplicate`、`R01-structure`、`R01-confirm`、`R02-inflight`、`R02-reconcile`、`R03-workbench`、`R05-mixed`、`R06-failed-write`、`R07-queued`、`R08-host`、`R09-late`）+ 上轮 10 组断言 + `BACKUP_RESTORE_UI_HELPER` + `320/360/1280×800` 零溢出 + 静态审计（19 JS `node --check`、0 禁词、CSS `377/377`、HTML `311` 唯一 ID、`git diff --check`）**100% PASS**。
+
+---
+
 ## 阶段四：`v2.1` 长线容量扩展（按需启动）
 
 > 当前缺少真实长档容量瓶颈记录。先收集长档的候选规模、提示消耗、漏召回和耗时，再判断需要哪种扩展。本轮未引入额外模型或运行时依赖。

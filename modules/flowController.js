@@ -249,18 +249,14 @@ function handleCompletedReply(endedPayload, eventKind = 'generation_ended', even
     if (trailing && !isHiddenOrSystemMessage(trailing)) return;
   }
 
-  // 无待处理轮次的兼容调度路径：必须具备本轮真实生成证据，严禁开场白或切聊历史重绘误触发（R09）
+  // 无待处理轮次的兼容调度路径：必须具备本轮真实生成证据或楼层相对入聊快照有真实新增变化，严禁开场白、切聊历史重绘或孤立 GENERATION_ENDED 误触发（v2.0.6 R09）
   if (!pending) {
     const currentFp = computeVisibleFloorsFingerprint(ctx);
     const hasUserTurn = visibleFloors.some((f) => f.role === 'user');
-    if (eventKind !== 'generation_ended') {
-      if (!sessionHasGenerationEvidence && currentFp === chatChangedInitialFloorsFp) {
-        return;
-      }
-      if (!sessionHasGenerationEvidence && !hasUserTurn) {
-        return;
-      }
-    } else if (!sessionHasGenerationEvidence && !hasUserTurn && currentFp === chatChangedInitialFloorsFp) {
+    if (!sessionHasGenerationEvidence && currentFp === chatChangedInitialFloorsFp) {
+      return;
+    }
+    if (!sessionHasGenerationEvidence && !hasUserTurn) {
       return;
     }
   }

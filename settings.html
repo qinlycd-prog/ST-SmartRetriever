@@ -1,7 +1,7 @@
 <div id="st_smart_retriever_settings" class="st-sr-root">
   <div class="inline-drawer">
     <div class="inline-drawer-toggle inline-drawer-header">
-          <b>ST-SmartRetriever 智能设定检索 (v2.0.5)</b>
+          <b>ST-SmartRetriever 智能设定检索 (v2.0.6)</b>
       <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
     </div>
 
@@ -11,7 +11,7 @@
         <div class="st-sr-entry-head">
           <div class="st-sr-entry-brand">
             <span class="st-sr-entry-title">ST-SmartRetriever</span>
-          <span id="st_sr_drawer_version_badge" class="st-sr-badge st-sr-badge-accent">v2.0.5</span>
+          <span id="st_sr_drawer_version_badge" class="st-sr-badge st-sr-badge-accent">v2.0.6</span>
           </div>
           <label class="checkbox_label st-sr-entry-switch" for="st_sr_enabled" title="启用/暂停 ST-SmartRetriever 生成前检索">
             <input id="st_sr_enabled" type="checkbox" />
@@ -78,7 +78,7 @@
           </svg>
         </button>
         <span class="st-sr-ws-brand-title">ST-SmartRetriever</span>
-        <span id="st_sr_ws_version_badge" class="st-sr-badge st-sr-badge-accent">v2.0.5</span>
+        <span id="st_sr_ws_version_badge" class="st-sr-badge st-sr-badge-accent">v2.0.6</span>
       </div>
 
       <div class="st-sr-ws-topbar-right">
@@ -837,6 +837,14 @@
               <div class="st-sr-action-row">
                 <button id="st_sr_ml_import_confirm_btn" type="button" class="menu_button st-sr-chip">确认覆盖（自动留存备份）</button>
                 <button id="st_sr_ml_import_cancel_btn" type="button" class="menu_button st-sr-chip">取消</button>
+              </div>
+            </div>
+
+            <div id="st_sr_ml_backup_restore_bar" class="st-sr-hint" hidden>
+              <div id="st_sr_ml_backup_restore_text"></div>
+              <div class="st-sr-action-row">
+                <select id="st_sr_ml_backup_select" class="text_pole" aria-label="选择覆盖前副本"></select>
+                <button id="st_sr_ml_backup_restore_btn" type="button" class="menu_button st-sr-chip">恢复覆盖前副本</button>
               </div>
             </div>
 
