@@ -103,15 +103,270 @@ function followComposer(root) {
   };
 }
 
+/** @param {string} rawName */
+export function stripCharacterNamePrefix(rawName) {
+  return String(rawName || '')
+    .trim()
+    .replace(/^(?:人物|角色)[·:：\s-]+/, '')
+    .trim();
+}
+
+const QUOTE_PLACEHOLDER_RE = /^(?:无|暂无|暂无原话|无原话|无直接发言|未发言|沿用卷宗原设|n\/a|none|null)$/i;
+const EMPTY_FIELD_RE = /^(?:无|暂无|未知|待补充|n\/a|none|null)$/i;
+
+const CHARACTER_KNOWN_LABELS = [
+  '姓名（含别名）',
+  '外貌与一句介绍',
+  '本档关键经历',
+  '外貌与简介',
+  '性别与年龄',
+  '与主角关系',
+  '底色与语料',
+  '本档新台词',
+  '背景与动机',
+  '能力与特长',
+  '外貌特征',
+  '性格特征',
+  '当前身份',
+  '身份职衔',
+  '当前状态',
+  '当前地点',
+  '最新近况',
+  '近期动态',
+  '近期原话',
+  '关键经历',
+  '好感度',
+  '姓名',
+  '别名',
+  '来源',
+  '性别',
+  '年龄',
+  '身份',
+  '性格',
+  '外貌',
+  '背景',
+  '动机',
+  '能力',
+  '阵营',
+  '关系',
+  '地点',
+  '近况',
+  '台词',
+  '备注',
+];
+
+const CHARACTER_LABEL_PATTERN = new RegExp(
+  `(?:^|[\\n\\r]|[\\s　]+)(${CHARACTER_KNOWN_LABELS.map((l) =>
+    l.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'),
+  ).join('|')})[：:]`,
+  'g',
+);
+
 /**
- * @typedef {'hub' | 'status' | 'items' | 'quests' | 'characters' | 'factions' | 'summaries'} ArchiveView
+ * 解析人物卡内容为两列键值表格行（兼容单行空格拼接老卡、多行卡片、用户自由手改正文），
+ * 并彻底消除已有有效台词时误显「近期原话：暂无原话」的问题（v2.0.8 U5）。
+ * @param {any} ent
+ * @returns {Array<{ label: string; value: string }>}
+ */
+export function parseCharacterFieldsTable(ent) {
+  const rawContent = String(ent?.content || '').trim();
+  /** @type {Array<{ label: string; value: string }>} */
+  const rows = [];
+
+  if (rawContent) {
+    const matches = [];
+    CHARACTER_LABEL_PATTERN.lastIndex = 0;
+    let m;
+    while ((m = CHARACTER_LABEL_PATTERN.exec(rawContent)) !== null) {
+      const fullStart = m.index;
+      const label = m[1];
+      const valueStart = m.index + m[0].length;
+      matches.push({ fullStart, label, valueStart });
+    }
+
+    if (matches.length > 0) {
+      const leading = rawContent.slice(0, matches[0].fullStart).trim();
+      if (leading) {
+        rows.push({ label: '档案正文', value: text(leading) });
+      }
+      for (let i = 0; i < matches.length; i += 1) {
+        const cur = matches[i];
+        const nextStart = i + 1 < matches.length ? matches[i + 1].fullStart : rawContent.length;
+        const val = text(rawContent.slice(cur.valueStart, nextStart).trim());
+        if (val) {
+          rows.push({ label: cur.label, value: val });
+        }
+      }
+    } else {
+      // 多行卡片回退：按行识别「标签：内容」，未命中部分归入「档案正文」
+      const lines = rawContent.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+      const loose = [];
+      for (const line of lines) {
+        const kv = line.match(/^([^：:]{1,12})[：:]\s*(.+)$/);
+        if (kv) {
+          rows.push({ label: text(kv[1].trim()), value: text(kv[2].trim()) });
+        } else {
+          loose.push(line);
+        }
+      }
+      if (loose.length > 0) {
+        rows.push({ label: '档案正文', value: text(loose.join('\n')) });
+      }
+    }
+  }
+
+  // 过滤空/占位台词行，防止出现「近期原话：暂无原话」
+  const cleaned = rows.filter((r) => {
+    const isQuoteRow = r.label === '本档新台词' || r.label === '近期原话' || r.label === '台词';
+    if (isQuoteRow && QUOTE_PLACEHOLDER_RE.test(r.value.trim())) return false;
+    return Boolean(r.value.trim());
+  });
+
+  const hasValidQuoteRow = cleaned.some(
+    (r) =>
+      (r.label === '本档新台词' || r.label === '近期原话' || r.label === '台词') &&
+      !QUOTE_PLACEHOLDER_RE.test(r.value.trim()),
+  );
+
+  // 仅当正文解析结果中无有效台词行、且 fields.quotes 存在真实非占位台词时才补充，绝不硬塞「暂无原话」
+  if (!hasValidQuoteRow) {
+    const quotes = Array.isArray(ent?.fields?.quotes)
+      ? ent.fields.quotes
+          .map((q) => text(q).trim())
+          .filter((q) => q && !QUOTE_PLACEHOLDER_RE.test(q))
+      : [];
+    if (quotes.length > 0) {
+      cleaned.push({ label: '近期原话', value: quotes.join(' / ') });
+    }
+  }
+
+  if (cleaned.length === 0 && rawContent) {
+    cleaned.push({ label: '档案正文', value: text(rawContent) });
+  }
+  return cleaned;
+}
+
+/**
+ * 为人物一级列表提取单行简要信息：`性别，与主角关系，当前身份`（缺失项自动省略，v2.0.8 U5）
+ * @param {any} ent
+ * @returns {string}
+ */
+export function buildCharacterBriefLine(ent) {
+  const rows = parseCharacterFieldsTable(ent);
+  const findVal = (/** @type {string[]} */ labels) => {
+    for (const lbl of labels) {
+      const hit = rows.find((r) => r.label === lbl && r.value && !EMPTY_FIELD_RE.test(r.value.trim()));
+      if (hit) return hit.value.trim();
+    }
+    return '';
+  };
+
+  const rawGenderAge = findVal(['性别与年龄', '性别']);
+  const gender = rawGenderAge
+    ? rawGenderAge.split(/[，,、/\s·]/)[0].trim()
+    : text(ent?.fields?.gender || '').trim();
+  const relation = findVal(['与主角关系', '关系']) || text(ent?.fields?.relation || '').trim();
+  const role =
+    findVal(['当前身份', '身份职衔', '身份']) ||
+    text(ent?.fields?.identity || ent?.fields?.role || '').trim();
+
+  const parts = [gender, relation, role].filter((v) => v && !EMPTY_FIELD_RE.test(v));
+  if (parts.length > 0) {
+    return parts.join('，');
+  }
+  const fallback =
+    findVal(['外貌与一句介绍', '外貌与简介', '最新近况', '近期动态', '档案正文']) ||
+    text(ent?.content || '').trim();
+  return fallback.slice(0, 60);
+}
+
+/**
+ * 提取主角短名（用于首页角标与人物列表去重，v2.0.8 U1/U4）
+ * @param {any} rec
+ * @param {any} ctx
+ * @returns {string}
+ */
+export function extractProtagonistShortName(rec, ctx) {
+  const raw = text(rec?.currentState?.protagonist?.nameAndRole || '').trim();
+  if (raw) {
+    const clean = raw
+      .split(/[（(·•—\-，,、|/\s]/)[0]
+      .replace(/^(?:主角|人物|角色)[·:：\s-]+/, '')
+      .trim();
+    if (clean && !EMPTY_FIELD_RE.test(clean)) return clean;
+  }
+  const hostUser = text(ctx?.name1 || '').trim();
+  if (hostUser && !/^(?:user|you|玩家|用户)$/i.test(hostUser)) return hostUser;
+  return '';
+}
+
+/**
+ * 渲染统一的两列键值表格（.st-sr-kv-table，v2.0.8 U3/U4/U5）
+ * @param {Array<{ label: string; value: string }>} rows
+ * @returns {HTMLTableElement}
+ */
+function createKvTable(rows) {
+  const table = document.createElement('table');
+  table.className = 'st-sr-kv-table';
+  const tbody = document.createElement('tbody');
+  for (const r of rows) {
+    const tr = document.createElement('tr');
+    const th = document.createElement('th');
+    th.scope = 'row';
+    th.textContent = r.label;
+    const td = document.createElement('td');
+    td.textContent = r.value;
+    tr.append(th, td);
+    tbody.append(tr);
+  }
+  table.append(tbody);
+  return table;
+}
+
+/**
+ * 创建轻量 SVG 图标（纯原生，零外部依赖）
+ * @param {string} d
+ * @returns {SVGSVGElement}
+ */
+function svgIcon(d) {
+  const ns = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(ns, 'svg');
+  svg.setAttribute('width', '16');
+  svg.setAttribute('height', '16');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('fill', 'none');
+  svg.setAttribute('stroke', 'currentColor');
+  svg.setAttribute('stroke-width', '1.8');
+  svg.setAttribute('stroke-linecap', 'round');
+  svg.setAttribute('stroke-linejoin', 'round');
+  svg.setAttribute('aria-hidden', 'true');
+  const path = document.createElementNS(ns, 'path');
+  path.setAttribute('d', d);
+  svg.append(path);
+  return svg;
+}
+
+const HUB_ICONS = Object.freeze({
+  status: 'M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20zm0 5v5l3 2',
+  protagonist: 'M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2M12 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8z',
+  items: 'M20 7l-8-4-8 4m16 0l-8 4m8-4v10l-8 4m0-10L4 7m8 4v10M4 7v10l8 4',
+  characters: 'M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2M9 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8zm14 10v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75',
+  quests: 'M9 11l3 3L22 4M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11',
+  summaries: 'M4 19.5A2.5 2.5 0 0 1 6.5 17H20M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z',
+  factions: 'M4 15s1-1 4-1 5 2 8 2 4-1 4-1V3s-1 1-4 1-5-2-8-2-4 1-4 1zM4 22v-7',
+});
+
+/**
+ * @typedef {'hub' | 'status' | 'protagonist' | 'items' | 'quests' | 'characters' | 'character_detail' | 'factions' | 'summaries'} ArchiveView
  */
 
 const DETAIL_TITLES = Object.freeze({
-  status: '实时状态',
+  status: '全局',
+  protagonist: '主角',
   items: '关键物品',
   quests: '任务追踪',
-  characters: '人物动态',
+  characters: '人物',
+  character_detail: '人物详情',
   factions: '势力局势',
   summaries: '前尘纪要',
 });
@@ -147,6 +402,7 @@ export function mountSituationPanel(root, hooks = {}) {
   let generation = 0;
   /** @type {ArchiveView} */
   let view = 'hub';
+  let selectedCharacterEntryId = '';
   /** @type {'all' | 'active' | 'completed'} */
   let questFilter = 'all';
   /** @type {'desc' | 'asc'} */
@@ -384,7 +640,40 @@ export function mountSituationPanel(root, hooks = {}) {
     }, 'live');
   }
 
-  // ==================== 3×2 纯净入口总览页 ====================
+  /**
+   * 过滤有效且来源完整的人物卡列表（供首页计数、主角去重与人物列表复用）
+   * @param {any} space
+   * @param {any} ctx
+   */
+  function getValidCharacterEntities(space, ctx) {
+    const floors = getVisibleChatFloors(ctx);
+    return (Array.isArray(space.entities) ? space.entities : []).filter((e) => {
+      if (!e || e.kind !== 'character' || e.status !== 'confirmed' || e.needsReverify) return false;
+      const last = e.snapshots?.at(-1);
+      if (last && !verifyBatchSourceIntegrity(last, floors).valid) return false;
+      return true;
+    });
+  }
+
+  /**
+   * 查找与当前主角同名的人物卡（优先合并到「主角」页并在「人物」列表去重，v2.0.8 U4）
+   * @param {any[]} validChars
+   * @param {string} protagonistShortName
+   */
+  function findProtagonistCharacterEntity(validChars, protagonistShortName) {
+    const target = stripCharacterNamePrefix(protagonistShortName).toLowerCase();
+    if (!target) return null;
+    return (
+      validChars.find((e) => {
+        const cleanName = stripCharacterNamePrefix(e.name || e.title).toLowerCase();
+        if (cleanName && cleanName === target) return true;
+        const aliases = Array.isArray(e.aliases) ? e.aliases : [];
+        return aliases.some((a) => stripCharacterNamePrefix(String(a || '')).toLowerCase() === target);
+      }) || null
+    );
+  }
+
+  // ==================== 1 通栏 + 3×2 纯净入口总览页（v2.0.8 U1） ====================
   function renderHub(space, rec, ctx) {
     const cfg = getConfig(() => ctx);
     const enableFactions = Boolean(cfg.memoryConfig?.enableFactionCards);
@@ -394,8 +683,11 @@ export function mountSituationPanel(root, hooks = {}) {
     const activeItems = (s.keyItems || []).filter((it) => !it.userDisabled && !it.needsReverify);
     const activeQuests = (s.activeQuests || []).filter((q) => !q.userDisabled && !q.needsReverify);
     const entities = Array.isArray(space.entities) ? space.entities : [];
-    const activeChars = entities.filter(
-      (e) => e.kind === 'character' && e.status === 'confirmed' && !e.disableReason && !e.needsReverify,
+    const protagonistName = extractProtagonistShortName(rec, ctx);
+    const validChars = getValidCharacterEntities(space, ctx);
+    const protagonistEntity = findProtagonistCharacterEntity(validChars, protagonistName);
+    const activeChars = validChars.filter(
+      (e) => !e.disableReason && (!protagonistEntity || e.entryId !== protagonistEntity.entryId),
     );
     const activeFactions = entities.filter(
       (e) => e.kind === 'faction' && e.status === 'confirmed' && !e.disableReason && !e.needsReverify,
@@ -403,50 +695,57 @@ export function mountSituationPanel(root, hooks = {}) {
     const activeSummaries = (space.entries || []).filter(
       (e) => e && e.status === 'confirmed' && !e.noNewFacts && !e.disableReason,
     );
-    const rangesLabel = formatConfirmedRangesLabel(space.confirmedRanges);
-    const latestSum = activeSummaries.at(-1);
 
+    // 顶部通栏：全局
+    const bannerBtn = document.createElement('button');
+    bannerBtn.type = 'button';
+    bannerBtn.className = 'sr-sit-hub-banner';
+    bannerBtn.dataset.archiveTarget = 'status';
+    const bannerLeft = element('span', 'sr-sit-hub-banner-left');
+    bannerLeft.append(
+      svgIcon(HUB_ICONS.status),
+      element('span', 'sr-sit-hub-card-title', '全局'),
+    );
+    const bannerRight = element('span', 'sr-sit-hub-banner-right');
+    bannerRight.append(
+      element('span', 'sr-sit-hub-card-badge', liveFloor > 0 ? `${liveFloor}F` : '未核对'),
+      element('span', 'sr-sit-chevron', '›'),
+    );
+    bannerBtn.append(bannerLeft, bannerRight);
+    bannerBtn.addEventListener('click', () => selectView('status'));
+    body.append(bannerBtn);
+
+    // 下方 3×2 纯净宫格（固定顺序：主角|物品、人物|任务、纪要|势力；0 预览正文）
     const cards = [
       {
-        id: 'status',
-        title: '状态',
-        badge: liveFloor > 0 ? `${liveFloor}F` : '未核对',
-        preview: text(s.situationFocus) || '暂无实时状态',
+        id: 'protagonist',
+        title: '主角',
+        badge: protagonistName || '实时',
+        icon: HUB_ICONS.protagonist,
       },
       {
         id: 'items',
         title: '物品',
         badge: `${activeItems.length} 件`,
-        preview:
-          activeItems.length > 0
-            ? activeItems
-                .slice(0, 2)
-                .map((it) => text(it.name))
-                .filter(Boolean)
-                .join(' · ')
-            : '暂无关键物品',
-      },
-      {
-        id: 'quests',
-        title: '任务',
-        badge: `${activeQuests.length} 进行`,
-        preview:
-          activeQuests.length > 0
-            ? text(activeQuests[0].title) || '进行中任务'
-            : '暂无进行中任务',
+        icon: HUB_ICONS.items,
       },
       {
         id: 'characters',
         title: '人物',
         badge: `${activeChars.length} 人`,
-        preview:
-          activeChars.length > 0
-            ? activeChars
-                .slice(0, 3)
-                .map((c) => text(c.name || c.title))
-                .filter(Boolean)
-                .join(' · ')
-            : '暂无登场人物',
+        icon: HUB_ICONS.characters,
+      },
+      {
+        id: 'quests',
+        title: '任务',
+        badge: `${activeQuests.length} 项`,
+        icon: HUB_ICONS.quests,
+      },
+      {
+        id: 'summaries',
+        title: '纪要',
+        badge: `${activeSummaries.length} 篇`,
+        icon: HUB_ICONS.summaries,
       },
       ...(enableFactions
         ? [
@@ -454,26 +753,10 @@ export function mountSituationPanel(root, hooks = {}) {
               id: 'factions',
               title: '势力',
               badge: `${activeFactions.length} 个`,
-              preview:
-                activeFactions.length > 0
-                  ? activeFactions
-                      .slice(0, 2)
-                      .map((f) => text(f.name || f.title))
-                      .filter(Boolean)
-                      .join(' · ')
-                  : '暂无势力记录',
+              icon: HUB_ICONS.factions,
             },
           ]
         : []),
-      {
-        id: 'summaries',
-        title: '纪要',
-        badge: `${activeSummaries.length} 篇`,
-        preview:
-          activeSummaries.length > 0
-            ? `已落盘 ${rangesLabel}${latestSum ? ` · 最新 ${latestSum.startFloor}–${latestSum.endFloor}楼` : ''}`
-            : '尚无已落盘纪要',
-      },
     ];
 
     const grid = element('div', 'sr-sit-hub-grid');
@@ -482,11 +765,10 @@ export function mountSituationPanel(root, hooks = {}) {
       cardBtn.type = 'button';
       cardBtn.className = 'sr-sit-hub-card';
       cardBtn.dataset.archiveTarget = c.id;
-      const head = element('div', 'sr-sit-hub-card-head');
-      head.append(element('span', 'sr-sit-hub-card-title', c.title));
-      head.append(element('span', 'sr-sit-hub-card-badge', c.badge));
-      const preview = element('p', 'sr-sit-hub-card-preview', c.preview);
-      cardBtn.append(head, preview);
+      const left = element('span', 'sr-sit-hub-card-left');
+      left.append(svgIcon(c.icon), element('span', 'sr-sit-hub-card-title', c.title));
+      const badgeEl = element('span', 'sr-sit-hub-card-badge', c.badge);
+      cardBtn.append(left, badgeEl);
       cardBtn.addEventListener('click', () => {
         selectView(/** @type {ArchiveView} */ (c.id));
       });
@@ -513,12 +795,83 @@ export function mountSituationPanel(root, hooks = {}) {
     }
   }
 
-  // ==================== 6 张全高详情页 ====================
+  // ==================== 「全局」5 行键值表格详情页（v2.0.8 U3） ====================
   function renderStatusDetail(rec) {
     const s = rec.currentState || {};
-    section(body, '当前焦点', text(s.situationFocus) || '暂无已核对的局势');
-    section(body, '时间与地点', describeLiveBlock(s.timeAndPlace, 'timeAndPlace') || '待补充');
-    section(body, '主角状态', describeLiveBlock(s.protagonist, 'protagonist') || '待补充');
+    const tp = s.timeAndPlace && typeof s.timeAndPlace === 'object' ? s.timeAndPlace : {};
+    const location = [text(tp.region), text(tp.scene)].filter(Boolean).join(' · ');
+    const rows = [
+      { label: '当前时间', value: text(tp.currentDateTime) || '暂无记录' },
+      { label: '当前地点', value: location || '暂无记录' },
+      { label: '当前焦点', value: text(s.situationFocus) || '暂无记录' },
+      { label: '上轮时间', value: text(tp.previousDateTime) || '暂无记录' },
+      { label: '经过时间', value: text(tp.timeElapsed) || '暂无记录' },
+    ];
+    const wrap = element('div', 'sr-sit-table-wrap');
+    wrap.append(createKvTable(rows));
+    body.append(wrap);
+  }
+
+  // ==================== 独立「主角」表格化详情页（v2.0.8 U4） ====================
+  function renderProtagonistDetail(space, rec, ctx) {
+    const s = rec.currentState || {};
+    const p = s.protagonist && typeof s.protagonist === 'object' ? s.protagonist : {};
+    const tp = s.timeAndPlace && typeof s.timeAndPlace === 'object' ? s.timeAndPlace : {};
+    const protagonistName = extractProtagonistShortName(rec, ctx);
+    const validChars = getValidCharacterEntities(space, ctx);
+    const matchedEntity = findProtagonistCharacterEntity(validChars, protagonistName);
+
+    /** @type {Array<{ label: string; value: string }>} */
+    const rows = [];
+    const seenLabels = new Set();
+    const pushRow = (/** @type {string} */ label, /** @type {string} */ rawVal) => {
+      const val = text(rawVal).trim();
+      if (!val || EMPTY_FIELD_RE.test(val) || seenLabels.has(label)) return;
+      seenLabels.add(label);
+      rows.push({ label, value: val });
+    };
+
+    const nameAndRole = text(p.nameAndRole).trim();
+    if (protagonistName) pushRow('姓名', protagonistName);
+    if (nameAndRole && nameAndRole !== protagonistName) {
+      pushRow('身份职衔', nameAndRole);
+    }
+    if (p.age) pushRow('年龄', p.age);
+    if (p.condition) pushRow('当前状态', p.condition);
+    const location = [text(tp.region), text(tp.scene)].filter(Boolean).join(' · ');
+    if (location) pushRow('当前地点', location);
+    if (p.recentStatus) pushRow('当前动向', p.recentStatus);
+
+    if (matchedEntity) {
+      const entityRows = parseCharacterFieldsTable(matchedEntity);
+      for (const er of entityRows) {
+        if (er.label === '姓名' || er.label === '姓名（含别名）' || er.label === '来源') continue;
+        pushRow(er.label, er.value);
+      }
+    }
+
+    const wrap = element('div', 'sr-sit-table-wrap');
+    if (rows.length > 0) {
+      wrap.append(createKvTable(rows));
+    } else {
+      wrap.append(element('p', 'sr-sit-muted', '暂无主角实时状态，可点击下方「刷新状态」获取。'));
+    }
+
+    if (matchedEntity) {
+      const metaHint = element(
+        'div',
+        'sr-sit-detail-meta',
+        `已关联记忆书人物卡：${stripCharacterNamePrefix(matchedEntity.name || matchedEntity.title)}${
+          matchedEntity.userEdited ? ' · 已手改' : ''
+        }`,
+      );
+      const actions = element('div', 'sr-sit-actions');
+      actions.append(
+        button('手改', () => openMemoryEntryEditor(wrap, space.spaceId, matchedEntity)),
+      );
+      wrap.append(metaHint, actions);
+    }
+    body.append(wrap);
   }
 
   function renderItemsDetail(rec) {
@@ -671,16 +1024,96 @@ export function mountSituationPanel(root, hooks = {}) {
     }
   }
 
-  function renderEntitiesDetail(space, ctx, kind) {
+  // ==================== 「人物」一级简要列表（v2.0.8 U5） ====================
+  function renderCharactersList(space, rec, ctx) {
+    const protagonistName = extractProtagonistShortName(rec, ctx);
+    const validChars = getValidCharacterEntities(space, ctx);
+    const protagonistEntity = findProtagonistCharacterEntity(validChars, protagonistName);
+    const list = validChars.filter(
+      (e) => !protagonistEntity || e.entryId !== protagonistEntity.entryId,
+    );
+
+    const wrap = element('div', 'sr-sit-char-list');
+    if (!list.length) {
+      wrap.append(element('p', 'sr-sit-muted', '暂无已落盘人物卡'));
+      body.append(wrap);
+      return;
+    }
+
+    for (const ent of list) {
+      const pureName = stripCharacterNamePrefix(ent.name || ent.title) || '未命名人物';
+      const brief = buildCharacterBriefLine(ent);
+      const itemBtn = document.createElement('button');
+      itemBtn.type = 'button';
+      itemBtn.className = 'sr-sit-char-item';
+      itemBtn.dataset.charEntryId = String(ent.entryId || '');
+
+      const topRow = element('div', 'sr-sit-char-item-top');
+      topRow.append(element('span', 'sr-sit-char-item-name', pureName));
+      const rightMeta = element('span', 'sr-sit-char-item-right');
+      const statusPill = element(
+        'span',
+        `sr-sit-status-pill${ent.disableReason ? ' is-disabled' : ''}`,
+        ent.disableReason ? '已停用' : '有效',
+      );
+      rightMeta.append(statusPill, element('span', 'sr-sit-chevron', '›'));
+      topRow.append(rightMeta);
+
+      itemBtn.append(topRow);
+      if (brief) {
+        itemBtn.append(element('p', 'sr-sit-char-item-brief', brief));
+      }
+      itemBtn.addEventListener('click', () => {
+        selectedCharacterEntryId = String(ent.entryId || '');
+        selectView('character_detail');
+      });
+      wrap.append(itemBtn);
+    }
+    body.append(wrap);
+  }
+
+  // ==================== 「人物」二级表格化详情页（v2.0.8 U5） ====================
+  function renderCharacterDetail(space, ctx) {
+    const validChars = getValidCharacterEntities(space, ctx);
+    const ent = validChars.find((e) => e.entryId === selectedCharacterEntryId) || null;
+    if (!ent) {
+      selectedCharacterEntryId = '';
+      view = 'characters';
+      body.append(element('p', 'sr-sit-muted', '该人物卡已不存在，请返回人物列表。'));
+      return null;
+    }
+
+    const rows = parseCharacterFieldsTable(ent);
+    const wrap = element('div', 'sr-sit-table-wrap');
+    if (rows.length > 0) {
+      wrap.append(createKvTable(rows));
+    } else {
+      wrap.append(element('p', 'sr-sit-muted', '暂无详细档案内容'));
+    }
+
+    const statusLine = element(
+      'div',
+      'sr-sit-detail-meta',
+      `${ent.disableReason ? '已停用' : '有效'}${ent.userEdited ? ' · 已手改' : ''}`,
+    );
+    const actions = element('div', 'sr-sit-actions');
+    actions.append(
+      button('手改', () => openMemoryEntryEditor(wrap, space.spaceId, ent)),
+      button(ent.disableReason ? '恢复' : '停用', () => toggleMemoryEntry(space.spaceId, ent)),
+    );
+    wrap.append(statusLine, actions);
+    body.append(wrap);
+    return ent;
+  }
+
+  function renderFactionsDetail(space, ctx) {
     const floors = getVisibleChatFloors(ctx);
     const list = (space.entities || []).filter(
-      (e) => e.kind === kind && e.status === 'confirmed' && !e.needsReverify,
+      (e) => e.kind === 'faction' && e.status === 'confirmed' && !e.needsReverify,
     );
-    const group = section(body, kind === 'character' ? '人物动态' : '势力局势');
+    const group = section(body, '势力局势');
     if (!list.length) {
-      group.append(
-        element('p', 'sr-sit-muted', kind === 'character' ? '暂无已落盘人物卡' : '暂无已落盘势力卡'),
-      );
+      group.append(element('p', 'sr-sit-muted', '暂无已落盘势力卡'));
       return;
     }
     for (const ent of list) {
@@ -697,16 +1130,6 @@ export function mountSituationPanel(root, hooks = {}) {
         ),
       );
       row.append(head, element('p', '', text(ent.content)));
-      if (kind === 'character') {
-        const quotes = Array.isArray(ent.fields?.quotes) ? ent.fields.quotes : [];
-        row.append(
-          element(
-            'p',
-            'sr-sit-muted',
-            quotes.length > 0 ? `近期原话：${quotes.map(text).join(' / ')}` : '近期原话：暂无原话',
-          ),
-        );
-      }
       const actions = element('div', 'sr-sit-actions');
       actions.append(
         button('手改', () => openMemoryEntryEditor(row, space.spaceId, ent)),
@@ -843,10 +1266,37 @@ export function mountSituationPanel(root, hooks = {}) {
         ? Math.max(0, pendingRange.endFloor - pendingRange.startFloor + 1)
         : 0;
 
-      // 头部渲染
+      // 人物二级详情页前置解析（若人物已不存在则回退到人物列表）
+      let activeCharEntity = null;
+      if (view === 'character_detail') {
+        const validChars = getValidCharacterEntities(space, ctx);
+        activeCharEntity =
+          validChars.find((e) => e.entryId === selectedCharacterEntryId) || null;
+        if (!activeCharEntity) {
+          selectedCharacterEntryId = '';
+          view = 'characters';
+        }
+      }
+
+      // 头部渲染（U2：总览彻底隐藏返回，详情页隐藏角色徽章且标题单行不换行）
       const isHub = view === 'hub';
-      if (backBtn) backBtn.hidden = isHub;
-      if (titleEl) titleEl.textContent = isHub ? '本局档案' : DETAIL_TITLES[view] || '本局档案';
+      if (backBtn) {
+        backBtn.hidden = isHub;
+        backBtn.setAttribute(
+          'aria-label',
+          view === 'character_detail' ? '返回人物列表' : '返回档案总览',
+        );
+      }
+      if (titleEl) {
+        if (isHub) {
+          titleEl.textContent = '本局档案';
+        } else if (view === 'character_detail' && activeCharEntity) {
+          titleEl.textContent =
+            stripCharacterNamePrefix(activeCharEntity.name || activeCharEntity.title) || '人物详情';
+        } else {
+          titleEl.textContent = DETAIL_TITLES[view] || '本局档案';
+        }
+      }
       if (charBadge) {
         const shortName = text(space.charDisplayShort || space.charScopeKey || '');
         charBadge.textContent = shortName;
@@ -857,7 +1307,7 @@ export function mountSituationPanel(root, hooks = {}) {
           subtitleEl.textContent = `核对至 ${liveFloor} 楼 · ${
             hasConfirmed ? `已落盘 ${rangesLabel}` : '尚无已落盘'
           }`;
-        } else if (view === 'status' || view === 'items') {
+        } else if (view === 'status' || view === 'protagonist' || view === 'items') {
           subtitleEl.textContent = `高频实时层 · 已核对至第 ${liveFloor} 楼`;
         } else {
           subtitleEl.textContent = hasConfirmed
@@ -871,15 +1321,18 @@ export function mountSituationPanel(root, hooks = {}) {
       dialog.dataset.archiveView = view;
       if (view === 'hub') renderHub(space, rec, ctx);
       else if (view === 'status') renderStatusDetail(rec);
+      else if (view === 'protagonist') renderProtagonistDetail(space, rec, ctx);
       else if (view === 'items') renderItemsDetail(rec);
       else if (view === 'quests') renderQuestsDetail(space, rec);
-      else if (view === 'characters') renderEntitiesDetail(space, ctx, 'character');
-      else if (view === 'factions') renderEntitiesDetail(space, ctx, 'faction');
+      else if (view === 'characters') renderCharactersList(space, rec, ctx);
+      else if (view === 'character_detail') renderCharacterDetail(space, ctx);
+      else if (view === 'factions') renderFactionsDetail(space, ctx);
       else if (view === 'summaries') renderSummariesDetail(space);
       body.scrollTop = scroll;
 
       // 底部联动操作栏
-      const showLiveBtn = isHub || view === 'status' || view === 'items';
+      const showLiveBtn =
+        isHub || view === 'status' || view === 'protagonist' || view === 'items';
       const showExtractBtn = isHub || !showLiveBtn;
       refreshBtn.hidden = !showLiveBtn;
       if (extractBtn) extractBtn.hidden = !showExtractBtn;
@@ -960,13 +1413,20 @@ export function mountSituationPanel(root, hooks = {}) {
     // 打开「本局档案」时严格继承当前宿主生成中状态，绝不重置 generating（R08）
     syncSession();
     if (!id || dialog.open) return;
+    selectedCharacterEntryId = '';
     dialog.showModal();
     dock.setAttribute('aria-expanded', 'true');
     selectView('hub');
   });
 
   backBtn?.addEventListener('click', () => {
-    if (view !== 'hub') selectView('hub');
+    if (view === 'character_detail') {
+      selectedCharacterEntryId = '';
+      selectView('characters');
+    } else if (view !== 'hub') {
+      selectedCharacterEntryId = '';
+      selectView('hub');
+    }
   });
 
   workspaceBtn?.addEventListener('click', () => {
@@ -1100,6 +1560,7 @@ export function mountSituationPanel(root, hooks = {}) {
   on('CHAT_CHANGED', () => {
     generating = false;
     latestPendingProposal = null;
+    selectedCharacterEntryId = '';
     close();
     syncSession();
   });

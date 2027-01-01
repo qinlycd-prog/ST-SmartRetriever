@@ -885,8 +885,15 @@ export async function updateLiveStateForTurn(getContextFn, spaceId, opts = {}) {
     });
   }
 
+  const prevCurrentDateTime = String(rec.currentState?.timeAndPlace?.currentDateTime || '').trim();
+  const prevPreviousDateTime = String(rec.currentState?.timeAndPlace?.previousDateTime || '').trim();
+  const nextTimeAndPlace = {
+    ...(data.timeAndPlace && typeof data.timeAndPlace === 'object' ? data.timeAndPlace : {}),
+    previousDateTime: prevCurrentDateTime || prevPreviousDateTime,
+  };
+
   rec.currentState = {
-    timeAndPlace: data.timeAndPlace,
+    timeAndPlace: nextTimeAndPlace,
     protagonist: data.protagonist,
     keyItems: nextItems,
     activeQuests: nextQuests,
