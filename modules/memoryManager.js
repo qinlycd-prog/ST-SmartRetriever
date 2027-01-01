@@ -849,32 +849,50 @@ export async function getOrLoadCurrentMemorySpace(ctx = getHostContext()) {
     return null;
   }
   const { spaceId } = computeDeterministicSpaceId(identity);
+  const hasMetaMismatch = Boolean(identity.chatMetaSpaceId && identity.chatMetaSpaceId !== spaceId);
   const cached = memorySpaceCache.get(spaceId);
   if (cached) {
     if (!Array.isArray(cached.entities)) {
       cached.entities = [];
     }
-    // 复核元数据是否新出现改名/复制/导入冲突
-    if (identity.chatMetaSpaceId && identity.chatMetaSpaceId !== spaceId && cached.bindingStatus === 'bound') {
+    // 复核元数据是否新出现改名/复制/导入冲突（实时身份冲突始终优先于缓存/持久化状态）
+    if (hasMetaMismatch) {
       cached.bindingStatus = 'needs_confirm';
       cached.bindingConflictReason =
-        '检测到聊天元数据中的记忆空间标识与当前存档身份不一致，已暂停写入，请确认归属。';
+        '检测到聊天元数据中的记忆空间标识与当前存档身份不一致，已暂停读写，请确认归属。';
     }
     return cached;
   }
 
+  const tombstoneKey = `__meta_tombstone__:${spaceId}`;
   let stored = await loadMemoryBookRecord(spaceId);
   if (!stored) {
-    // 一次性兼容迁移：旧版空间态仍存于通用 memory_records；迁入独立 IndexedDB 记忆书库后只走新库
-    const legacyStored = await loadMemoryRecord(`${SPACE_RECORD_PREFIX}${spaceId}`, {
-      accountHandle: identity.accountScopeKey,
-    });
-    if (legacyStored && legacyStored.spaceId === spaceId) {
-      stored = { ...legacyStored };
-      try {
-        await saveMemoryBookRecord(spaceId, stored, { bumpVersion: false });
-      } catch {
-        // 迁移写入失败仍可继续使用已读出的旧记录，下轮再试
+    // 若该空间已确认迁移过或被用户显式删除，则绝不再从旧版 memory_records 复活已删卡片（R06）
+    const tombstone = await loadMemoryBookRecord(tombstoneKey);
+    if (!tombstone) {
+      // 一次性兼容迁移：旧版空间态仍存于通用 memory_records；迁入独立 IndexedDB 记忆书库并核验后写入迁移标记
+      const legacyStored = await loadMemoryRecord(`${SPACE_RECORD_PREFIX}${spaceId}`, {
+        accountHandle: identity.accountScopeKey,
+      });
+      if (legacyStored && legacyStored.spaceId === spaceId) {
+        stored = { ...legacyStored };
+        try {
+          await saveMemoryBookRecord(spaceId, stored, { bumpVersion: false });
+          await saveMemoryBookRecord(
+            tombstoneKey,
+            {
+              spaceId: tombstoneKey,
+              _isMetaRecord: true,
+              kind: 'legacy_migrated',
+              targetSpaceId: spaceId,
+              bookName: '__SR_META_TOMBSTONE__',
+              updatedAt: new Date().toISOString(),
+            },
+            { bumpVersion: false },
+          );
+        } catch {
+          // 迁移写入失败不写墓碑，仍可继续使用已读出的旧记录，下轮再试
+        }
       }
     }
   }
@@ -888,6 +906,11 @@ export async function getOrLoadCurrentMemorySpace(ctx = getHostContext()) {
       entities: Array.isArray(stored.entities) ? stored.entities : [],
       pendingBatch: stored.pendingBatch && typeof stored.pendingBatch === 'object' ? stored.pendingBatch : null,
     };
+    if (hasMetaMismatch) {
+      hydrated.bindingStatus = 'needs_confirm';
+      hydrated.bindingConflictReason =
+        '检测到聊天元数据中的记忆空间标识与当前存档身份不一致，已暂停读写，请确认归属。';
+    }
     recomputeSpaceRangesAndWatermark(hydrated);
     memorySpaceCache.set(spaceId, hydrated);
     if (hydrated.bookName) {
@@ -913,6 +936,16 @@ export async function confirmCurrentMemorySpaceBinding(getContextFn) {
   if (!space) return { ok: false, space: null };
   space.bindingStatus = 'bound';
   space.bindingConflictReason = '';
+  if (ctx?.chatMetadata && typeof ctx.chatMetadata === 'object') {
+    ctx.chatMetadata.st_sr_memory_space_id = space.spaceId;
+    if (typeof ctx.saveMetadata === 'function') {
+      try {
+        await ctx.saveMetadata();
+      } catch {
+        // 忽略宿主元数据持久化异常
+      }
+    }
+  }
   await persistSpaceState(space);
   return { ok: true, space };
 }
@@ -1967,6 +2000,7 @@ function applyConfirmedBatchToSpace(space, pending, verifyInfo = null) {
   const summaryToStore = { ...pending };
   delete summaryToStore.entityProposals;
   delete summaryToStore.batchEntities;
+  delete /** @type {any} */ (summaryToStore).stateAnchorPayload;
 
   const existingSumIdx = space.entries.findIndex((e) => e.entryId === pending.entryId);
   if (existingSumIdx >= 0) {
@@ -2103,7 +2137,7 @@ function applyConfirmedBatchToSpace(space, pending, verifyInfo = null) {
  * }} [options]
  * @returns {Promise<{
  *   ok: boolean;
- *   status: 'confirmed' | 'sync_failed' | 'deferred_foreground_busy' | 'manual_conflict_preserved' | 'source_invalidated' | 'error';
+ *   status: 'confirmed' | 'sync_failed' | 'deferred_foreground_busy' | 'manual_conflict_preserved' | 'source_invalidated' | 'aborted' | 'error';
  *   reason: string;
  *   userMessage: string;
  *   reconciledWithoutWrite?: boolean;
@@ -2113,8 +2147,25 @@ function applyConfirmedBatchToSpace(space, pending, verifyInfo = null) {
  * }>}
  */
 export async function commitMemorySummaryProposal(getContextFn, proposalInput, options = {}) {
+  if (options.signal?.aborted) {
+    return {
+      ok: false,
+      status: 'aborted',
+      reason: 'aborted',
+      userMessage: '提炼或提交已取消，未写入记忆书。',
+    };
+  }
   const ctx = typeof getContextFn === 'function' ? getContextFn() : getHostContext();
   const space = await getOrLoadCurrentMemorySpace(ctx);
+  if (options.signal?.aborted) {
+    return {
+      ok: false,
+      status: 'aborted',
+      reason: 'aborted',
+      userMessage: '提炼或提交已取消，未写入记忆书。',
+      space,
+    };
+  }
   if (!space) {
     return {
       ok: false,
@@ -2285,12 +2336,36 @@ export async function commitMemorySummaryProposal(getContextFn, proposalInput, o
     };
   }
 
+  if (options.signal?.aborted) {
+    return {
+      ok: false,
+      status: 'aborted',
+      reason: 'aborted',
+      userMessage: '提炼或提交已取消，未写入记忆书。',
+      space,
+      entry: pending,
+    };
+  }
+
   // 步骤 2：先将多卡片待核对提案落本机持久存储（防止写书中断丢失草稿）
   space.pendingBatch = pending;
   await persistSpaceState(space, { bumpVersion: false });
 
   // 步骤 3：按 spaceId 串行提交 + 前台优先保护
   return runSerialDocTask(`memspace:${space.spaceId}`, async () => {
+    if (options.signal?.aborted) {
+      space.pendingBatch = null;
+      await persistSpaceState(space, { bumpVersion: false });
+      return {
+        ok: false,
+        status: 'aborted',
+        reason: 'aborted',
+        userMessage: '提炼或提交已取消，未写入记忆书。',
+        space,
+        entry: pending,
+      };
+    }
+
     const liveCtx = typeof getContextFn === 'function' ? getContextFn() : getHostContext();
     const liveIdentity = getMemorySpaceIdentityContext(liveCtx);
     if (!liveIdentity.canBind || computeDeterministicSpaceId(liveIdentity).spaceId !== space.spaceId) {
@@ -2340,6 +2415,18 @@ export async function commitMemorySummaryProposal(getContextFn, proposalInput, o
 
     // 零新增核查批次：仅在无实体卡时直接推进水位
     if (pending.noNewFacts && preparedBatchEntities.length === 0) {
+      if (options.signal?.aborted) {
+        space.pendingBatch = null;
+        await persistSpaceState(space, { bumpVersion: false });
+        return {
+          ok: false,
+          status: 'aborted',
+          reason: 'aborted',
+          userMessage: '提炼或提交已取消，未写入记忆书。',
+          space,
+          entry: pending,
+        };
+      }
       const committedEntities = applyConfirmedBatchToSpace(space, pending, null);
       await persistSpaceState(space);
       return {
@@ -2361,16 +2448,58 @@ export async function commitMemorySummaryProposal(getContextFn, proposalInput, o
     space.bookName = targetBookName;
     runtimeKnownMemoryBooks.add(targetBookName);
 
-    // 附带 1 张覆盖式实时状态锚点（保存在独立记忆书记录中，供清缓存后从书库自愈恢复）
+    // 附带 1 张覆盖式实时状态锚点（仅保存在记忆书根级，绝不复制到每张纪要条目中，R11）
     try {
       const liveStateRec = await loadLiveStateForSpace(space.spaceId, liveCtx);
       if (liveStateRec && Number(liveStateRec.checkedFloor || 0) > 0) {
         const anchorPayload = serializeLiveStateAnchorPayload(liveStateRec);
-        /** @type {any} */ (pending).stateAnchorPayload = anchorPayload;
         /** @type {any} */ (space).stateAnchorPayload = anchorPayload;
       }
     } catch {
       // 锚点序列化异常不阻断主记忆批次写入
+    }
+
+    // 异步读取状态锚点后、最终写入书库前，再次严格核对中止信号与会话/来源一致性（R07）
+    if (options.signal?.aborted) {
+      space.pendingBatch = null;
+      await persistSpaceState(space, { bumpVersion: false });
+      return {
+        ok: false,
+        status: 'aborted',
+        reason: 'aborted',
+        userMessage: '提炼或提交已取消，未写入记忆书。',
+        space,
+        entry: pending,
+      };
+    }
+    const finalLiveCtx = typeof getContextFn === 'function' ? getContextFn() : getHostContext();
+    const finalIdentity = getMemorySpaceIdentityContext(finalLiveCtx);
+    if (!finalIdentity.canBind || computeDeterministicSpaceId(finalIdentity).spaceId !== space.spaceId) {
+      pending.status = 'sync_failed';
+      await persistSpaceState(space, { bumpVersion: false });
+      return {
+        ok: false,
+        status: 'sync_failed',
+        reason: 'session_switched_before_commit',
+        userMessage: '最终写入前会话或账号已切换，已保留待核对提案，未写入记忆书。',
+        space,
+        entry: pending,
+      };
+    }
+    const finalSourceCheck = verifyBatchSourceIntegrity(pending, getVisibleChatFloors(finalLiveCtx));
+    if (!finalSourceCheck.valid) {
+      pending.status = 'source_invalidated';
+      pending.disableReason = 'source_invalidated';
+      space.pendingBatch = null;
+      await persistSpaceState(space);
+      return {
+        ok: false,
+        status: 'source_invalidated',
+        reason: finalSourceCheck.reason,
+        userMessage: '最终写入前检测到原对话楼层已变动，已撤销并隔离该待提交批次。',
+        space,
+        entry: pending,
+      };
     }
 
     // 先在内存快照后应用批次，再由 saveMemoryBookRecord 写入 IndexedDB 并立即回读核验
@@ -2382,7 +2511,7 @@ export async function commitMemorySummaryProposal(getContextFn, proposalInput, o
     } catch (persistErr) {
       // 失败回滚内存态，保留原待核对草稿供「仅重试同步」（0 额外模型调用）
       for (const key of Object.keys(space)) delete space[key];
-      Object.assign(space, JSON.parse(prevBookSnapshot));
+      Object.assign(space, JSON.parse(JSON.stringify(prevBookSnapshot)));
       space.pendingBatch = { ...pending, status: 'sync_failed' };
       memorySpaceCache.set(space.spaceId, space);
       try {
@@ -2576,6 +2705,16 @@ export async function loadActiveMemoryForRetrieval(ctx, config, options = {}) {
   const space = await getOrLoadCurrentMemorySpace(ctx);
   if (!space) {
     return emptyRes;
+  }
+  if (space.bindingStatus !== 'bound') {
+    return {
+      ...emptyRes,
+      spaceId: space.spaceId,
+      bookName: space.bookName || '',
+      bindingStatus: space.bindingStatus,
+      memorySpaceSig: `${space.spaceId}:needs_confirm`,
+      liveStateBlock: null,
+    };
   }
   if (!Array.isArray(space.entities)) space.entities = [];
 
@@ -2971,7 +3110,10 @@ export async function maybeRunAutoMemoryConsolidation(getContextFn, options = {}
   let lastCommitStatus = '';
   let lastReason = 'auto_consolidated';
   let lastOk = true;
-  while (cursor <= eligibleEnd) {
+  let guardSteps = 0;
+  const maxBatchSteps = Math.max(16, Math.ceil((eligibleEnd - startFloor + 1) / 1) + 4);
+  while (cursor <= eligibleEnd && guardSteps < maxBatchSteps) {
+    guardSteps += 1;
     if (options.signal?.aborted) {
       lastOk = false;
       lastReason = 'aborted';
@@ -2979,9 +3121,16 @@ export async function maybeRunAutoMemoryConsolidation(getContextFn, options = {}
     }
     const currentSpace = await getOrLoadCurrentMemorySpace(ctx);
     const currentStart = Math.max(1, Number(currentSpace?.lastSummarizedFloor || 0) + 1);
-    if (currentStart > eligibleEnd) break;
-    const batchStart = Math.max(cursor, currentStart);
-    const batchEnd = Math.min(eligibleEnd, batchStart + batchLimit - 1);
+    const scanStart = Math.max(cursor, currentStart);
+    if (scanStart > eligibleEnd) break;
+    const gaps = computeUncoveredSubRanges(scanStart, eligibleEnd, currentSpace?.confirmedRanges || []);
+    if (gaps.length === 0) {
+      cursor = eligibleEnd + 1;
+      break;
+    }
+    const [gapStart, gapEnd] = gaps[0];
+    const batchStart = gapStart;
+    const batchEnd = Math.min(gapEnd, batchStart + batchLimit - 1);
     const batchStartedAt = performance.now();
     emitMemoryConsolidationLifecycle({
       phase: 'start',
@@ -3000,6 +3149,10 @@ export async function maybeRunAutoMemoryConsolidation(getContextFn, options = {}
       triggerSource,
     });
     if (!extRes.ok || !extRes.proposal) {
+      if (extRes.reason === 'range_already_confirmed') {
+        cursor = batchEnd + 1;
+        continue;
+      }
       const reason = extRes.reason || 'auto_extract_failed';
       const finishReason = extRes.finishReason ?? null;
       batches.push({ targetRange: [batchStart, batchEnd], ok: false, reason });
@@ -3027,6 +3180,8 @@ export async function maybeRunAutoMemoryConsolidation(getContextFn, options = {}
       };
     }
 
+    const actualStart = Math.max(batchStart, Number(extRes.proposal.startFloor) || batchStart);
+    const actualEnd = Math.max(actualStart, Number(extRes.proposal.endFloor) || batchEnd);
     const entitySelections = Array.isArray(extRes.proposal.entityProposals)
       ? extRes.proposal.entityProposals.map((ep) => ({
           entityId: ep.entityId,
@@ -3041,12 +3196,17 @@ export async function maybeRunAutoMemoryConsolidation(getContextFn, options = {}
     lastCommitStatus = commitRes.status || '';
     lastReason = commitRes.reason || (commitRes.ok ? 'auto_consolidated' : 'auto_commit_failed');
     lastOk = Boolean(commitRes.ok);
-    batches.push({ targetRange: [batchStart, batchEnd], ok: lastOk, reason: lastReason, status: lastCommitStatus });
+    batches.push({
+      targetRange: [actualStart, actualEnd],
+      ok: lastOk,
+      reason: lastReason,
+      status: lastCommitStatus,
+    });
     emitMemoryConsolidationLifecycle({
       phase: lastOk ? 'success' : 'error',
       triggerSource,
       reason: lastReason,
-      targetRange: [batchStart, batchEnd],
+      targetRange: [actualStart, actualEnd],
       elapsedMs: performance.now() - batchStartedAt,
       diagnostics: { provider: activeProf.provider, model: activeProf.model || 'auto' },
     });
@@ -3056,19 +3216,25 @@ export async function maybeRunAutoMemoryConsolidation(getContextFn, options = {}
         triggered: true,
         reason: lastReason,
         status: lastCommitStatus,
-        targetRange: [batchStart, batchEnd],
+        targetRange: [actualStart, actualEnd],
         batches,
       };
     }
-    cursor = batchEnd + 1;
+    const watermarkNext = Number(commitRes.space?.lastSummarizedFloor || 0) + 1;
+    cursor = Math.max(actualEnd + 1, watermarkNext);
   }
 
+  const reportedStart = batches.length > 0 ? batches[0].targetRange[0] : startFloor;
+  const reportedEnd =
+    batches.length > 0
+      ? batches[batches.length - 1].targetRange[1]
+      : Math.max(startFloor, Math.min(eligibleEnd, cursor - 1));
   return {
     ok: lastOk,
     triggered: batches.length > 0,
     reason: lastReason,
     status: lastCommitStatus,
-    targetRange: [startFloor, Math.max(startFloor, Math.min(eligibleEnd, cursor - 1))],
+    targetRange: [reportedStart, reportedEnd],
     batches,
   };
 }
@@ -3131,44 +3297,54 @@ export async function listManagedMemoryBooks() {
  * @returns {Promise<{ ok: boolean; reason?: string; userMessage?: string; book?: Record<string, any>; entry?: Record<string, any> }>}
  */
 export async function updateManagedMemoryBookEntry(spaceId, entryId, updates) {
-  const book = await loadMemoryBookRecord(spaceId);
-  if (!book) return { ok: false, reason: 'book_not_found', userMessage: '未找到该记忆书。' };
-  if (!Array.isArray(book.entries)) book.entries = [];
-  if (!Array.isArray(book.entities)) book.entities = [];
-  const target =
-    book.entries.find((/** @type {any} */ e) => e && e.entryId === entryId) ||
-    book.entities.find((/** @type {any} */ e) => e && (e.entryId === entryId || e.entityId === entryId));
-  if (!target) return { ok: false, reason: 'entry_not_found', userMessage: '未找到目标卡片。' };
+  const cleanSpaceId = String(spaceId || '').trim();
+  if (!cleanSpaceId) return { ok: false, reason: 'book_not_found', userMessage: '未找到该记忆书。' };
+  return runSerialDocTask(`memspace:${cleanSpaceId}`, async () => {
+    const book = await loadMemoryBookRecord(cleanSpaceId);
+    if (!book) return { ok: false, reason: 'book_not_found', userMessage: '未找到该记忆书。' };
+    if (!Array.isArray(book.entries)) book.entries = [];
+    if (!Array.isArray(book.entities)) book.entities = [];
+    const target =
+      book.entries.find((/** @type {any} */ e) => e && e.entryId === entryId) ||
+      book.entities.find((/** @type {any} */ e) => e && (e.entryId === entryId || e.entityId === entryId));
+    if (!target) return { ok: false, reason: 'entry_not_found', userMessage: '未找到目标卡片。' };
 
-  const nextTitle =
-    typeof updates?.title === 'string' && updates.title.trim()
-      ? sanitizeDiagnosticText(updates.title.trim(), { maxChars: 120, preserveNewlines: false })
-      : target.title;
-  const nextContent =
-    typeof updates?.content === 'string' ? updates.content : target.content;
-  const cleanContent = sanitizeDiagnosticText(String(nextContent || ''), {
-    maxChars: 6000,
-    preserveNewlines: true,
+    const nextTitle =
+      typeof updates?.title === 'string' && updates.title.trim()
+        ? sanitizeDiagnosticText(updates.title.trim(), { maxChars: 120, preserveNewlines: false })
+        : target.title;
+    const nextContent =
+      typeof updates?.content === 'string' ? updates.content : target.content;
+    const cleanContent = sanitizeDiagnosticText(String(nextContent || ''), {
+      maxChars: 6000,
+      preserveNewlines: true,
+    });
+    if (!cleanContent.trim()) {
+      return { ok: false, reason: 'empty_content', userMessage: '卡片正文不能为空。' };
+    }
+    target.title = nextTitle;
+    target.content = cleanContent;
+    target.userEdited = true;
+    target.contentHash = computeSummaryContentHash(target.title, target.content);
+    target.lastPluginContentHash = target.contentHash;
+    target.revision = (Number(target.revision) || 1) + 1;
+    target.updatedAt = new Date().toISOString();
+    book.updatedAt = new Date().toISOString();
+    try {
+      const saved = await saveMemoryBookRecord(book.spaceId, book, { bumpVersion: true });
+      memorySpaceCache.set(book.spaceId, saved);
+      notifyMemoryStateListeners(book.spaceId);
+      return {
+        ok: true,
+        book: saved,
+        entry:
+          saved.entries?.find((e) => e.entryId === entryId) ||
+          saved.entities?.find((e) => e.entryId === entryId || e.entityId === entryId),
+      };
+    } catch {
+      return { ok: false, reason: 'memory_book_write_failed', userMessage: '手改记忆卡片写入 IndexedDB 核验失败，请重试。' };
+    }
   });
-  if (!cleanContent.trim()) {
-    return { ok: false, reason: 'empty_content', userMessage: '卡片正文不能为空。' };
-  }
-  target.title = nextTitle;
-  target.content = cleanContent;
-  target.userEdited = true;
-  target.contentHash = computeSummaryContentHash(target.title, target.content);
-  target.lastPluginContentHash = target.contentHash;
-  target.revision = (Number(target.revision) || 1) + 1;
-  target.updatedAt = new Date().toISOString();
-  book.updatedAt = new Date().toISOString();
-  try {
-    const saved = await saveMemoryBookRecord(book.spaceId, book, { bumpVersion: true });
-    memorySpaceCache.set(book.spaceId, saved);
-    notifyMemoryStateListeners(book.spaceId);
-    return { ok: true, book: saved, entry: saved.entries?.find((e) => e.entryId === entryId) || saved.entities?.find((e) => e.entryId === entryId || e.entityId === entryId) };
-  } catch {
-    return { ok: false, reason: 'memory_book_write_failed', userMessage: '手改记忆卡片写入 IndexedDB 核验失败，请重试。' };
-  }
 }
 
 /**
@@ -3179,36 +3355,40 @@ export async function updateManagedMemoryBookEntry(spaceId, entryId, updates) {
  * @returns {Promise<{ ok: boolean; reason?: string; userMessage?: string; book?: Record<string, any> }>}
  */
 export async function setManagedMemoryBookEntryDisabled(spaceId, entryId, disabled) {
-  const book = await loadMemoryBookRecord(spaceId);
-  if (!book) return { ok: false, reason: 'book_not_found', userMessage: '未找到该记忆书。' };
-  if (!Array.isArray(book.entries)) book.entries = [];
-  if (!Array.isArray(book.entities)) book.entities = [];
-  const target =
-    book.entries.find((/** @type {any} */ e) => e && e.entryId === entryId) ||
-    book.entities.find((/** @type {any} */ e) => e && (e.entryId === entryId || e.entityId === entryId));
-  if (!target) return { ok: false, reason: 'entry_not_found', userMessage: '未找到目标卡片。' };
-  if (target.disableReason === 'source_invalidated' && !disabled) {
-    return { ok: false, reason: 'cannot_enable_invalidated_entry', userMessage: '来源已失效的卡片不能直接恢复。' };
-  }
-  target.disableReason = disabled ? 'user_disabled' : '';
-  target.updatedAt = new Date().toISOString();
-  book.updatedAt = new Date().toISOString();
-  recomputeSpaceRangesAndWatermark(book);
-  try {
-    const saved = await saveMemoryBookRecord(book.spaceId, book, { bumpVersion: true });
-    memorySpaceCache.set(book.spaceId, saved);
-    if (/** @type {any} */ (target).entityId) {
-      try {
-        await setLiveStateFactDisabled(book.spaceId, /** @type {any} */ (target).entityId, disabled, getHostContext());
-      } catch {
-        // 记忆书停用已生效，liveState 可选同步失败不回滚
-      }
+  const cleanSpaceId = String(spaceId || '').trim();
+  if (!cleanSpaceId) return { ok: false, reason: 'book_not_found', userMessage: '未找到该记忆书。' };
+  return runSerialDocTask(`memspace:${cleanSpaceId}`, async () => {
+    const book = await loadMemoryBookRecord(cleanSpaceId);
+    if (!book) return { ok: false, reason: 'book_not_found', userMessage: '未找到该记忆书。' };
+    if (!Array.isArray(book.entries)) book.entries = [];
+    if (!Array.isArray(book.entities)) book.entities = [];
+    const target =
+      book.entries.find((/** @type {any} */ e) => e && e.entryId === entryId) ||
+      book.entities.find((/** @type {any} */ e) => e && (e.entryId === entryId || e.entityId === entryId));
+    if (!target) return { ok: false, reason: 'entry_not_found', userMessage: '未找到目标卡片。' };
+    if (target.disableReason === 'source_invalidated' && !disabled) {
+      return { ok: false, reason: 'cannot_enable_invalidated_entry', userMessage: '来源已失效的卡片不能直接恢复。' };
     }
-    notifyMemoryStateListeners(book.spaceId);
-    return { ok: true, book: saved };
-  } catch {
-    return { ok: false, reason: 'memory_book_write_failed', userMessage: '停用状态写入 IndexedDB 核验失败，请重试。' };
-  }
+    target.disableReason = disabled ? 'user_disabled' : '';
+    target.updatedAt = new Date().toISOString();
+    book.updatedAt = new Date().toISOString();
+    recomputeSpaceRangesAndWatermark(book);
+    try {
+      const saved = await saveMemoryBookRecord(book.spaceId, book, { bumpVersion: true });
+      memorySpaceCache.set(book.spaceId, saved);
+      if (/** @type {any} */ (target).entityId) {
+        try {
+          await setLiveStateFactDisabled(book.spaceId, /** @type {any} */ (target).entityId, disabled, getHostContext());
+        } catch {
+          // 记忆书停用已生效，liveState 可选同步失败不回滚
+        }
+      }
+      notifyMemoryStateListeners(book.spaceId);
+      return { ok: true, book: saved };
+    } catch {
+      return { ok: false, reason: 'memory_book_write_failed', userMessage: '停用状态写入 IndexedDB 核验失败，请重试。' };
+    }
+  });
 }
 
 /**
@@ -3218,45 +3398,66 @@ export async function setManagedMemoryBookEntryDisabled(spaceId, entryId, disabl
  * @returns {Promise<{ ok: boolean; reason?: string; userMessage?: string; book?: Record<string, any> }>}
  */
 export async function deleteManagedMemoryBookEntry(spaceId, entryId) {
-  const book = await loadMemoryBookRecord(spaceId);
-  if (!book) return { ok: false, reason: 'book_not_found', userMessage: '未找到该记忆书。' };
-  if (!Array.isArray(book.entries)) book.entries = [];
-  if (!Array.isArray(book.entities)) book.entities = [];
-  const beforeEntries = book.entries.length;
-  const beforeEntities = book.entities.length;
-  book.entries = book.entries.filter((/** @type {any} */ e) => e && e.entryId !== entryId);
-  book.entities = book.entities.filter((/** @type {any} */ e) => e && e.entryId !== entryId && e.entityId !== entryId);
-  if (book.entries.length === beforeEntries && book.entities.length === beforeEntities) {
-    return { ok: false, reason: 'entry_not_found', userMessage: '未找到目标卡片。' };
-  }
-  book.updatedAt = new Date().toISOString();
-  recomputeSpaceRangesAndWatermark(book);
-  try {
-    const saved = await saveMemoryBookRecord(book.spaceId, book, { bumpVersion: true });
-    memorySpaceCache.set(book.spaceId, saved);
-    notifyMemoryStateListeners(book.spaceId);
-    return { ok: true, book: saved };
-  } catch {
-    return { ok: false, reason: 'memory_book_write_failed', userMessage: '删除卡片写入 IndexedDB 核验失败，请重试。' };
-  }
+  const cleanSpaceId = String(spaceId || '').trim();
+  if (!cleanSpaceId) return { ok: false, reason: 'book_not_found', userMessage: '未找到该记忆书。' };
+  return runSerialDocTask(`memspace:${cleanSpaceId}`, async () => {
+    const book = await loadMemoryBookRecord(cleanSpaceId);
+    if (!book) return { ok: false, reason: 'book_not_found', userMessage: '未找到该记忆书。' };
+    if (!Array.isArray(book.entries)) book.entries = [];
+    if (!Array.isArray(book.entities)) book.entities = [];
+    const beforeEntries = book.entries.length;
+    const beforeEntities = book.entities.length;
+    book.entries = book.entries.filter((/** @type {any} */ e) => e && e.entryId !== entryId);
+    book.entities = book.entities.filter((/** @type {any} */ e) => e && e.entryId !== entryId && e.entityId !== entryId);
+    if (book.entries.length === beforeEntries && book.entities.length === beforeEntities) {
+      return { ok: false, reason: 'entry_not_found', userMessage: '未找到目标卡片。' };
+    }
+    book.updatedAt = new Date().toISOString();
+    recomputeSpaceRangesAndWatermark(book);
+    try {
+      const saved = await saveMemoryBookRecord(book.spaceId, book, { bumpVersion: true });
+      memorySpaceCache.set(book.spaceId, saved);
+      notifyMemoryStateListeners(book.spaceId);
+      return { ok: true, book: saved };
+    } catch {
+      return { ok: false, reason: 'memory_book_write_failed', userMessage: '删除卡片写入 IndexedDB 核验失败，请重试。' };
+    }
+  });
 }
 
 /**
- * 删除整本插件托管记忆书（仅 IndexedDB，绝不触碰宿主世界书）
+ * 删除整本插件托管记忆书（仅 IndexedDB，绝不触碰宿主世界书），并写入持久化删除墓碑防旧库复活（R06）
  * @param {string} spaceId
  * @returns {Promise<{ ok: boolean; reason?: string; userMessage?: string; bookName?: string }>}
  */
 export async function deleteManagedMemoryBook(spaceId) {
-  const record = await loadMemoryBookRecord(spaceId);
-  if (!record) return { ok: false, reason: 'book_not_found', userMessage: '未找到该记忆书。' };
-  try {
-    await deleteMemoryBookRecord(spaceId, { bumpVersion: true });
-    memorySpaceCache.delete(spaceId);
-    notifyMemoryStateListeners(spaceId);
-    return { ok: true, bookName: record.bookName || '' };
-  } catch {
-    return { ok: false, reason: 'memory_book_delete_failed', userMessage: '删除记忆书失败，原记忆书仍保留。' };
-  }
+  const cleanSpaceId = String(spaceId || '').trim();
+  if (!cleanSpaceId) return { ok: false, reason: 'book_not_found', userMessage: '未找到该记忆书。' };
+  return runSerialDocTask(`memspace:${cleanSpaceId}`, async () => {
+    const record = await loadMemoryBookRecord(cleanSpaceId);
+    if (!record) return { ok: false, reason: 'book_not_found', userMessage: '未找到该记忆书。' };
+    try {
+      await deleteMemoryBookRecord(cleanSpaceId, { bumpVersion: true });
+      const tombstoneKey = `__meta_tombstone__:${cleanSpaceId}`;
+      await saveMemoryBookRecord(
+        tombstoneKey,
+        {
+          spaceId: tombstoneKey,
+          _isMetaRecord: true,
+          kind: 'deleted',
+          targetSpaceId: cleanSpaceId,
+          bookName: '__SR_META_TOMBSTONE__',
+          updatedAt: new Date().toISOString(),
+        },
+        { bumpVersion: false },
+      );
+      memorySpaceCache.delete(cleanSpaceId);
+      notifyMemoryStateListeners(cleanSpaceId);
+      return { ok: true, bookName: record.bookName || '' };
+    } catch {
+      return { ok: false, reason: 'memory_book_delete_failed', userMessage: '删除记忆书失败，原记忆书仍保留。' };
+    }
+  });
 }
 
 /**
@@ -3359,14 +3560,87 @@ export async function exportAllMemoryBooksJson() {
 }
 
 /**
- * 从单本世界书 JSON 或全量备份包中提取待恢复记忆书原记录
+ * 捕获当前宿主会话身份快照，用于导入选文件/异步读取/二次确认前后的切聊检测（R01）
+ * @param {any} [ctx]
+ * @returns {{ canBind: boolean; accountScopeKey: string; charScopeKey: string; fullChatId: string; branchId: string; spaceId: string }}
+ */
+export function captureMemoryImportSessionSnapshot(ctx = getHostContext()) {
+  const identity = getMemorySpaceIdentityContext(ctx);
+  if (!identity?.canBind) {
+    return {
+      canBind: false,
+      accountScopeKey: String(identity?.accountScopeKey || ''),
+      charScopeKey: String(identity?.charScopeKey || ''),
+      fullChatId: String(identity?.fullChatId || ''),
+      branchId: String(identity?.branchId || ''),
+      spaceId: '',
+    };
+  }
+  const { spaceId } = computeDeterministicSpaceId(identity);
+  return {
+    canBind: true,
+    accountScopeKey: identity.accountScopeKey,
+    charScopeKey: identity.charScopeKey,
+    fullChatId: identity.fullChatId,
+    branchId: identity.branchId,
+    spaceId,
+  };
+}
+
+/**
+ * 核对当前宿主会话是否仍与锁定快照完全一致（R01）
+ * @param {ReturnType<typeof captureMemoryImportSessionSnapshot> | null | undefined} expected
+ * @param {any} [ctx]
+ * @returns {boolean}
+ */
+export function isImportSessionSnapshotMatching(expected, ctx = getHostContext()) {
+  if (!expected || typeof expected !== 'object') return true;
+  const live = captureMemoryImportSessionSnapshot(ctx);
+  if (Boolean(expected.canBind) !== Boolean(live.canBind)) return false;
+  return (
+    live.accountScopeKey === expected.accountScopeKey &&
+    live.charScopeKey === expected.charScopeKey &&
+    live.fullChatId === expected.fullChatId &&
+    live.branchId === expected.branchId &&
+    live.spaceId === expected.spaceId
+  );
+}
+
+/**
+ * 校验单条记忆卡或实体卡结构是否有效（防止空壳或损坏条目静默清空存档）
+ * @param {any} item
+ * @returns {boolean}
+ */
+function isValidImportedCard(item) {
+  if (!item || typeof item !== 'object' || Array.isArray(item)) return false;
+  return typeof item.content === 'string' && item.content.trim().length > 0;
+}
+
+/**
+ * 统计一本记忆书中的有效卡片数量（纪要 + 实体卡）
+ * @param {any} book
+ * @returns {number}
+ */
+function countMemoryBookCards(book) {
+  const entries = Array.isArray(book?.entries) ? book.entries.filter(isValidImportedCard).length : 0;
+  const entities = Array.isArray(book?.entities) ? book.entities.filter(isValidImportedCard).length : 0;
+  return entries + entities;
+}
+
+/**
+ * 从单本世界书 JSON、全量备份包或批次数组中提取待恢复记忆书原记录
  * @param {any} parsed
  * @returns {any[]}
  */
 function extractMemoryBookBackupCandidates(parsed) {
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return [];
+  if (!parsed || typeof parsed !== 'object') return [];
+  if (Array.isArray(parsed)) {
+    return parsed.flatMap((item) => extractMemoryBookBackupCandidates(item));
+  }
   if (Array.isArray(parsed.books)) {
-    return parsed.books.map((item) => item?.extensions?.st_sr_meta?.book).filter(Boolean);
+    return parsed.books
+      .map((item) => item?.extensions?.st_sr_meta?.book ?? (item?.spaceId && Array.isArray(item?.entries) ? item : null))
+      .filter(Boolean);
   }
   const fromMeta = parsed?.extensions?.st_sr_meta?.book;
   if (fromMeta && typeof fromMeta === 'object') return [fromMeta];
@@ -3382,11 +3656,35 @@ function extractMemoryBookBackupCandidates(parsed) {
 
 /**
  * 导入恢复记忆书 JSON（标准世界书 st_sr_meta 备份 / 全量备份包）
- * @param {string | Record<string, any>} rawInput
- * @param {{ target?: 'original' | 'current'; ctx?: any }} [options]
- * @returns {Promise<{ ok: boolean; count?: number; imported?: Array<{ spaceId: string; bookName: string }>; reason?: string; userMessage?: string }>}
+ * - R01 加固：选文件前锁定会话快照、批次单本校验、拒绝空/非法备份、已有书冲突要求显式确认并保留覆盖前副本。
+ * @param {string | Record<string, any> | Array<any>} rawInput
+ * @param {{
+ *   target?: 'original' | 'current';
+ *   ctx?: any;
+ *   expectedSession?: ReturnType<typeof captureMemoryImportSessionSnapshot> | null;
+ *   confirmOverwrite?: boolean;
+ * }} [options]
+ * @returns {Promise<{
+ *   ok: boolean;
+ *   count?: number;
+ *   imported?: Array<{ spaceId: string; bookName: string; backupKey?: string }>;
+ *   requiresConfirm?: boolean;
+ *   conflicts?: Array<{ spaceId: string; bookName: string; existingCardCount: number; incomingCardCount: number }>;
+ *   reason?: string;
+ *   userMessage?: string;
+ * }>}
  */
 export async function importMemoryBooksFromJson(rawInput, options = {}) {
+  const target = options.target === 'current' ? 'current' : 'original';
+  const liveCtx = options.ctx ?? getHostContext();
+  if (options.expectedSession && !isImportSessionSnapshotMatching(options.expectedSession, liveCtx)) {
+    return {
+      ok: false,
+      reason: 'session_changed_during_import',
+      userMessage: '导入已中止：读取备份期间检测到已切换角色或会话，原存档未被修改。',
+    };
+  }
+
   let parsed = rawInput;
   if (typeof rawInput === 'string') {
     try {
@@ -3400,22 +3698,21 @@ export async function importMemoryBooksFromJson(rawInput, options = {}) {
     return {
       ok: false,
       reason: 'invalid_memory_book_backup',
-      userMessage: '导入失败：未找到 st_sr_meta 记忆书备份数据。',
+      userMessage: '导入失败：未找到有效的 st_sr_meta 记忆书备份数据。',
     };
   }
-  const target = options.target === 'current' ? 'current' : 'original';
   if (target === 'current' && candidates.length !== 1) {
     return {
       ok: false,
       reason: 'current_target_requires_single_book',
-      userMessage: '恢复为当前会话时每次只支持单本记忆书备份。',
+      userMessage: '恢复为当前会话时整个批次只允许 1 本有效记忆书备份。',
     };
   }
-  const ctx = options.ctx ?? getHostContext();
+
   let currentIdentity = null;
   let currentSpaceId = '';
   if (target === 'current') {
-    currentIdentity = getMemorySpaceIdentityContext(ctx);
+    currentIdentity = getMemorySpaceIdentityContext(liveCtx);
     if (!currentIdentity?.canBind) {
       return {
         ok: false,
@@ -3424,24 +3721,47 @@ export async function importMemoryBooksFromJson(rawInput, options = {}) {
       };
     }
     currentSpaceId = computeDeterministicSpaceId(currentIdentity).spaceId;
+    if (options.expectedSession && options.expectedSession.spaceId !== currentSpaceId) {
+      return {
+        ok: false,
+        reason: 'session_changed_during_import',
+        userMessage: '导入已中止：目标会话已变化，原存档未被修改。',
+      };
+    }
   }
 
-  /** @type {Array<{ spaceId: string; bookName: string }>} */
-  const imported = [];
+  /** @type {Array<{ book: Record<string, any>; existing: Record<string, any> | null; existingCardCount: number; incomingCardCount: number }>} */
+  const prepared = [];
   for (const rawBook of candidates) {
-    if (!rawBook || typeof rawBook !== 'object' || Array.isArray(rawBook)) continue;
-    if (typeof rawBook.spaceId !== 'string' || !rawBook.spaceId.trim()) continue;
-    if (!Array.isArray(rawBook.entries)) continue;
-    if (!Array.isArray(rawBook.entities)) rawBook.entities = [];
-    if (!Array.isArray(rawBook.confirmedRanges)) rawBook.confirmedRanges = [];
-    if (typeof rawBook.bookName !== 'string' || !rawBook.bookName.trim()) {
-      rawBook.bookName = buildMemoryBookDisplayName(
-        rawBook.charDisplayShort || 'Chat',
-        rawBook.spaceShortCode || rawBook.spaceId.replace(/^sp_/, '').slice(0, 8),
+    if (!rawBook || typeof rawBook !== 'object' || Array.isArray(rawBook)) {
+      return { ok: false, reason: 'invalid_memory_book_backup', userMessage: '导入失败：记忆书备份结构损坏。' };
+    }
+    if (typeof rawBook.spaceId !== 'string' || !rawBook.spaceId.trim()) {
+      return { ok: false, reason: 'invalid_memory_book_backup', userMessage: '导入失败：备份缺少合法的 spaceId。' };
+    }
+    if (!Array.isArray(rawBook.entries)) {
+      return { ok: false, reason: 'invalid_memory_book_backup', userMessage: '导入失败：备份缺少 entries 数组。' };
+    }
+    const incomingCardCount = countMemoryBookCards(rawBook);
+    if (incomingCardCount <= 0) {
+      return {
+        ok: false,
+        reason: 'empty_or_invalid_memory_book_backup',
+        userMessage: '导入失败：备份不包含任何有效记忆条目，已拦截以避免清空原存档。',
+      };
+    }
+
+    const book = JSON.parse(JSON.stringify(rawBook));
+    book.entries = book.entries.filter(isValidImportedCard);
+    book.entities = Array.isArray(book.entities) ? book.entities.filter(isValidImportedCard) : [];
+    if (!Array.isArray(book.confirmedRanges)) book.confirmedRanges = [];
+    if (typeof book.bookName !== 'string' || !book.bookName.trim()) {
+      book.bookName = buildMemoryBookDisplayName(
+        book.charDisplayShort || 'Chat',
+        book.spaceShortCode || book.spaceId.replace(/^sp_/, '').slice(0, 8),
         0,
       );
     }
-    const book = JSON.parse(JSON.stringify(rawBook));
     if (target === 'current' && currentIdentity) {
       const prevAnchor = book.stateAnchorPayload;
       const identity = currentIdentity;
@@ -3465,12 +3785,90 @@ export async function importMemoryBooksFromJson(rawInput, options = {}) {
       }
     }
     delete book._memoryBookWriteToken;
-    book.updatedAt = new Date().toISOString();
+    const existing = await loadMemoryBookRecord(book.spaceId);
+    const existingCardCount = existing ? countMemoryBookCards(existing) : 0;
+    prepared.push({ book, existing, existingCardCount, incomingCardCount });
+  }
+
+  // 写入前再次核对会话一致性，防止异步检查期间切聊
+  if (options.expectedSession && !isImportSessionSnapshotMatching(options.expectedSession, options.ctx ?? getHostContext())) {
+    return {
+      ok: false,
+      reason: 'session_changed_during_import',
+      userMessage: '导入已中止：写入前检测到会话已切换，原存档未被修改。',
+    };
+  }
+
+  const conflicts = prepared
+    .filter((item) => item.existing && item.existingCardCount > 0)
+    .map((item) => ({
+      spaceId: item.book.spaceId,
+      bookName: String(item.existing?.bookName || item.book.bookName || item.book.spaceId),
+      existingCardCount: item.existingCardCount,
+      incomingCardCount: item.incomingCardCount,
+    }));
+
+  if (conflicts.length > 0 && options.confirmOverwrite !== true) {
+    const first = conflicts[0];
+    return {
+      ok: false,
+      requiresConfirm: true,
+      conflicts,
+      reason: 'overwrite_confirmation_required',
+      userMessage:
+        conflicts.length === 1
+          ? `目标记忆书「${first.bookName}」已有 ${first.existingCardCount} 张卡片，导入备份含 ${first.incomingCardCount} 张卡片，请先确认覆盖。`
+          : `本次导入将覆盖 ${conflicts.length} 本已有记忆书（含「${first.bookName}」等），请先确认覆盖。`,
+    };
+  }
+
+  /** @type {Array<{ spaceId: string; bookName: string; backupKey?: string }>} */
+  const imported = [];
+  for (const item of prepared) {
+    if (options.expectedSession && !isImportSessionSnapshotMatching(options.expectedSession, options.ctx ?? getHostContext())) {
+      return {
+        ok: false,
+        reason: 'session_changed_during_import',
+        userMessage: '导入已中止：写入过程中检测到会话已切换。',
+      };
+    }
+    let backupKey = '';
+    if (item.existing && item.existingCardCount > 0) {
+      backupKey = `__meta_backup__:${item.book.spaceId}:${Date.now()}`;
+      try {
+        await saveMemoryBookRecord(
+          backupKey,
+          {
+            spaceId: backupKey,
+            _isMetaRecord: true,
+            kind: 'pre_overwrite_backup',
+            targetSpaceId: item.book.spaceId,
+            bookName: '__SR_META_BACKUP__',
+            backedUpAt: new Date().toISOString(),
+            updatedAt: new Date().toISOString(),
+            book: item.existing,
+          },
+          { bumpVersion: false },
+        );
+      } catch {
+        return {
+          ok: false,
+          reason: 'pre_overwrite_backup_failed',
+          userMessage: '覆盖前保留原存档备份失败，已中止覆盖以保护原数据。',
+        };
+      }
+    }
+
+    item.book.updatedAt = new Date().toISOString();
     try {
-      const saved = await saveMemoryBookRecord(book.spaceId, book, { bumpVersion: true });
-      memorySpaceCache.set(book.spaceId, saved);
-      notifyMemoryStateListeners(book.spaceId);
-      imported.push({ spaceId: saved.spaceId, bookName: saved.bookName });
+      const saved = await saveMemoryBookRecord(item.book.spaceId, item.book, { bumpVersion: true });
+      memorySpaceCache.set(item.book.spaceId, saved);
+      notifyMemoryStateListeners(item.book.spaceId);
+      imported.push({
+        spaceId: saved.spaceId,
+        bookName: saved.bookName,
+        ...(backupKey ? { backupKey } : {}),
+      });
     } catch {
       return {
         ok: false,

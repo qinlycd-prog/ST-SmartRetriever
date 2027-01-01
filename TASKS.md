@@ -76,6 +76,23 @@
 
 ---
 
+## 阶段九：v2.0.5 分支审核缺陷修复与稳定性加固（`wip/codex-v2`，未合并 `main`）
+- [x] **P0 · `R01` 导入备份切聊防误覆盖与空/非法备份拦截**：选文件/读取前锁定会话快照（读后与写前二次核对，切聊立即中止且两端原书 0 改动）；「当前会话」模式按批次严格限制单本；拒绝空 `entries` / 非法结构备份；已有书冲突弹出面板内联二次确认（`#st_sr_ml_import_confirm`，0 `window.confirm`）展示原卡数与导入卡数，确认覆盖前在插件 IndexedDB 自动保留 `__meta_backup__:*` 覆盖前副本。
+- [x] **P0 · `R02` 待确认归属（`needs_confirm`）严禁参与召回与注入**：冷读与缓存命中均以实时身份冲突判定为准；`needs_confirm` 期间彻底拦截近期纪要、按需纪要、实体卡与实时状态召回且不改写原书；用户显式确认归属（同步 `chatMetadata`）后恢复召回。
+- [x] **P0 · `R03` Gemini / Vertex 400 降级重发收窄条件并复核实时授权**：仅 400 错误明确指向 `thinking` / `thinkingConfig` / `thinkingBudget` 时允许剥离降级重试 1 次（无关 `Input too long` 不重发）；重发前重新执行完整实时授权回调、凭据、会话一致性与 `AbortSignal` 检查。
+- [x] **P1 · `R05–R10` 稳定性加固**：
+  - `R05`：单本记忆书读-改-写（`updateManagedMemoryBookEntry` / `setManagedMemoryBookEntryDisabled` / `deleteManagedMemoryBookEntry` / `deleteManagedMemoryBook`）整体纳入 `memspace:<spaceId>` 串行队列，防并发丢更新。
+  - `R06`：独立 IndexedDB 写入持久化迁移/删除墓碑（`__meta_tombstone__:<spaceId>`，列表自动过滤 `_isMetaRecord`），迁移核验成功后标记、删书后写入删除墓碑，彻底防止旧版 `memory_records` 卡片复活。
+  - `R07`：`commitMemorySummaryProposal` 在入口、写草稿前、入队后、零新增前、读锚点后及最终写库前全链路检查 `signal?.aborted` 与会话来源一致性，中止即返回 `aborted` 且 0 写入、水位不变。
+  - `R08`：`situationPanel.js` 打开「本局档案」继承宿主生成态（不再重置 `generating`），刷新状态与提炼前尘共用「主模型未生成中且最新回复已完成」前置守卫。
+  - `R09`：`flowController.js` 保留 `MESSAGE_RECEIVED` / `CHARACTER_MESSAGE_RENDERED` 第二参数过滤 `first_message` 与历史重绘，无 `pendingReply` 兼容路径要求本轮真实生成证据，真实回复多事件仍去重仅触发 1 次。
+  - `R10`：`maybeRunAutoMemoryConsolidation` 按实际未覆盖缺口与提交区间推进游标，补全非连续缺口尾部，日志与最终连续水位一致。
+- [x] **P2 · `R11` 与注释禁词清理**：状态锚点仅保留在记忆书根级，消除每张纪要中的重复副本并保留重载恢复能力；清理 `modules/situationPanel.js:2` 注释禁词。
+- [x] **明确豁免项**：`R04`（同源多账号串库）按单人单账号自用场景决策明确跳过、不做多账号阻断。
+- [x] **离线验收与静态审计**：离线复核包 `check.mjs`（Node）全绿、Headless Chrome 真实 IndexedDB 与 UI 验证（14/14，含 `320/360/1280×800` 零溢出、0 报错）全绿、补充回归全绿；19 个 JS `node --check` 通过、0 禁词（含注释）、CSS `377/377`、HTML `307` 唯一 ID、`git diff --check` 通过。
+
+---
+
 ## 阶段四：`v2.1` 长线容量扩展（按需启动）
 
 > 当前缺少真实长档容量瓶颈记录。先收集长档的候选规模、提示消耗、漏召回和耗时，再判断需要哪种扩展。本轮未引入额外模型或运行时依赖。

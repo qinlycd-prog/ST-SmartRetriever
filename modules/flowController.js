@@ -185,6 +185,8 @@ let interceptorStartedSeq = 0;
 let stoppedGenSeq = -1;
 let lastHandledReplySig = '';
 let scheduledReplyFloorsFp = '';
+let sessionHasGenerationEvidence = false;
+let chatChangedInitialFloorsFp = '';
 
 /**
  * 计算当前可见楼层序列指纹（用于区分真实编辑 vs 回复渲染期 MESSAGE_UPDATED）
@@ -201,9 +203,23 @@ function computeVisibleFloorsFingerprint(ctx) {
  * 处理宿主回复完成事件（同时兼容 GENERATION_ENDED、MESSAGE_RECEIVED 与 CHARACTER_MESSAGE_RENDERED，严格去重只跑 1 次 v2.0.1 §1.2.2 & H02）
  * @param {unknown} endedPayload
  * @param {'generation_ended' | 'message_received' | 'character_rendered'} [eventKind]
+ * @param {unknown} [eventType]
  */
-function handleCompletedReply(endedPayload, eventKind = 'generation_ended') {
+function handleCompletedReply(endedPayload, eventKind = 'generation_ended', eventType = '') {
   if (stoppedGenSeq > 0 && stoppedGenSeq === currentGenSeq) return;
+  const normalizedEventType = typeof eventType === 'string' ? eventType.trim().toLowerCase() : '';
+  if (
+    normalizedEventType === 'first_message' ||
+    normalizedEventType === 'welcome' ||
+    normalizedEventType === 'greeting' ||
+    normalizedEventType === 'history' ||
+    normalizedEventType === 'chat_load' ||
+    normalizedEventType === 'rerender' ||
+    normalizedEventType === 'render_history'
+  ) {
+    return;
+  }
+
   const pending = pendingReply;
   const ctx = getHostContext();
   if (!ctx) return;
@@ -233,6 +249,22 @@ function handleCompletedReply(endedPayload, eventKind = 'generation_ended') {
     if (trailing && !isHiddenOrSystemMessage(trailing)) return;
   }
 
+  // 无待处理轮次的兼容调度路径：必须具备本轮真实生成证据，严禁开场白或切聊历史重绘误触发（R09）
+  if (!pending) {
+    const currentFp = computeVisibleFloorsFingerprint(ctx);
+    const hasUserTurn = visibleFloors.some((f) => f.role === 'user');
+    if (eventKind !== 'generation_ended') {
+      if (!sessionHasGenerationEvidence && currentFp === chatChangedInitialFloorsFp) {
+        return;
+      }
+      if (!sessionHasGenerationEvidence && !hasUserTurn) {
+        return;
+      }
+    } else if (!sessionHasGenerationEvidence && !hasUserTurn && currentFp === chatChangedInitialFloorsFp) {
+      return;
+    }
+  }
+
   if (pending) {
     if (
       tail.floor < pending.floor ||
@@ -247,6 +279,7 @@ function handleCompletedReply(endedPayload, eventKind = 'generation_ended') {
 
   lastHandledReplySig = replySig;
   pendingReply = null;
+  sessionHasGenerationEvidence = false;
   scheduleAfterReplyDualFrequencyTasks();
 }
 
@@ -2319,22 +2352,34 @@ export function bindFlowLifecycleHandlers() {
       releaseConsumedPromptKey('generation_ended');
     };
 
-    const onMessageReceived = (/** @type {any} */ receivedPayload) => {
-      handleCompletedReply(receivedPayload, 'message_received');
+    const onMessageReceived = (/** @type {any} */ receivedPayload, /** @type {any} */ eventType) => {
+      handleCompletedReply(receivedPayload, 'message_received', eventType);
     };
 
-    const onCharacterMessageRendered = (/** @type {any} */ renderedPayload) => {
-      handleCompletedReply(renderedPayload, 'character_rendered');
+    const onCharacterMessageRendered = (/** @type {any} */ renderedPayload, /** @type {any} */ eventType) => {
+      handleCompletedReply(renderedPayload, 'character_rendered', eventType);
+    };
+
+    const onGenerationStarted = (/** @type {any} */ genType, /** @type {any} */ _opts, /** @type {any} */ dryRun) => {
+      if (dryRun === true || genType === 'quiet') return;
+      sessionHasGenerationEvidence = true;
+    };
+
+    const onMessageSent = () => {
+      sessionHasGenerationEvidence = true;
     };
 
     const onGenerationStopped = () => {
       stoppedGenSeq = currentGenSeq;
+      sessionHasGenerationEvidence = false;
       cancelAfterReplyBackgroundTasks();
       invalidateAllInFlightAndClearKey('generation_stopped', { clearPreview: false });
     };
 
     const onChatChanged = () => {
       lastHandledReplySig = '';
+      sessionHasGenerationEvidence = false;
+      chatChangedInitialFloorsFp = computeVisibleFloorsFingerprint(getHostContext());
       cancelAfterReplyBackgroundTasks();
       invalidateAllInFlightAndClearKey('chat_changed', {
         clearPreview: true,
@@ -2464,6 +2509,12 @@ export function bindFlowLifecycleHandlers() {
     }
     if (eventTypes.GENERATE_AFTER_COMBINE_PROMPTS) {
       eventSource.on(eventTypes.GENERATE_AFTER_COMBINE_PROMPTS, onTextPromptReady);
+    }
+    if (eventTypes.GENERATION_STARTED) {
+      eventSource.on(eventTypes.GENERATION_STARTED, onGenerationStarted);
+    }
+    if (eventTypes.MESSAGE_SENT) {
+      eventSource.on(eventTypes.MESSAGE_SENT, onMessageSent);
     }
     if (eventTypes.GENERATION_ENDED) {
       eventSource.on(eventTypes.GENERATION_ENDED, onGenerationEnded);

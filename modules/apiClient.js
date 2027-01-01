@@ -1311,19 +1311,26 @@ async function executeFollowMainChannelAttempt(getLiveCtx, payload, signal, auth
 function isThinkingConfigInvalidArgument(status, rawBodyText) {
   if (status !== 400) return false;
   const text = String(rawBodyText || '');
-  return /INVALID[_\s-]?ARGUMENT|thinkingConfig|thinkingBudget|thinking\s+budget/i.test(text);
+  if (/\b(thinkingConfig|thinkingBudget|thinking_config|thinking_budget)\b/i.test(text)) {
+    return true;
+  }
+  return (
+    /\bthinking\b/i.test(text) &&
+    /(unsupported|not\s+supported|unknown|unrecognized|invalid|budget)/i.test(text)
+  );
 }
 
 /**
- * 发送 Gemini / Vertex JSON 请求；若模型不接受 thinkingConfig 返回 400 INVALID_ARGUMENT，
- * 自动剥离 generationConfig.thinkingConfig 后仅重试一次（v2.0.2）。
+ * 发送 Gemini / Vertex JSON 请求；若模型不接受 thinkingConfig 返回 400 且明确指向思考参数，
+ * 先重新执行完整实时授权复核，再剥离 generationConfig.thinkingConfig 仅重试一次（v2.0.5 R03）。
  * @param {string} endpoint
  * @param {Record<string, string>} headers
  * @param {Record<string, any>} reqBody
  * @param {AbortSignal} signal
- * @returns {Promise<{ res: any; rawBodyText: string; strippedThinkingConfig: boolean }>}
+ * @param {() => ({ authorized: true } | { authorized: false; reason: string })} [authCheckFn]
+ * @returns {Promise<{ res: any; rawBodyText: string; strippedThinkingConfig: boolean; abortedReason?: string }>}
  */
-async function fetchGeminiJsonWithThinkingFallback(endpoint, headers, reqBody, signal) {
+async function fetchGeminiJsonWithThinkingFallback(endpoint, headers, reqBody, signal, authCheckFn) {
   const firstRawBody = JSON.stringify(reqBody);
   let res = await fetch(endpoint, {
     method: 'POST',
@@ -1338,6 +1345,20 @@ async function fetchGeminiJsonWithThinkingFallback(endpoint, headers, reqBody, s
     reqBody?.generationConfig?.thinkingConfig &&
     isThinkingConfigInvalidArgument(res.status, rawBodyText)
   ) {
+    if (signal?.aborted) {
+      return { res, rawBodyText, strippedThinkingConfig: false, abortedReason: 'aborted' };
+    }
+    if (typeof authCheckFn === 'function') {
+      const retryAuth = authCheckFn();
+      if (!retryAuth?.authorized) {
+        return {
+          res,
+          rawBodyText,
+          strippedThinkingConfig: false,
+          abortedReason: retryAuth?.reason || 'revoked_before_send',
+        };
+      }
+    }
     strippedThinkingConfig = true;
     const generationConfig = { ...reqBody.generationConfig };
     delete generationConfig.thinkingConfig;
@@ -1478,7 +1499,7 @@ async function executeSingleChannelProtocolAttempt(profile, payload, signal) {
     };
 
     try {
-      const { res, rawBodyText } = await fetchGeminiJsonWithThinkingFallback(
+      const { res, rawBodyText, abortedReason } = await fetchGeminiJsonWithThinkingFallback(
         endpoint,
         {
           'Content-Type': 'application/json',
@@ -1486,7 +1507,18 @@ async function executeSingleChannelProtocolAttempt(profile, payload, signal) {
         },
         reqBody,
         signal,
+        authCheckFn,
       );
+      if (abortedReason) {
+        return {
+          ok: false,
+          reason: abortedReason,
+          httpStatus: null,
+          finishReason: null,
+          rawPreview: '',
+          resolvedModel: modelToUse,
+        };
+      }
       if (!res.ok) {
         return {
           ok: false,
@@ -1670,7 +1702,23 @@ async function executeSingleChannelProtocolAttempt(profile, payload, signal) {
     let res;
     let rawBodyText;
     if (protocol === 'gemini' && reqBody?.generationConfig?.thinkingConfig) {
-      const fetched = await fetchGeminiJsonWithThinkingFallback(endpoint, headers, reqBody, signal);
+      const fetched = await fetchGeminiJsonWithThinkingFallback(
+        endpoint,
+        headers,
+        reqBody,
+        signal,
+        authCheckFn,
+      );
+      if (fetched.abortedReason) {
+        return {
+          ok: false,
+          reason: fetched.abortedReason,
+          httpStatus: null,
+          finishReason: null,
+          rawPreview: '',
+          resolvedModel: targetModel,
+        };
+      }
       res = fetched.res;
       rawBodyText = fetched.rawBodyText;
     } else {

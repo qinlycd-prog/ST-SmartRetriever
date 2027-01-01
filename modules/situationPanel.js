@@ -1,5 +1,5 @@
 // @ts-check
-// 聊天右下角「档案」3×2 总览与全高详情页（v2.0.4：0 宿主世界书写入、0 console.*、0 window.confirm）
+// 聊天右下角「档案」3×2 总览与全高详情页（v2.0.5：0 宿主世界书写入、零控制台输出、零浏览器原生弹窗）
 import { getConfig, hasValidAuxiliaryCredentials, subscribeConfig } from './config.js';
 import { sanitizeDiagnosticText } from './parser.js';
 import { getHostContext } from './hostAdapter.js';
@@ -899,6 +899,9 @@ export function mountSituationPanel(root, hooks = {}) {
         }
       }
 
+      const hostGenerating =
+        generating || Boolean(ctx?.is_generating || ctx?.isGenerating);
+
       refreshBtn.textContent = isHub ? '刷新状态' : '刷新实时状态';
       if (floors.length === 0) {
         refreshBtn.disabled = true;
@@ -906,7 +909,7 @@ export function mountSituationPanel(root, hooks = {}) {
       } else if (!cred.ready) {
         refreshBtn.disabled = true;
         refreshBtn.title = `缺少辅助模型凭证（${cred.label}）`;
-      } else if (generating) {
+      } else if (hostGenerating) {
         refreshBtn.disabled = true;
         refreshBtn.title = '请等待角色完成回复';
       } else {
@@ -925,7 +928,7 @@ export function mountSituationPanel(root, hooks = {}) {
           extractBtn.disabled = true;
           extractBtn.textContent = isHub ? '提炼前尘' : '提炼未整理楼层';
           extractBtn.title = `缺少辅助模型凭证（${cred.label}）`;
-        } else if (generating) {
+        } else if (hostGenerating) {
           extractBtn.disabled = true;
           extractBtn.textContent = isHub ? '提炼前尘' : '提炼未整理楼层';
           extractBtn.title = '请等待角色完成回复';
@@ -950,7 +953,7 @@ export function mountSituationPanel(root, hooks = {}) {
   }
 
   dock.addEventListener('click', () => {
-    generating = false;
+    // 打开「本局档案」时严格继承当前宿主生成中状态，绝不重置 generating（R08）
     syncSession();
     if (!id || dialog.open) return;
     dialog.showModal();
@@ -985,11 +988,27 @@ export function mountSituationPanel(root, hooks = {}) {
     }
   });
 
+  /**
+   * 刷新实时状态与提炼前尘共用的「主模型未生成中且最新回复已完成」前置守卫（R08）
+   * @param {any} liveCtx
+   * @param {any[]} floors
+   * @returns {string}
+   */
+  function getCompletedReplyGuardReason(liveCtx, floors) {
+    if (generating || Boolean(liveCtx?.is_generating || liveCtx?.isGenerating)) {
+      return '请等待角色完成回复';
+    }
+    if (!Array.isArray(floors) || floors.length === 0) {
+      return '暂无已完成回复';
+    }
+    return '';
+  }
+
   refreshBtn.addEventListener('click', () => {
     void run(async (space, ctx, signal) => {
       const floors = getVisibleChatFloors(ctx);
-      if (generating) return '请等待角色完成回复';
-      if (floors.length === 0) return '暂无已完成回复';
+      const guardReason = getCompletedReplyGuardReason(ctx, floors);
+      if (guardReason) return guardReason;
       const cred = hasValidAuxiliaryCredentials(getConfig(() => ctx), ctx);
       if (!cred.ready) return `缺少辅助模型凭证（${cred.label}）`;
       const disabledEntityIds = new Set(
@@ -1015,10 +1034,12 @@ export function mountSituationPanel(root, hooks = {}) {
     const sFloor = Number(extractBtn.dataset.pendingStart || 0);
     const eFloor = Number(extractBtn.dataset.pendingEnd || 0);
     const pendingRange = sFloor > 0 && eFloor >= sFloor ? { startFloor: sFloor, endFloor: eFloor } : null;
-    void run(
-      (space, ctx, signal) => triggerManualExtract(space, ctx, signal, pendingRange),
-      'extract',
-    );
+    void run((space, ctx, signal) => {
+      const floors = getVisibleChatFloors(ctx);
+      const guardReason = getCompletedReplyGuardReason(ctx, floors);
+      if (guardReason) return Promise.resolve(guardReason);
+      return triggerManualExtract(space, ctx, signal, pendingRange);
+    }, 'extract');
   });
 
   subscribeLiveState(() => {

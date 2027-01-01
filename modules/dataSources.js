@@ -2350,7 +2350,7 @@ export async function loadCandidateEntries(config, turnMeta, options) {
       return { ok: false, reason: 'aborted' };
     }
 
-    if (memLoad) {
+    if (memLoad && (!memLoad.bindingStatus || memLoad.bindingStatus === 'bound')) {
       memorySpaceSig = memLoad.memorySpaceSig || '';
       memoryBookName = memLoad.bookName || '';
       memoryNativeBindConflict = Boolean(memLoad.nativeBindConflict);

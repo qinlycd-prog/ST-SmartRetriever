@@ -76,6 +76,7 @@ import {
   confirmCurrentMemorySpaceBinding,
   deleteManagedMemoryBook,
   deleteManagedMemoryBookEntry,
+  captureMemoryImportSessionSnapshot,
   discardPendingMemoryBatch,
   exportAllMemoryBooksJson,
   exportMemoryBookJson,
@@ -84,6 +85,7 @@ import {
   importMemoryBooksFromJson,
   inspectCurrentMemorySpaceForUI,
   isDedicatedMemoryBook,
+  isImportSessionSnapshotMatching,
   listManagedMemoryBooks,
   retrySyncPendingMemoryBatch,
   setManagedMemoryBookEntryDisabled,
@@ -5638,31 +5640,155 @@ function bindMemoryBookLibraryControls() {
     });
   }
   const importInput = /** @type {HTMLInputElement | null} */ (queryPanelEl('st_sr_ml_import_input'));
+  const importTargetSel = /** @type {HTMLSelectElement | null} */ (queryPanelEl('st_sr_ml_import_target'));
+  const importConfirmBox = queryPanelEl('st_sr_ml_import_confirm');
+  const importConfirmText = queryPanelEl('st_sr_ml_import_confirm_text');
+  const importConfirmBtn = queryPanelEl('st_sr_ml_import_confirm_btn');
+  const importCancelBtn = queryPanelEl('st_sr_ml_import_cancel_btn');
+
+  /** @type {{ parsedPayloads: any[]; target: 'original' | 'current'; lockedSession: ReturnType<typeof captureMemoryImportSessionSnapshot> } | null} */
+  let pendingImportConfirm = null;
+  /** @type {ReturnType<typeof captureMemoryImportSessionSnapshot> | null} */
+  let importClickSessionSnapshot = null;
+
+  const clearPendingImportConfirm = () => {
+    pendingImportConfirm = null;
+    if (importConfirmBox) importConfirmBox.hidden = true;
+    if (importConfirmText) importConfirmText.textContent = '';
+  };
+
+  if (importTargetSel && importInput) {
+    const syncMultipleAttr = () => {
+      importInput.multiple = importTargetSel.value !== 'current';
+      clearPendingImportConfirm();
+    };
+    syncMultipleAttr();
+    importTargetSel.addEventListener('change', syncMultipleAttr);
+  }
+
+  if (importCancelBtn) {
+    importCancelBtn.addEventListener('click', () => {
+      clearPendingImportConfirm();
+      const statusEl = queryPanelEl('st_sr_ml_status');
+      if (statusEl) statusEl.textContent = '已取消覆盖导入，原存档未修改。';
+    });
+  }
+
+  if (importConfirmBtn) {
+    importConfirmBtn.addEventListener('click', async () => {
+      const statusEl = queryPanelEl('st_sr_ml_status');
+      const pending = pendingImportConfirm;
+      clearPendingImportConfirm();
+      if (!pending) return;
+      const liveCtx = getHostContext();
+      if (!isImportSessionSnapshotMatching(pending.lockedSession, liveCtx)) {
+        if (statusEl) {
+          statusEl.textContent = '导入已中止：确认覆盖前检测到已切换角色或会话，原存档未被修改。';
+        }
+        return;
+      }
+      const res = await importMemoryBooksFromJson(pending.parsedPayloads, {
+        target: pending.target,
+        ctx: liveCtx,
+        expectedSession: pending.lockedSession,
+        confirmOverwrite: true,
+      });
+      if (statusEl) {
+        statusEl.textContent = res.ok
+          ? `已确认覆盖并导入恢复 ${res.count || 0} 本记忆书（覆盖前已自动留存本地备份）。`
+          : res.userMessage || res.reason || '覆盖导入失败。';
+      }
+      await renderMemoryBooksUI();
+    });
+  }
+
   if (importInput) {
+    importInput.addEventListener('click', () => {
+      importClickSessionSnapshot = captureMemoryImportSessionSnapshot(getHostContext());
+    });
     importInput.addEventListener('change', async () => {
       const statusEl = queryPanelEl('st_sr_ml_status');
-      const targetSel = /** @type {HTMLSelectElement | null} */ (queryPanelEl('st_sr_ml_import_target'));
-      const target = targetSel?.value === 'current' ? 'current' : 'original';
+      const target = importTargetSel?.value === 'current' ? 'current' : 'original';
+      const lockedSession = captureMemoryImportSessionSnapshot(getHostContext());
+      const clickSnapshot = importClickSessionSnapshot;
+      importClickSessionSnapshot = null;
+      clearPendingImportConfirm();
+
       const files = importInput.files ? Array.from(importInput.files) : [];
       if (files.length === 0) return;
-      let importedCount = 0;
-      const errors = [];
+
+      if (clickSnapshot && !isImportSessionSnapshotMatching(clickSnapshot, getHostContext())) {
+        importInput.value = '';
+        if (statusEl) {
+          statusEl.textContent = '导入已中止：选择备份文件期间检测到已切换角色或会话，原存档未被修改。';
+        }
+        return;
+      }
+
+      if (target === 'current' && files.length > 1) {
+        importInput.value = '';
+        if (statusEl) {
+          statusEl.textContent = '恢复为当前会话时整个批次仅支持选择 1 个备份文件。';
+        }
+        return;
+      }
+
+      /** @type {any[]} */
+      const parsedPayloads = [];
       for (const file of files) {
         try {
           const raw = await file.text();
-          const res = await importMemoryBooksFromJson(raw, { target, ctx: getHostContext() });
-          if (res.ok) importedCount += res.count || 0;
-          else errors.push(res.userMessage || res.reason || '导入失败');
+          // 每次异步读完文件后立即核对会话是否已切换
+          if (!isImportSessionSnapshotMatching(lockedSession, getHostContext())) {
+            importInput.value = '';
+            if (statusEl) {
+              statusEl.textContent = '导入已中止：读取备份期间检测到已切换角色或会话，原存档未被修改。';
+            }
+            return;
+          }
+          parsedPayloads.push(JSON.parse(raw));
         } catch {
-          errors.push('读取备份文件失败');
+          importInput.value = '';
+          if (statusEl) {
+            statusEl.textContent = '导入失败：备份文件读取失败或不是合法 JSON。';
+          }
+          return;
         }
       }
+
       importInput.value = '';
+      const liveCtx = getHostContext();
+      if (!isImportSessionSnapshotMatching(lockedSession, liveCtx)) {
+        if (statusEl) {
+          statusEl.textContent = '导入已中止：读取备份期间检测到已切换角色或会话，原存档未被修改。';
+        }
+        return;
+      }
+
+      const res = await importMemoryBooksFromJson(parsedPayloads, {
+        target,
+        ctx: liveCtx,
+        expectedSession: lockedSession,
+        confirmOverwrite: false,
+      });
+
+      if (res.requiresConfirm && Array.isArray(res.conflicts) && res.conflicts.length > 0) {
+        pendingImportConfirm = { parsedPayloads, target, lockedSession };
+        if (importConfirmText) {
+          const summary = res.conflicts
+            .map((c) => `「${c.bookName}」（原 ${c.existingCardCount} 卡 → 导入 ${c.incomingCardCount} 卡）`)
+            .join('、');
+          importConfirmText.textContent = `检测到已有记忆书冲突：${summary}。确认覆盖前将自动保留覆盖前本地备份。`;
+        }
+        if (importConfirmBox) importConfirmBox.hidden = false;
+        if (statusEl) statusEl.textContent = res.userMessage || '目标记忆书已存在，请在下方确认是否覆盖。';
+        return;
+      }
+
       if (statusEl) {
-        statusEl.textContent =
-          importedCount > 0
-            ? `已导入恢复 ${importedCount} 本记忆书${errors.length > 0 ? `；另有 ${errors.length} 个失败` : ''}。`
-            : errors[0] || '导入失败：未识别记忆书备份。';
+        statusEl.textContent = res.ok
+          ? `已导入恢复 ${res.count || 0} 本记忆书。`
+          : res.userMessage || res.reason || '导入失败：未识别记忆书备份。';
       }
       await renderMemoryBooksUI();
     });

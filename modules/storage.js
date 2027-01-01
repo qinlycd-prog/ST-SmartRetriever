@@ -664,7 +664,9 @@ export async function listMemoryBookRecords() {
       db.close();
     }
   }
-  return list.sort((a, b) => String(b?.updatedAt || '').localeCompare(String(a?.updatedAt || '')));
+  return list
+    .filter((rec) => rec && !rec._isMetaRecord)
+    .sort((a, b) => String(b?.updatedAt || '').localeCompare(String(a?.updatedAt || '')));
 }
 
 /**
