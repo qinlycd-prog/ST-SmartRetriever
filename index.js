@@ -81,10 +81,12 @@ import {
   captureMemoryImportSessionSnapshot,
   discardPendingMemoryBatch,
   exportAllMemoryBooksJson,
+  exportCurrentSessionArchiveBundle,
   exportMemoryBookJson,
   extractManualSummaryProposal,
   formatConfirmedRangesLabel,
   getActiveMemorySpaceId,
+  importCurrentSessionArchiveBundle,
   importMemoryBooksFromJson,
   inspectCurrentMemorySpaceForUI,
   isDedicatedMemoryBook,
@@ -98,6 +100,7 @@ import {
   setMemoryEntryUserDisabled,
   subscribeMemoryState,
   updateManagedMemoryBookEntry,
+  validateSessionArchiveBundleJson,
 } from './modules/memoryManager.js';
 import {
   DEFAULT_LIVE_STATE_SYSTEM_PROMPT_TEMPLATE,
@@ -137,6 +140,7 @@ import {
   bindFlowLifecycleHandlers,
   clearAllInlineCardSnapshots,
   clearMemoryDebugPreview,
+  clearSanitizedTimelineLogs,
   dismissLiveStatusToast,
   emitLiveStatusToast,
   executeGenerateInterceptor,
@@ -201,14 +205,20 @@ const WORKSPACE_PANEL_IDS = Object.freeze([
   'memory',
   'memory_books',
   'retrieval',
-  'api_debug',
+  'api_config',
+  'prompts',
+  'logs',
 ]);
 const WORKSPACE_SIDEBAR_PREF_KEY = 'st_sr_ws_sidebar_collapsed';
 let workspaceOpen = false;
-/** @type {'overview' | 'lorebook' | 'documents' | 'memory' | 'memory_books' | 'retrieval' | 'api_debug'} */
+/** @type {'overview' | 'lorebook' | 'documents' | 'memory' | 'memory_books' | 'retrieval' | 'api_config' | 'prompts' | 'logs'} */
 let activeWorkspacePanel = 'overview';
 /** @type {'extract' | 'cards' | 'livestate'} */
 let activeMemorySubTab = 'extract';
+/** @type {'inspector' | 'preview' | 'errors'} */
+let activeLogsSubTab = 'inspector';
+/** @type {'all' | 'errors'} */
+let activeLogsFilter = 'all';
 let desktopSidebarCollapsed = false;
 let mobileSidebarOpen = false;
 /** @type {{ htmlOverflow: string; bodyOverflow: string } | null} */
@@ -2790,7 +2800,6 @@ function syncFormFromConfig() {
   setVal('st_sr_main_inject_budget', cfg.retrieval?.mainInjectBudget ?? 3000);
   setVal('st_sr_inject_depth', cfg.retrieval?.injectDepth ?? 1);
   setVal('st_sr_inject_role', cfg.retrieval?.injectRole || 'system');
-  setVal('st_sr_system_prompt', resolveEffectiveSystemPrompt(cfg));
 
   setCheck('st_sr_memory_enabled', Boolean(cfg.memoryConfig?.enabled));
   setVal('st_sr_mem_recent_window', cfg.memoryConfig?.recentWindowFloors ?? 10);
@@ -3002,68 +3011,133 @@ function renderSanitizedDebugPanel(state) {
   const enableSummaryConfig = Boolean(getConfig(getHostContext).retrieval?.enableSummary);
   setText('st_sr_dbg_summary', formatSummaryPreviewText(state, enableSummaryConfig));
 
+  const allLogs = Array.isArray(state.recentLogs) ? state.recentLogs : [];
+  const resolveLogLevel = (/** @type {any} */ item) => {
+    if (item?.level === 'ERROR' || item?.level === 'WARN' || item?.level === 'INFO') {
+      return item.level;
+    }
+    if (item?.status === 'error' || item?.status === 'timeout' || (typeof item?.httpStatus === 'number' && item.httpStatus >= 400)) {
+      return 'ERROR';
+    }
+    if (item?.status === 'aux_over_budget' || item?.status === 'warn') return 'WARN';
+    return 'INFO';
+  };
+  const errorLogsCount = allLogs.filter((item) => resolveLogLevel(item) === 'ERROR').length;
+
+  const navLogBadge = queryPanelEl('st_sr_ws_badge_logs');
+  if (navLogBadge) {
+    navLogBadge.textContent = errorLogsCount > 99 ? '99+' : String(errorLogsCount);
+    navLogBadge.hidden = errorLogsCount === 0;
+  }
+  const tabErrPill = queryPanelEl('st_sr_logs_error_count_pill');
+  if (tabErrPill) {
+    tabErrPill.textContent = errorLogsCount > 99 ? '99+' : String(errorLogsCount);
+    tabErrPill.hidden = errorLogsCount === 0;
+  }
+
+  const visibleLogs =
+    activeLogsFilter === 'errors'
+      ? allLogs.filter((item) => resolveLogLevel(item) === 'ERROR')
+      : allLogs;
+
   const logsList = queryPanelEl('st_sr_dbg_logs');
   if (logsList) {
     logsList.replaceChildren();
-    if (!state.recentLogs || state.recentLogs.length === 0) {
+    if (visibleLogs.length === 0) {
       const emptyLi = document.createElement('li');
-      emptyLi.textContent = '（尚无拦截记录）';
-      emptyLi.style.opacity = '0.7';
+      emptyLi.className = 'st-sr-log-empty';
+      emptyLi.textContent =
+        activeLogsFilter === 'errors'
+          ? '（当前无未清空报错记录）'
+          : '（尚无脱敏时序日志）';
       logsList.appendChild(emptyLi);
     } else {
-      for (const item of state.recentLogs) {
+      for (const item of visibleLogs) {
+        const level = resolveLogLevel(item);
         const li = document.createElement('li');
-        const provPart = item.provider || item.model ? ` [${item.provider || '-'}/${item.model || '-'}]` : '';
-        const modePart = item.inputMode || item.injectionMode ? ` [${item.inputMode || 'index'}/${item.injectionMode || 'cache_first'}]` : '';
-        const codePart = item.httpStatus ? ` [HTTP ${item.httpStatus}]` : '';
-        const finishPart = item.finishReason ? ` [finish:${item.finishReason}]` : '';
-        const attemptPart = item.attemptInfo ? ` [${item.attemptInfo}]` : '';
-        const filterPart =
-          item.skippedRestrictedCount && item.skippedRestrictedCount > 0
-            ? ` [条件过滤:${item.skippedRestrictedCount}]`
-            : '';
-        const dedupPart =
-          item.duplicateMergedCount && item.duplicateMergedCount > 0
-            ? ` [去重:${item.duplicateMergedCount}]`
-            : '';
-        const budgetSkipPart =
-          item.budgetSkippedCount && item.budgetSkippedCount > 0
-            ? ` [超预算:${item.budgetSkippedCount}]`
-            : '';
-        const constTokSuffix =
-          typeof item.constantTokens === 'number' && item.constantTokens > 0
-            ? `·~${item.constantTokens}t`
-            : '';
-        const constPart =
-          item.constantIncludedCount && item.constantIncludedCount > 0
-            ? item.reason === 'constant_passthrough_only'
-              ? ` [蓝灯直通:${item.constantIncludedCount}${constTokSuffix}·0辅助请求]`
-              : ` [蓝灯直通:${item.constantIncludedCount}${constTokSuffix}]`
-            : '';
-        const memTokSuffix =
-          typeof item.memoryTokens === 'number' && item.memoryTokens > 0
-            ? `·~${item.memoryTokens}t`
-            : '';
-        const memPart =
-          item.memoryIncludedCount && item.memoryIncludedCount > 0
-            ? ` [前尘:${item.memoryIncludedCount}${memTokSuffix}]`
-            : '';
-        const degradePart =
-          item.auxDegradedDroppedMemory && item.auxDegradedDroppedMemory > 0
-            ? ` [前尘降级:-${item.auxDegradedDroppedMemory}]`
-            : '';
-        const yieldPart =
-          item.yieldedDualBoundCount && item.yieldedDualBoundCount > 0
-            ? ` [双绑避让:${item.yieldedDualBoundCount}]`
-            : '';
-        const summaryTag = formatSummaryLogTag(item.summaryStatus);
-        const errorTag = item.errorShortLabel ? ` [错误:${item.errorShortLabel}]` : '';
-        li.textContent = `[${item.timestamp}] #${item.seq} | ${item.status} | ${item.reason}${modePart}${provPart}${codePart}${finishPart}${attemptPart}${filterPart}${dedupPart}${budgetSkipPart}${constPart}${memPart}${degradePart}${yieldPart}${summaryTag}${errorTag} | ${item.elapsedMs ?? item.latencyMs}ms`;
+        li.className = `st-sr-log-item is-${level.toLowerCase()}`;
+        li.dataset.logLevel = level;
+
+        const metaRow = document.createElement('div');
+        metaRow.className = 'st-sr-log-item-head';
+
+        const levelBadge = document.createElement('span');
+        levelBadge.className = `st-sr-log-level-badge is-${level.toLowerCase()}`;
+        levelBadge.textContent = level;
+
+        const timeSpan = document.createElement('span');
+        timeSpan.className = 'st-sr-log-time';
+        timeSpan.textContent = `${item.timestamp || '--:--:--'} · #${item.seq ?? 0} · ${item.elapsedMs ?? item.latencyMs ?? 0}ms`;
+
+        metaRow.appendChild(levelBadge);
+        metaRow.appendChild(timeSpan);
+
+        const bodyRow = document.createElement('div');
+        bodyRow.className = 'st-sr-log-item-body';
+        bodyRow.textContent = formatSanitizedTimelineLogText(item);
+
+        li.appendChild(metaRow);
+        li.appendChild(bodyRow);
         logsList.appendChild(li);
       }
     }
   }
   syncWorkspaceSummaryAndBadges(state);
+}
+
+/**
+ * 格式化单条脱敏时序日志为可读文本（供日志列表展示与「复制日志」复用，0 密钥 / 0 聊天正文）
+ * @param {any} item
+ * @returns {string}
+ */
+function formatSanitizedTimelineLogText(item) {
+  const provPart = item.provider || item.model ? ` [${item.provider || '-'}/${item.model || '-'}]` : '';
+  const modePart = item.inputMode || item.injectionMode ? ` [${item.inputMode || 'index'}/${item.injectionMode || 'cache_first'}]` : '';
+  const codePart = item.httpStatus ? ` [HTTP ${item.httpStatus}]` : '';
+  const finishPart = item.finishReason ? ` [finish:${item.finishReason}]` : '';
+  const attemptPart = item.attemptInfo ? ` [${item.attemptInfo}]` : '';
+  const filterPart =
+    item.skippedRestrictedCount && item.skippedRestrictedCount > 0
+      ? ` [条件过滤:${item.skippedRestrictedCount}]`
+      : '';
+  const dedupPart =
+    item.duplicateMergedCount && item.duplicateMergedCount > 0
+      ? ` [去重:${item.duplicateMergedCount}]`
+      : '';
+  const budgetSkipPart =
+    item.budgetSkippedCount && item.budgetSkippedCount > 0
+      ? ` [超预算:${item.budgetSkippedCount}]`
+      : '';
+  const constTokSuffix =
+    typeof item.constantTokens === 'number' && item.constantTokens > 0
+      ? `·~${item.constantTokens}t`
+      : '';
+  const constPart =
+    item.constantIncludedCount && item.constantIncludedCount > 0
+      ? item.reason === 'constant_passthrough_only'
+        ? ` [蓝灯直通:${item.constantIncludedCount}${constTokSuffix}·0辅助请求]`
+        : ` [蓝灯直通:${item.constantIncludedCount}${constTokSuffix}]`
+      : '';
+  const memTokSuffix =
+    typeof item.memoryTokens === 'number' && item.memoryTokens > 0
+      ? `·~${item.memoryTokens}t`
+      : '';
+  const memPart =
+    item.memoryIncludedCount && item.memoryIncludedCount > 0
+      ? ` [前尘:${item.memoryIncludedCount}${memTokSuffix}]`
+      : '';
+  const degradePart =
+    item.auxDegradedDroppedMemory && item.auxDegradedDroppedMemory > 0
+      ? ` [前尘降级:-${item.auxDegradedDroppedMemory}]`
+      : '';
+  const yieldPart =
+    item.yieldedDualBoundCount && item.yieldedDualBoundCount > 0
+      ? ` [双绑避让:${item.yieldedDualBoundCount}]`
+      : '';
+  const summaryTag = formatSummaryLogTag(item.summaryStatus);
+  const detailText = item.detail || item.errorShortLabel || '';
+  const errorTag = detailText ? ` [详情:${detailText}]` : '';
+  return `${item.status} | ${item.reason}${modePart}${provPart}${codePart}${finishPart}${attemptPart}${filterPart}${dedupPart}${budgetSkipPart}${constPart}${memPart}${degradePart}${yieldPart}${summaryTag}${errorTag}`;
 }
 
 /**
@@ -4258,27 +4332,217 @@ function bindPanelControls() {
     { reason: 'change_inject_role' },
   );
 
-  bindValue('st_sr_system_prompt', (d, _ch, v) => {
-    d.retrieval.systemPrompt = v;
-  });
-
-  const resetPromptBtn = queryPanelEl('st_sr_reset_prompt_btn');
-  if (resetPromptBtn) {
-    resetPromptBtn.addEventListener('click', () => {
-      mutateConfig(getHostContext, (d) => {
-        d.retrieval.systemPrompt = getDefaultSystemPromptForSummaryMode(
-          Boolean(d.retrieval?.enableSummary),
-        );
-      });
-      syncFormFromConfig();
+  const retGotoPromptsBtn = queryPanelEl('st_sr_ret_goto_prompts_btn');
+  if (retGotoPromptsBtn) {
+    retGotoPromptsBtn.addEventListener('click', () => {
+      openWorkspace('prompts', { promptSuite: 'retrieval' });
     });
   }
 
-  // 5. 调试预览与离线 Mock
+  // 5. 日志中心（透视镜 / 脱敏预览 / 报错日志）与离线 Mock
   const clearDbgBtn = queryPanelEl('st_sr_dbg_clear_btn');
   if (clearDbgBtn) {
     clearDbgBtn.addEventListener('click', () => {
-      clearMemoryDebugPreview({ resetLogs: true });
+      clearMemoryDebugPreview({ resetLogs: false });
+    });
+  }
+
+  const logsTabsEl = queryPanelEl('st_sr_logs_tabs');
+  if (logsTabsEl) {
+    logsTabsEl.addEventListener('click', (ev) => {
+      const btn = /** @type {HTMLElement | null} */ (ev.target)?.closest?.('.st-sr-logs-tab');
+      if (!btn) return;
+      const tab = btn.getAttribute('data-logs-tab');
+      if (tab === 'inspector' || tab === 'preview' || tab === 'errors') {
+        setLogsSubTab(tab);
+      }
+    });
+  }
+
+  const logsFilterBar = queryPanelEl('st_sr_logs_filter_bar');
+  if (logsFilterBar) {
+    logsFilterBar.addEventListener('click', (ev) => {
+      const btn = /** @type {HTMLElement | null} */ (ev.target)?.closest?.('[data-logs-filter]');
+      if (!btn) return;
+      const nextFilter = btn.getAttribute('data-logs-filter') === 'errors' ? 'errors' : 'all';
+      activeLogsFilter = nextFilter;
+      for (const fBtn of logsFilterBar.querySelectorAll('[data-logs-filter]')) {
+        fBtn.classList.toggle('is-active', fBtn.getAttribute('data-logs-filter') === activeLogsFilter);
+      }
+      renderSanitizedDebugPanel(getDebugStateSnapshot());
+    });
+  }
+
+  const logsCopyBtn = queryPanelEl('st_sr_logs_copy_btn');
+  if (logsCopyBtn) {
+    logsCopyBtn.addEventListener('click', async () => {
+      const fbEl = queryPanelEl('st_sr_logs_feedback');
+      const snap = getDebugStateSnapshot();
+      const allLogs = Array.isArray(snap.recentLogs) ? snap.recentLogs : [];
+      const list =
+        activeLogsFilter === 'errors'
+          ? allLogs.filter(
+              (item) =>
+                item.level === 'ERROR' ||
+                item.status === 'error' ||
+                item.status === 'timeout' ||
+                (typeof item.httpStatus === 'number' && item.httpStatus >= 400),
+            )
+          : allLogs;
+      if (list.length === 0) {
+        if (fbEl) fbEl.textContent = '当前筛选条件下没有可复制的日志。';
+        return;
+      }
+      const text = list
+        .map(
+          (item) =>
+            `[${item.timestamp || '--:--:--'}] [${item.level || 'INFO'}] #${item.seq ?? 0} ${formatSanitizedTimelineLogText(item)} (${item.elapsedMs ?? item.latencyMs ?? 0}ms)`,
+        )
+        .join('\n');
+      const ok = await copyTextWithFallback(text);
+      if (fbEl) {
+        fbEl.textContent = ok
+          ? `已复制 ${list.length} 条脱敏日志到剪贴板（0 密钥 / 0 聊天正文）。`
+          : '当前环境剪贴板受限，请手动选择日志文本复制。';
+      }
+    });
+  }
+
+  const logsClearBtn = queryPanelEl('st_sr_logs_clear_btn');
+  if (logsClearBtn) {
+    logsClearBtn.addEventListener('click', () => {
+      clearSanitizedTimelineLogs();
+      const fbEl = queryPanelEl('st_sr_logs_feedback');
+      if (fbEl) fbEl.textContent = '已清空全部脱敏时序与报错日志。';
+    });
+  }
+
+  // 5B. R5 #4：本会话档案一键备份 / 还原（memoryBook + liveState/AR，0 API Key，串行队列原子写入）
+  const memArchBackupBtn = queryPanelEl('st_sr_mem_archive_backup_btn');
+  const memArchRestoreBtn = queryPanelEl('st_sr_mem_archive_restore_btn');
+  const memArchFeedback = queryPanelEl('st_sr_mem_archive_feedback');
+  const memArchRestoreBox = queryPanelEl('st_sr_mem_archive_restore_box');
+  const memArchRestoreFile = /** @type {HTMLInputElement | null} */ (
+    queryPanelEl('st_sr_mem_archive_restore_file')
+  );
+  const memArchRestoreTa = /** @type {HTMLTextAreaElement | null} */ (
+    queryPanelEl('st_sr_mem_archive_restore_textarea')
+  );
+  const memArchRestorePreview = queryPanelEl('st_sr_mem_archive_restore_preview');
+  const memArchRestoreCheckBtn = queryPanelEl('st_sr_mem_archive_restore_check_btn');
+  const memArchRestoreConfirmBtn = queryPanelEl('st_sr_mem_archive_restore_confirm_btn');
+  const memArchRestoreCancelBtn = queryPanelEl('st_sr_mem_archive_restore_cancel_btn');
+  let pendingSessionArchiveJson = '';
+
+  const resetSessionArchiveRestoreState = () => {
+    pendingSessionArchiveJson = '';
+    if (memArchRestorePreview) {
+      memArchRestorePreview.textContent = '';
+      memArchRestorePreview.hidden = true;
+    }
+    if (memArchRestoreConfirmBtn) memArchRestoreConfirmBtn.hidden = true;
+  };
+
+  if (memArchBackupBtn) {
+    memArchBackupBtn.addEventListener('click', async () => {
+      if (memArchFeedback) memArchFeedback.textContent = '正在打包本局档案...';
+      const res = await exportCurrentSessionArchiveBundle(getHostContext());
+      if (!res.ok || !res.jsonText) {
+        if (memArchFeedback) memArchFeedback.textContent = res.userMessage || '导出本局档案失败。';
+        return;
+      }
+      const mode = await downloadMemoryBooksJsonFile(
+        res.jsonText,
+        res.filename || 'ST-SmartRetriever-archive.json',
+      );
+      if (memArchFeedback) {
+        memArchFeedback.textContent =
+          mode === 'clipboard'
+            ? `当前环境下载受限，已将本局档案 JSON 复制到剪贴板（${res.stats?.summaryCount ?? 0} 条纪要 · ${res.stats?.entityCount ?? 0} 张实体卡 · ${res.stats?.arCount ?? 0} 条 AR，0 密钥）。`
+            : mode === 'failed'
+              ? '当前环境下载与剪贴板均受限，请在桌面端或允许存储权限后重试。'
+              : res.userMessage;
+      }
+    });
+  }
+
+  if (memArchRestoreBtn && memArchRestoreBox) {
+    memArchRestoreBtn.addEventListener('click', () => {
+      const nextHidden = !memArchRestoreBox.hidden;
+      memArchRestoreBox.hidden = nextHidden;
+      resetSessionArchiveRestoreState();
+      if (!nextHidden && memArchRestoreTa) {
+        memArchRestoreTa.value = '';
+      }
+    });
+  }
+
+  const runSessionArchivePreviewCheck = (/** @type {string} */ rawText) => {
+    const trimmed = String(rawText || '').trim();
+    resetSessionArchiveRestoreState();
+    if (!trimmed) {
+      if (memArchFeedback) memArchFeedback.textContent = '请先选择 .json 文件或粘贴本局档案 JSON。';
+      return;
+    }
+    const checked = validateSessionArchiveBundleJson(trimmed);
+    if (!checked.ok || !checked.parsed) {
+      if (memArchFeedback) memArchFeedback.textContent = checked.userMessage;
+      return;
+    }
+    pendingSessionArchiveJson = trimmed;
+    if (memArchRestorePreview) {
+      memArchRestorePreview.textContent = `校验通过（schemaVersion v${checked.parsed.schemaVersion} · 来源「${checked.parsed.sourceBookName}」）：含 ${checked.parsed.summaryCount} 条纪要、${checked.parsed.entityCount} 张实体卡、${checked.parsed.arCount} 条 AR 存档。点击「确认覆盖还原」将原子覆盖当前会话独立 IndexedDB 档案。`;
+      memArchRestorePreview.hidden = false;
+    }
+    if (memArchRestoreConfirmBtn) memArchRestoreConfirmBtn.hidden = false;
+    if (memArchFeedback) memArchFeedback.textContent = '请确认上方还原摘要后点击「确认覆盖还原」。';
+  };
+
+  if (memArchRestoreFile) {
+    memArchRestoreFile.addEventListener('change', async () => {
+      const file = memArchRestoreFile.files?.[0];
+      if (!file) return;
+      try {
+        const text = await file.text();
+        if (memArchRestoreTa) memArchRestoreTa.value = text;
+        runSessionArchivePreviewCheck(text);
+      } catch {
+        if (memArchFeedback) memArchFeedback.textContent = '读取档案文件失败，请尝试直接粘贴 JSON 文本。';
+      } finally {
+        memArchRestoreFile.value = '';
+      }
+    });
+  }
+
+  if (memArchRestoreCheckBtn) {
+    memArchRestoreCheckBtn.addEventListener('click', () => {
+      runSessionArchivePreviewCheck(memArchRestoreTa?.value || '');
+    });
+  }
+
+  if (memArchRestoreConfirmBtn) {
+    memArchRestoreConfirmBtn.addEventListener('click', async () => {
+      const raw = pendingSessionArchiveJson || memArchRestoreTa?.value || '';
+      if (!raw.trim()) return;
+      if (memArchFeedback) memArchFeedback.textContent = '正在通过串行队列原子还原当前会话档案...';
+      const res = await importCurrentSessionArchiveBundle(getHostContext, raw);
+      if (memArchFeedback) memArchFeedback.textContent = res.userMessage;
+      if (res.ok) {
+        resetSessionArchiveRestoreState();
+        if (memArchRestoreTa) memArchRestoreTa.value = '';
+        if (memArchRestoreBox) memArchRestoreBox.hidden = true;
+        await renderMemoryManagementUI();
+        void renderMemoryBooksUI();
+        syncWorkspaceSummaryAndBadges();
+      }
+    });
+  }
+
+  if (memArchRestoreCancelBtn) {
+    memArchRestoreCancelBtn.addEventListener('click', () => {
+      resetSessionArchiveRestoreState();
+      if (memArchRestoreTa) memArchRestoreTa.value = '';
+      if (memArchRestoreBox) memArchRestoreBox.hidden = true;
     });
   }
 
@@ -6100,9 +6364,11 @@ function applySidebarLayoutState() {
 
 /**
  * 切换全屏工作台右侧活动模块（仅显示当前模块、右侧滚动归零、手机端自动收起浮层侧栏）
- * @param {'overview' | 'lorebook' | 'documents' | 'memory' | 'retrieval' | 'api_debug'} panelId
+ * 兼容旧导航键值 'api_debug' -> 'api_config'（R1 / R4）
+ * @param {string} rawPanelId
  */
-function setWorkspacePanel(panelId) {
+function setWorkspacePanel(rawPanelId) {
+  const panelId = /** @type {any} */ (rawPanelId === 'api_debug' ? 'api_config' : rawPanelId);
   if (!WORKSPACE_PANEL_IDS.includes(panelId)) return;
   activeWorkspacePanel = panelId;
   if (mountedWorkspaceRoot) {
@@ -6130,6 +6396,32 @@ function setWorkspacePanel(panelId) {
   }
   if (panelId === 'memory_books') {
     void renderMemoryBooksUI();
+  } else if (panelId === 'prompts') {
+    renderPromptWorkbenchUI();
+  } else if (panelId === 'logs') {
+    setLogsSubTab(activeLogsSubTab);
+    renderPacketInspectorUI();
+    renderSanitizedDebugPanel(getDebugStateSnapshot());
+  }
+}
+
+/**
+ * 切换「日志」模块内的二级子标签（发包透视镜 | 脱敏预览 | 报错日志，v2.1.0 R2）
+ * @param {'inspector' | 'preview' | 'errors'} tabId
+ */
+function setLogsSubTab(tabId) {
+  activeLogsSubTab = tabId === 'preview' ? 'preview' : tabId === 'errors' ? 'errors' : 'inspector';
+  const tabs = queryPanelAll('.st-sr-logs-tab[data-logs-tab]');
+  for (const tab of tabs) {
+    const el = /** @type {HTMLElement} */ (tab);
+    const active = el.dataset.logsTab === activeLogsSubTab;
+    el.classList.toggle('is-active', active);
+    el.setAttribute('aria-selected', active ? 'true' : 'false');
+  }
+  const subpanels = queryPanelAll('.st-sr-logs-subpanel[data-logs-panel]');
+  for (const sub of subpanels) {
+    const el = /** @type {HTMLElement} */ (sub);
+    el.hidden = el.dataset.logsPanel !== activeLogsSubTab;
   }
 }
 
@@ -6155,8 +6447,8 @@ function setMemorySubTab(tabId) {
 
 /**
  * 打开顶层全屏工作台并锁定底层页面滚动（隐藏保活，保留未落盘草稿）
- * @param {'overview' | 'lorebook' | 'documents' | 'memory' | 'retrieval' | 'api_debug'} [targetPanel]
- * @param {{ memorySubTab?: 'extract' | 'cards' | 'livestate' }} [opts]
+ * @param {string} [targetPanel]
+ * @param {{ memorySubTab?: 'extract' | 'cards' | 'livestate'; promptSuite?: 'liveState' | 'summary' | 'retrieval'; logsTab?: 'inspector' | 'preview' | 'errors' }} [opts]
  */
 function openWorkspace(targetPanel, opts = {}) {
   if (!mountedWorkspaceRoot || typeof document === 'undefined') return;
@@ -6175,6 +6467,16 @@ function openWorkspace(targetPanel, opts = {}) {
   mountedWorkspaceRoot.hidden = false;
   mountedWorkspaceRoot.dataset.open = 'true';
   applySidebarLayoutState();
+  if (
+    opts.promptSuite === 'liveState' ||
+    opts.promptSuite === 'summary' ||
+    opts.promptSuite === 'retrieval'
+  ) {
+    activePromptSuiteKey = opts.promptSuite;
+  }
+  if (opts.logsTab === 'inspector' || opts.logsTab === 'preview' || opts.logsTab === 'errors') {
+    activeLogsSubTab = opts.logsTab;
+  }
   setWorkspacePanel(targetPanel || activeWorkspacePanel || 'overview');
   if (opts.memorySubTab) {
     setMemorySubTab(opts.memorySubTab);
@@ -6209,6 +6511,7 @@ function bindWorkspaceShellControls() {
   applySidebarLayoutState();
   setWorkspacePanel(activeWorkspacePanel);
   setMemorySubTab(activeMemorySubTab);
+  setLogsSubTab(activeLogsSubTab);
 
   const openBtn = queryPanelEl('st_sr_open_workspace_btn');
   if (openBtn) {
@@ -6272,7 +6575,7 @@ function bindWorkspaceShellControls() {
   }
 
   // 总览快捷跳转按钮
-  const bindQuickNav = (/** @type {string} */ btnId, /** @type {'overview' | 'lorebook' | 'documents' | 'memory' | 'retrieval' | 'api_debug'} */ target) => {
+  const bindQuickNav = (/** @type {string} */ btnId, /** @type {string} */ target) => {
     const btn = queryPanelEl(btnId);
     if (btn) {
       btn.addEventListener('click', () => {
@@ -6281,7 +6584,7 @@ function bindWorkspaceShellControls() {
     }
   };
   bindQuickNav('st_sr_ov_goto_memory_btn', 'memory');
-  bindQuickNav('st_sr_ov_goto_api_btn', 'api_debug');
+  bindQuickNav('st_sr_ov_goto_api_btn', 'api_config');
   bindQuickNav('st_sr_ov_goto_lorebook_btn', 'lorebook');
   bindQuickNav('st_sr_ov_goto_retrieval_btn', 'retrieval');
 
@@ -7161,13 +7464,13 @@ function renderPromptWorkbenchUI(cfgOpt, opts = {}) {
   }
 
   const fbEl = queryPanelEl('st_sr_prompt_wb_feedback');
+  const varsCountEl = queryPanelEl('st_sr_prompt_wb_vars_count');
+  if (varsCountEl && meta) {
+    varsCountEl.textContent = String(meta.placeholders.length);
+  }
   const varsBar = queryPanelEl('st_sr_prompt_wb_vars_bar');
   if (varsBar && meta) {
     varsBar.replaceChildren();
-    const hint = document.createElement('div');
-    hint.className = 'st-sr-hint';
-    hint.textContent = '可用语义占位符（点击即可复制，发包前自动安全替换）：';
-    varsBar.appendChild(hint);
     const chipWrap = document.createElement('div');
     chipWrap.className = 'st-sr-prompt-wb-var-chips';
     for (const item of meta.placeholders) {
@@ -7200,12 +7503,13 @@ function renderPromptWorkbenchUI(cfgOpt, opts = {}) {
     const head = document.createElement('div');
     head.className = 'st-sr-pwb-block-head';
 
+    // 第 1 行：#N ROLE 角色标签 + 完整段落名 + 可选 契约 徽章（绝不与操作按钮挤同行）
     const leftRow = document.createElement('div');
     leftRow.className = 'st-sr-pwb-block-title-row';
 
-    const seqBadge = document.createElement('span');
-    seqBadge.className = 'st-sr-pwb-seq';
-    seqBadge.textContent = `#${idx + 1}`;
+    const seqRoleBadge = document.createElement('span');
+    seqRoleBadge.className = 'st-sr-pwb-seq st-sr-pwb-role-pill';
+    seqRoleBadge.textContent = `#${idx + 1} ${String(blk.role || 'system').toUpperCase()}`;
 
     const nameInput = document.createElement('input');
     nameInput.type = 'text';
@@ -7217,15 +7521,16 @@ function renderPromptWorkbenchUI(cfgOpt, opts = {}) {
       blk.name = nameInput.value;
     });
 
-    leftRow.appendChild(seqBadge);
+    leftRow.appendChild(seqRoleBadge);
     leftRow.appendChild(nameInput);
     if (blk.isContract) {
       const contractBadge = document.createElement('span');
       contractBadge.className = 'st-sr-badge st-sr-pwb-contract-badge';
-      contractBadge.textContent = '输出契约';
+      contractBadge.textContent = '契约';
       leftRow.appendChild(contractBadge);
     }
 
+    // 第 2 行：右对齐紧凑操作按钮条
     const ctrlRow = document.createElement('div');
     ctrlRow.className = 'st-sr-pwb-block-ctrls';
 
@@ -7241,6 +7546,7 @@ function renderPromptWorkbenchUI(cfgOpt, opts = {}) {
     }
     roleSelect.addEventListener('change', () => {
       blk.role = roleSelect.value;
+      seqRoleBadge.textContent = `#${idx + 1} ${String(blk.role || 'system').toUpperCase()}`;
     });
 
     const enableLabel = document.createElement('label');
@@ -7646,6 +7952,14 @@ async function mountSettingsPanelIfPossible() {
           openWorkspace('memory', { memorySubTab: 'extract' });
           void renderMemoryManagementUI({ preserveInputs: true, forceFillDraft: true });
         },
+        onRenderError: (_err, viewName) => {
+          appendSanitizedTimelineLogSync({
+            status: 'error',
+            level: 'ERROR',
+            reason: `archive_render_fallback (${String(viewName || 'unknown')})`,
+            detail: '档案弹窗单视图渲染异常已自动熔断隔离，不影响主对话。',
+          });
+        },
       });
     }
 
@@ -7659,6 +7973,7 @@ async function mountSettingsPanelIfPossible() {
     bindInspectorAndPromptWorkbenchControls();
     renderPromptWorkbenchUI();
     renderPacketInspectorUI();
+    renderSanitizedDebugPanel(getDebugStateSnapshot());
     await renderLorebookChecklistUI({ forceHostRefresh: false });
     await renderMemoryManagementUI();
     void renderMemoryBooksUI();

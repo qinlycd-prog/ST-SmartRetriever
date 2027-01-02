@@ -1,10 +1,22 @@
-# ST-SmartRetriever (v2.0.12)
+# ST-SmartRetriever (v2.1.0)
 
 轻量、零构建、严防串台的 **TauriTavern / SillyTavern** 智能设定检索与动态记忆前端扩展（纯原生 ES Module JS + HTML + CSS）。
 
 在主模型生成回复前，通过独立的**辅助模型接口（Auxiliary API）**（或**跟随酒馆主 API 的同源显式主通道**）对近期干净对话上下文与双层知识库（静态「卷宗」外挂世界书/独立 Markdown 文档 + 动态「前尘」插件独立托管记忆书）进行轻量目录路由或全文筛选，并按默认 `cache_first` 策略以 `IN_CHAT @ Depth 1 (scan = false)` 注入主提示词末尾，最大化保留主模型前缀缓存（Prompt Cache）并精准召回长线设定与剧情记忆。
 
 ---
+
+## v2.1.0  工作台 UI 三权分立重组与长线「防废档」架构加固（`R1`–`R5`）
+
+- **左侧导航重组与窄屏防溢出铁律（`R1`）**：原「模型与调试」更名为 **「API 配置」**，并独立拆出 **「提示词管理」** 与 **「日志」** 两个一级导航模块（收起态侧边栏图标仅显示纯数字角标/红点报错计数，绝无文字遮挡）；全工作台三段切换条（日志 / 透视镜 / 提示词套组）强制 `repeat(3, minmax(0, 1fr))` 等宽网格 0 戳框，全部状态徽章与 `#N ROLE` 角色标签单行不折断，提示词分段卡片头采用两行分层布局，语义占位符默认收纳于折叠 `<details>`（带计数徽章），`320 / 360 / 1280 × 800` 三视口 0 横向溢出。
+- **「日志」统一观测与排障中心（`R2`）**：顶部三列等宽子标签整合 **`发包透视镜`**（`主 AI 注入 / 实时 / AR / 提炼 / AM`）、**`脱敏预览`** 与 **`报错日志`**；报错日志支持 `ERROR / WARN / INFO` 级别徽章倒序呈现、红点计数同步至左侧导航图标、`全部 / 仅看报错` 筛选、`复制日志`（0 密钥/私密正文泄露）与独立 `清空`；原「开发者离线 Mock 自检」默认折叠收纳于报错日志底部。
+- **「提示词管理」单一事实源收口（`R3`）**：彻底移除「检索与预算」底部旧版 `辅助模型系统提示词` 文本框，改为轻量跳转按钮直达「提示词管理 → 动态检索」；首次加载自动将旧版非默认 `retrieval.systemPrompt` 无损迁移至 `memoryConfig.customPromptBlocks.retrieval` 并更新缓存指纹，终结多头管理。
+- **「API 配置」纯净瘦身（`R4`）**：仅保留模型来源、协议、Endpoint、密钥、Vertex SA 凭证、连接测试、故障转移、高级参数与脱敏配置导入导出，零残留调试/日志/提示词 DOM。
+- **长线「防废档」架构护栏（`R5`）**：
+  1. `storage.js` 导出冻结 `STORAGE_CONTRACT` 锁定不可变 `DB_NAME`（`ST_SmartRetriever_memory_books_v1`）、`STORE_NAME`（`memory_books`）、`chat_metadata` 指针键（`st_sr_memory_space_id`）与双盐哈希算法；
+  2. `config.js` / `memoryManager.js` / `liveStateManager.js` 全面落地显式 `schemaVersion`、幂等只增迁移（`normalizeMemoryBookRecord` / `normalizeLiveStateRecord`）、未知扩展字段透传、单调计数器防归零与空壳/损坏 AI 返回写保护；
+  3. 档案弹窗与主链路增加异常熔断隔离，单条坏记录绝不阻塞主对话或导致弹窗白屏，错误自动归入「报错日志」；
+  4. 「前尘·记忆」新增一键 **「备份本局档案 (.json)」** 与 **「还原档案 (.json)」**（含完整 `memoryBook` + `liveState/AR` + 计数器，0 API Key，支持 WebView 剪贴板/粘贴兜底与插件内二次确认，走 `memspace:<spaceId>` 串行队列原子写回）。
 
 ## v2.0.12  模块化分段提示词装配、`<thought>` 先思后填与默认提示词精修（`M1`–`M4`）
 

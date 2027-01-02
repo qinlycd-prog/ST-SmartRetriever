@@ -7,6 +7,12 @@
  * - 维护统一数据版本号与未来策略 B/C 索引失效钩子
  */
 
+/**
+ * ==================== R5 不可变存储架构契约（永不漂移 · 防废档红线） ====================
+ * 以下数据库名、对象仓库名、空间键盐值与聊天元数据挂接键为永久性持久化契约：
+ * - 任何未来功能升级严禁修改下列常量字符串，否则将导致老存档仍留存在 IndexedDB 中却无法定位。
+ * - 如需新增字段，一律遵循 Additive-Only 向前兼容迁移（带 schemaVersion 与未知字段透传）。
+ */
 const STORE_NAMESPACE = 'st-smart-retriever';
 const DOCS_TABLE = 'markdown_docs';
 const MEMORY_TABLE = 'memory_spaces';
@@ -18,6 +24,18 @@ const IDB_LEGACY_PREFIX = 'ST_SmartRetriever_';
 const MEMORY_BOOK_DB_NAME = 'ST_SmartRetriever_memory_books_v1';
 const IDB_MEMORY_BOOK_STORE_NAME = 'memory_books';
 const MEMORY_BOOK_DB_VERSION = 1;
+
+export const STORAGE_CONTRACT = Object.freeze({
+  MEMORY_BOOK_DB_NAME,
+  MEMORY_BOOK_STORE_NAME: IDB_MEMORY_BOOK_STORE_NAME,
+  MEMORY_BOOK_DB_VERSION,
+  ACCOUNT_IDB_V2_PREFIX: IDB_V2_PREFIX,
+  ACCOUNT_IDB_DOCS_STORE_NAME: IDB_STORE_NAME,
+  ACCOUNT_IDB_MEMORY_STORE_NAME: IDB_MEMORY_STORE_NAME,
+  ACCOUNT_IDB_SCHEMA_VERSION: IDB_SCHEMA_VERSION,
+  CHAT_METADATA_SPACE_ID_KEY: 'st_sr_memory_space_id',
+  SPACE_ID_HASH_SALTS: Object.freeze(['sr_mem_v2_a::', 'sr_mem_v2_b::']),
+});
 
 let dataVersion = 1;
 

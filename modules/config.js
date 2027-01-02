@@ -1511,12 +1511,139 @@ export function migrateAndNormalizeConfig(raw) {
   const rawInjectionMode = retRaw.injectionMode ?? raw.injectionMode;
   const injectionMode = rawInjectionMode === 'native_trigger' ? 'native_trigger' : 'cache_first';
   const enableSummary = typeof retRaw.enableSummary === 'boolean' ? retRaw.enableSummary : false;
-  const rawSystemPrompt = typeof retRaw.systemPrompt === 'string' ? retRaw.systemPrompt : '';
-  const systemPrompt = isBuiltinSystemPrompt(rawSystemPrompt)
-    ? getDefaultSystemPromptForSummaryMode(enableSummary)
-    : rawSystemPrompt;
+  const rawSystemPrompt = typeof retRaw.systemPrompt === 'string' ? retRaw.systemPrompt.trim() : '';
+  const hasLegacyCustomRetrievalPrompt = Boolean(rawSystemPrompt && !isBuiltinSystemPrompt(rawSystemPrompt));
+
+  const sanitizePromptBlocks = (/** @type {any} */ arr) => {
+    if (!Array.isArray(arr) || arr.length === 0) return null;
+    const out = [];
+    for (let i = 0; i < arr.length && out.length < 30; i += 1) {
+      const b = arr[i];
+      if (!b || typeof b !== 'object') return null;
+      const role = String(b.role || '').trim().toLowerCase();
+      if (role !== 'system' && role !== 'user' && role !== 'assistant') return null;
+      out.push({
+        id: String(b.id || `blk_${i + 1}`).trim().slice(0, 64) || `blk_${i + 1}`,
+        name: String(b.name || `段落 #${i + 1}`).trim().slice(0, 80) || `段落 #${i + 1}`,
+        role,
+        enabled: b.enabled !== false,
+        content: typeof b.content === 'string' ? b.content.slice(0, 24000) : '',
+        ...(b.isContract ? { isContract: true } : {}),
+      });
+    }
+    return out.length > 0 ? out : null;
+  };
+
+  const rawPromptBlocksMap =
+    memRaw.customPromptBlocks && typeof memRaw.customPromptBlocks === 'object'
+      ? memRaw.customPromptBlocks
+      : {};
+  let customRetrievalBlocks = sanitizePromptBlocks(rawPromptBlocksMap.retrieval);
+  // v2.1.0 R3：若旧版「检索与预算」含自定义 retrieval.systemPrompt 且提示词管理尚未自定义动态检索段，无损迁移为单一事实源
+  if (!customRetrievalBlocks && hasLegacyCustomRetrievalPrompt) {
+    customRetrievalBlocks = [
+      {
+        id: 'ret_legacy_system',
+        name: '自定义检索提示词（迁移）',
+        role: 'system',
+        enabled: true,
+        content: rawSystemPrompt.slice(0, 24000),
+      },
+      {
+        id: 'ret_payload',
+        name: '动态检索上下文载荷',
+        role: 'user',
+        enabled: true,
+        content: '{{cleanMessages}}',
+      },
+    ];
+  }
+  // 迁移收口后，retrieval.systemPrompt 始终保持默认占位，避免双份配置互相覆盖
+  const systemPrompt = getDefaultSystemPromptForSummaryMode(enableSummary);
+
+  /**
+   * R5 防废档护栏：透传保留升级/回滚期间的未知扩展字段（剔除原型链污染键）
+   * @param {any} source
+   * @param {Set<string>} knownKeys
+   * @returns {Record<string, any>}
+   */
+  const pickUnknownExtras = (source, knownKeys) => {
+    /** @type {Record<string, any>} */
+    const extras = {};
+    if (!source || typeof source !== 'object' || Array.isArray(source)) return extras;
+    for (const [k, v] of Object.entries(source)) {
+      if (!k || k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+      if (knownKeys.has(k)) continue;
+      extras[k] = v;
+    }
+    return extras;
+  };
+
+  const knownTopKeys = new Set([
+    'schemaVersion',
+    'enabled',
+    'reuseOnSwipe',
+    'strategy',
+    'activeProvider',
+    'channelStates',
+    'migratedLegacyProfiles',
+    'advanced',
+    'failover',
+    'api',
+    'embeddingConfig',
+    'funnelConfig',
+    'memoryConfig',
+    'dataSources',
+    'retrieval',
+    'ui',
+    'stage1Mock',
+    // 已迁移旧版顶层扁平键不再透传
+    'retrievalInputMode',
+    'indexPreviewChars',
+    'injectionMode',
+  ]);
+  const knownMemKeys = new Set([
+    'enabled',
+    'defaultScope',
+    'recentWindowFloors',
+    'memoryBudgetCap',
+    'lorebookBudgetCap',
+    'maxRecentSummaries',
+    'maxOnDemandSummaries',
+    'maxOnDemandEntities',
+    'liveStateTriggerMode',
+    'autoMemoryTriggerMode',
+    'beforeSendTimeoutMs',
+    'afterReplyDebounceMs',
+    'autoSummarizeEveryNTurns',
+    'autoSummarizeMinChars',
+    'autoMemoryBatchMaxFloors',
+    'autoMemoryBatchSize',
+    'questMaxMain',
+    'questMaxSide',
+    'archiveRecordEveryNTurns',
+    'customSanitizeRegex',
+    'customLiveStatePrompt',
+    'customSummaryPrompt',
+    'customPromptBlocks',
+    'enableFactionCards',
+    'knownSpaceBooks',
+  ]);
+  const knownRetKeys = new Set([
+    'historyFloors',
+    'maxEntries',
+    'mainInjectBudget',
+    'injectDepth',
+    'injectRole',
+    'retrievalInputMode',
+    'indexPreviewChars',
+    'injectionMode',
+    'enableSummary',
+    'systemPrompt',
+  ]);
 
   return {
+    ...pickUnknownExtras(raw, knownTopKeys),
     schemaVersion: CONFIG_SCHEMA_VERSION,
     enabled: typeof raw.enabled === 'boolean' ? raw.enabled : defaults.enabled,
     reuseOnSwipe: typeof raw.reuseOnSwipe === 'boolean' ? raw.reuseOnSwipe : defaults.reuseOnSwipe,
@@ -1565,6 +1692,7 @@ export function migrateAndNormalizeConfig(raw) {
       preFilterTopK: clampInt(funnelRaw.preFilterTopK, 5, 200, defaults.funnelConfig.preFilterTopK),
     },
     memoryConfig: {
+      ...pickUnknownExtras(memRaw, knownMemKeys),
       enabled: Boolean(memRaw.enabled),
       defaultScope: ['chat', 'character', 'global'].includes(memRaw.defaultScope)
         ? memRaw.defaultScope
@@ -1671,36 +1799,11 @@ export function migrateAndNormalizeConfig(raw) {
         typeof memRaw.customSummaryPrompt === 'string' && memRaw.customSummaryPrompt.trim()
           ? memRaw.customSummaryPrompt.slice(0, 24000)
           : '',
-      customPromptBlocks: (() => {
-        const rawMap =
-          memRaw.customPromptBlocks && typeof memRaw.customPromptBlocks === 'object'
-            ? memRaw.customPromptBlocks
-            : {};
-        const sanitizeBlocks = (/** @type {any} */ arr) => {
-          if (!Array.isArray(arr) || arr.length === 0) return null;
-          const out = [];
-          for (let i = 0; i < arr.length && out.length < 30; i += 1) {
-            const b = arr[i];
-            if (!b || typeof b !== 'object') return null;
-            const role = String(b.role || '').trim().toLowerCase();
-            if (role !== 'system' && role !== 'user' && role !== 'assistant') return null;
-            out.push({
-              id: String(b.id || `blk_${i + 1}`).trim().slice(0, 64) || `blk_${i + 1}`,
-              name: String(b.name || `段落 #${i + 1}`).trim().slice(0, 80) || `段落 #${i + 1}`,
-              role,
-              enabled: b.enabled !== false,
-              content: typeof b.content === 'string' ? b.content.slice(0, 24000) : '',
-              ...(b.isContract ? { isContract: true } : {}),
-            });
-          }
-          return out.length > 0 ? out : null;
-        };
-        return {
-          liveState: sanitizeBlocks(rawMap.liveState),
-          summary: sanitizeBlocks(rawMap.summary),
-          retrieval: sanitizeBlocks(rawMap.retrieval),
-        };
-      })(),
+      customPromptBlocks: {
+        liveState: sanitizePromptBlocks(rawPromptBlocksMap.liveState),
+        summary: sanitizePromptBlocks(rawPromptBlocksMap.summary),
+        retrieval: customRetrievalBlocks,
+      },
       enableFactionCards: Boolean(memRaw.enableFactionCards),
       knownSpaceBooks: (() => {
         /** @type {Record<string, string>} */
@@ -1728,6 +1831,7 @@ export function migrateAndNormalizeConfig(raw) {
       markdownDocsMeta: normalizedDocsMeta,
     },
     retrieval: {
+      ...pickUnknownExtras(retRaw, knownRetKeys),
       historyFloors: clampInt(retRaw.historyFloors, 0, 50, defaults.retrieval.historyFloors),
       maxEntries: clampInt(retRaw.maxEntries, 1, 30, defaults.retrieval.maxEntries),
       mainInjectBudget: clampInt(retRaw.mainInjectBudget, 100, 100000, defaults.retrieval.mainInjectBudget),
@@ -2612,6 +2716,7 @@ export function getRetrievalConfigFingerprint(cfg, runtimeRoute = {}) {
     indexPreviewChars: cfg.retrieval?.indexPreviewChars ?? 80,
     enableSummary: Boolean(cfg.retrieval?.enableSummary),
     systemPrompt: resolveEffectiveSystemPrompt(cfg),
+    customRetrievalPromptBlocks: cfg.memoryConfig?.customPromptBlocks?.retrieval || null,
     nonConstantOnly: Boolean(cfg.dataSources?.nonConstantOnly),
     lorebooks: effectiveBooks,
     passthroughBooks,

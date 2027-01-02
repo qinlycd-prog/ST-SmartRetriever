@@ -59,6 +59,7 @@ import {
   formatLiveStateForPrompt,
   loadLiveStateForSpace,
   markArchiveRecordsMergedIntoAm,
+  normalizeLiveStateRecord,
   reconcileLiveStateWithVisibleFloors,
   removeFinishedQuestsFromLiveState,
   restoreLiveStateRecordFromAnchorPayload,
@@ -875,11 +876,147 @@ async function collectActiveStaticLoreIndexForMemory(ctx, cfg) {
 }
 
 /**
- * 将记忆空间状态持久化到本机 storage.js
+ * 从纪要/任务编码中解析最大序号，供旧档迁移时单调回推 nextAmIndex / nextMqIndex / nextSqIndex（R5 防废档）
+ * @param {string} raw
+ * @param {'AM' | 'MQ' | 'SQ'} prefix
+ * @returns {number}
+ */
+function parseMemoryCodeNumber(raw, prefix) {
+  const s = String(raw || '').trim();
+  if (!s) return 0;
+  if (prefix === 'AM') {
+    const m = s.match(/AM[_.-]?(\d+)/i);
+    return m ? Number.parseInt(m[1], 10) || 0 : 0;
+  }
+  if (prefix === 'SQ') {
+    const m = s.match(/SQ[_.-]?(\d+)/i);
+    return m ? Number.parseInt(m[1], 10) || 0 : 0;
+  }
+  const romanMap = {
+    'Ⅰ': 1, 'Ⅱ': 2, 'Ⅲ': 3, 'Ⅳ': 4, 'Ⅴ': 5, 'Ⅵ': 6, 'Ⅶ': 7, 'Ⅷ': 8, 'Ⅸ': 9, 'Ⅹ': 10,
+    'Ⅺ': 11, 'Ⅻ': 12, I: 1, II: 2, III: 3, IV: 4, V: 5, VI: 6, VII: 7, VIII: 8, IX: 9, X: 10,
+    XI: 11, XII: 12,
+  };
+  const m = s.match(/MQ[_.-]?([0-9]+|[IVXⅠⅡⅢⅣⅤⅥⅦⅧⅨⅩⅪⅫ]+)/i);
+  if (!m) return 0;
+  const tok = m[1].toUpperCase();
+  if (/^\d+$/.test(tok)) return Number.parseInt(tok, 10) || 0;
+  return romanMap[m[1]] || romanMap[tok] || 0;
+}
+
+/**
+ * 幂等归一化并向前迁移记忆书记录（R5 防废档护栏）：
+ * - 只增不毁：补齐旧档（v2.0.7–v2.0.12）缺失字段与 schemaVersion，过滤坏数组项绝不抛 TypeError
+ * - 未知字段透传：保留未来版本扩展属性，不粗暴丢弃
+ * - 计数器单调不归零：从既有 AM / MQ / SQ / entries 自动推导最小安全序号
+ * @param {any} raw
+ * @param {ReturnType<typeof getMemorySpaceIdentityContext> | null} [identity]
+ * @returns {MemorySpaceState}
+ */
+export function normalizeMemoryBookRecord(raw, identity = null) {
+  const base = identity
+    ? createEmptySpaceState(identity)
+    : /** @type {MemorySpaceState} */ ({
+        schemaVersion: MEMORY_META_SCHEMA_VERSION,
+        spaceId: String(raw?.spaceId || '').trim(),
+        spaceShortCode: String(raw?.spaceShortCode || '').trim(),
+        accountScopeKey: String(raw?.accountScopeKey || '').trim(),
+        charScopeKey: String(raw?.charScopeKey || '').trim(),
+        charDisplayShort: String(raw?.charDisplayShort || '').trim(),
+        fullChatId: String(raw?.fullChatId || '').trim(),
+        branchId: String(raw?.branchId || '').trim(),
+        bookName: String(raw?.bookName || '').trim(),
+        bindingStatus: 'bound',
+        bindingConflictReason: '',
+        confirmedRanges: [],
+        lastSummarizedFloor: 0,
+        nextUid: 1,
+        nextSeq: 1,
+        entries: [],
+        entities: [],
+        pendingBatch: null,
+        updatedAt: new Date().toISOString(),
+      });
+
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return base;
+  }
+
+  const entries = Array.isArray(raw.entries)
+    ? raw.entries.filter((e) => e && typeof e === 'object' && !Array.isArray(e))
+    : [];
+  const entities = Array.isArray(raw.entities)
+    ? raw.entities.filter((e) => e && typeof e === 'object' && !Array.isArray(e))
+    : [];
+
+  let maxAm = 0;
+  let maxUid = 0;
+  for (const e of entries) {
+    maxAm = Math.max(maxAm, parseMemoryCodeNumber(e.amCode || e.title || '', 'AM'));
+    maxUid = Math.max(maxUid, Math.floor(Number(e.uid) || 0));
+  }
+  let maxMq = 0;
+  let maxSq = 0;
+  for (const ent of entities) {
+    maxUid = Math.max(maxUid, Math.floor(Number(ent.uid) || 0));
+    if (ent.kind === 'quest') {
+      const codeText = String(ent.questCode || ent.code || ent.name || ent.title || '');
+      maxMq = Math.max(maxMq, parseMemoryCodeNumber(codeText, 'MQ'));
+      maxSq = Math.max(maxSq, parseMemoryCodeNumber(codeText, 'SQ'));
+    }
+  }
+
+  const parsedSchemaVer =
+    Number.isInteger(Number(raw.schemaVersion)) && Number(raw.schemaVersion) >= 1
+      ? Number(raw.schemaVersion)
+      : MEMORY_META_SCHEMA_VERSION;
+
+  /** @type {any} */
+  const hydrated = {
+    ...base,
+    ...raw,
+    schemaVersion: parsedSchemaVer,
+    spaceId: String(raw.spaceId || base.spaceId || '').trim(),
+    confirmedRanges: mergeFloorRanges(raw.confirmedRanges || []),
+    entries,
+    entities,
+    pendingBatch: raw.pendingBatch && typeof raw.pendingBatch === 'object' && !Array.isArray(raw.pendingBatch)
+      ? raw.pendingBatch
+      : null,
+    nextUid: Math.max(1, Math.floor(Number(raw.nextUid) || 1), maxUid + 1),
+    nextSeq: Math.max(1, Math.floor(Number(raw.nextSeq) || 1), entries.length + 1),
+    nextAmIndex: Math.max(1, Math.floor(Number(raw.nextAmIndex) || 1), maxAm + 1, entries.length + 1),
+    nextMqIndex: Math.max(1, Math.floor(Number(raw.nextMqIndex) || 1), maxMq + 1),
+    nextSqIndex: Math.max(1, Math.floor(Number(raw.nextSqIndex) || 1), maxSq + 1),
+    updatedAt: String(raw.updatedAt || base.updatedAt),
+  };
+  return hydrated;
+}
+
+/**
+ * 将记忆空间状态持久化到本机 storage.js（含 R5 结构完整性与单调计数器写保护）
  * @param {MemorySpaceState} space
- * @param {{ bumpVersion?: boolean }} [opts]
+ * @param {{ bumpVersion?: boolean; allowOverwriteReset?: boolean }} [opts]
  */
 async function persistSpaceState(space, opts = {}) {
+  if (!space || typeof space !== 'object' || !String(space.spaceId || '').trim()) {
+    throw new Error('invalid_memory_space_payload');
+  }
+  if (!Array.isArray(space.entries) || !Array.isArray(space.entities)) {
+    throw new Error('corrupted_memory_space_arrays');
+  }
+  const prevCached = memorySpaceCache.get(space.spaceId);
+  const normalized = normalizeMemoryBookRecord(space);
+  if (!opts.allowOverwriteReset && prevCached && prevCached !== space) {
+    const prevAny = /** @type {any} */ (prevCached);
+    const nextAny = /** @type {any} */ (normalized);
+    nextAny.nextSeq = Math.max(Number(nextAny.nextSeq || 1), Number(prevAny.nextSeq || 1));
+    nextAny.nextUid = Math.max(Number(nextAny.nextUid || 1), Number(prevAny.nextUid || 1));
+    nextAny.nextAmIndex = Math.max(Number(nextAny.nextAmIndex || 1), Number(prevAny.nextAmIndex || 1));
+    nextAny.nextMqIndex = Math.max(Number(nextAny.nextMqIndex || 1), Number(prevAny.nextMqIndex || 1));
+    nextAny.nextSqIndex = Math.max(Number(nextAny.nextSqIndex || 1), Number(prevAny.nextSqIndex || 1));
+  }
+  Object.assign(space, normalized);
   space.updatedAt = new Date().toISOString();
   memorySpaceCache.set(space.spaceId, space);
   if (space.bookName) {
@@ -919,15 +1056,20 @@ export async function getOrLoadCurrentMemorySpace(ctx = getHostContext()) {
   }
 
   const tombstoneKey = `__meta_tombstone__:${spaceId}`;
-  let stored = await loadMemoryBookRecord(spaceId);
+  let stored = null;
+  try {
+    stored = await loadMemoryBookRecord(spaceId);
+  } catch {
+    stored = null;
+  }
   if (!stored) {
     // 若该空间已确认迁移过或被用户显式删除，则绝不再从旧版 memory_records 复活已删卡片（R06）
-    const tombstone = await loadMemoryBookRecord(tombstoneKey);
+    const tombstone = await loadMemoryBookRecord(tombstoneKey).catch(() => null);
     if (!tombstone) {
       // 一次性兼容迁移：旧版空间态仍存于通用 memory_records；迁入独立 IndexedDB 记忆书库并核验后写入迁移标记
       const legacyStored = await loadMemoryRecord(`${SPACE_RECORD_PREFIX}${spaceId}`, {
         accountHandle: identity.accountScopeKey,
-      });
+      }).catch(() => null);
       if (legacyStored && legacyStored.spaceId === spaceId) {
         stored = { ...legacyStored };
         try {
@@ -952,14 +1094,7 @@ export async function getOrLoadCurrentMemorySpace(ctx = getHostContext()) {
   }
   if (stored && stored.spaceId === spaceId) {
     /** @type {MemorySpaceState} */
-    const hydrated = {
-      ...createEmptySpaceState(identity),
-      ...stored,
-      confirmedRanges: mergeFloorRanges(stored.confirmedRanges || []),
-      entries: Array.isArray(stored.entries) ? stored.entries : [],
-      entities: Array.isArray(stored.entities) ? stored.entities : [],
-      pendingBatch: stored.pendingBatch && typeof stored.pendingBatch === 'object' ? stored.pendingBatch : null,
-    };
+    const hydrated = normalizeMemoryBookRecord(stored, identity);
     if (hasMetaMismatch) {
       hydrated.bindingStatus = 'needs_confirm';
       hydrated.bindingConflictReason =
@@ -4536,6 +4671,262 @@ export async function restorePreOverwriteBackupSnapshot(backupKey) {
         ok: false,
         reason: 'backup_restore_write_failed',
         userMessage: '恢复覆盖前副本写入 IndexedDB 核验失败。',
+      };
+    }
+  });
+}
+
+// ==================== R5 #4：本会话档案一键备份 / 还原（memoryBook + liveState/AR） ====================
+
+export const SESSION_ARCHIVE_FORMAT = 'st-smart-retriever-session-archive';
+export const SESSION_ARCHIVE_SCHEMA_VERSION = 1;
+
+const SENSITIVE_ARCHIVE_KEY_RE =
+  /^(?:api[_-]?key|private[_-]?key|access[_-]?token|refresh[_-]?token|client_secret|authorization|cookie|password|proxyPassword)$/i;
+
+/**
+ * 递归剥离任何潜在密钥/令牌字段，确保导出的本局档案 0 API Key 泄露（R5）
+ * @param {any} value
+ * @returns {any}
+ */
+function stripSensitiveKeysDeep(value) {
+  if (Array.isArray(value)) {
+    return value.map((item) => stripSensitiveKeysDeep(item));
+  }
+  if (!value || typeof value !== 'object') {
+    return value;
+  }
+  /** @type {Record<string, any>} */
+  const out = {};
+  for (const [k, v] of Object.entries(value)) {
+    if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+    if (SENSITIVE_ARCHIVE_KEY_RE.test(k)) continue;
+    if (k === '_memoryBookWriteToken') continue;
+    out[k] = stripSensitiveKeysDeep(v);
+  }
+  return out;
+}
+
+/**
+ * 导出当前会话完整档案包（包含 memoryBookRecord 全部 AM/实体卡/计数器/confirmedRanges 与 liveState 含 AR 近期存档，严禁包含任何 API Key）
+ * @param {any} [ctx]
+ * @returns {Promise<{
+ *   ok: boolean;
+ *   reason?: string;
+ *   userMessage: string;
+ *   filename?: string;
+ *   jsonText?: string;
+ *   stats?: { spaceId: string; bookName: string; summaryCount: number; entityCount: number; arCount: number };
+ * }>}
+ */
+export async function exportCurrentSessionArchiveBundle(ctx = getHostContext()) {
+  const space = await getOrLoadCurrentMemorySpace(ctx);
+  if (!space || !space.spaceId) {
+    return {
+      ok: false,
+      reason: 'no_active_space',
+      userMessage: '当前未打开可绑定的单人会话，无法导出本局档案。',
+    };
+  }
+  const normalizedBook = normalizeMemoryBookRecord(space);
+  const liveRec = await loadLiveStateForSpace(space.spaceId, ctx);
+  const normalizedLive = normalizeLiveStateRecord(liveRec, space.spaceId);
+
+  const safeBook = stripSensitiveKeysDeep(JSON.parse(JSON.stringify(normalizedBook)));
+  const safeLive = stripSensitiveKeysDeep(JSON.parse(JSON.stringify(normalizedLive)));
+
+  const bundle = {
+    format: SESSION_ARCHIVE_FORMAT,
+    schemaVersion: SESSION_ARCHIVE_SCHEMA_VERSION,
+    exportedAt: new Date().toISOString(),
+    spaceId: space.spaceId,
+    bookName: String(space.bookName || ''),
+    charDisplayShort: String(space.charDisplayShort || ''),
+    memoryBook: safeBook,
+    liveState: safeLive,
+  };
+
+  const safeSlug = String(space.charDisplayShort || space.spaceShortCode || 'session')
+    .replace(/[^\w\u4e00-\u9fa5-]+/g, '_')
+    .slice(0, 32) || 'session';
+  const datePart = new Date().toISOString().slice(0, 10);
+  const filename = `ST-SmartRetriever-archive-${safeSlug}-${datePart}.json`;
+  const summaryCount = Array.isArray(safeBook.entries) ? safeBook.entries.length : 0;
+  const entityCount = Array.isArray(safeBook.entities) ? safeBook.entities.length : 0;
+  const arCount = Array.isArray(safeLive.archiveRecords) ? safeLive.archiveRecords.length : 0;
+
+  return {
+    ok: true,
+    filename,
+    jsonText: JSON.stringify(bundle, null, 2),
+    stats: {
+      spaceId: space.spaceId,
+      bookName: String(space.bookName || ''),
+      summaryCount,
+      entityCount,
+      arCount,
+    },
+    userMessage: `已打包本局档案（${summaryCount} 条纪要 · ${entityCount} 张实体卡 · ${arCount} 条 AR 存档，0 密钥）。`,
+  };
+}
+
+/**
+ * 校验并解析本局档案备份 JSON（纯函数，供还原前预览与二次确认，R5）
+ * @param {string} rawJson
+ * @returns {{
+ *   ok: boolean;
+ *   reason?: string;
+ *   userMessage: string;
+ *   parsed?: {
+ *     schemaVersion: number;
+ *     exportedAt: string;
+ *     sourceBookName: string;
+ *     summaryCount: number;
+ *     entityCount: number;
+ *     arCount: number;
+ *     memoryBook: Record<string, any>;
+ *     liveState: Record<string, any> | null;
+ *   };
+ * }}
+ */
+export function validateSessionArchiveBundleJson(rawJson) {
+  let obj = null;
+  try {
+    obj = typeof rawJson === 'string' ? JSON.parse(rawJson) : rawJson;
+  } catch {
+    return { ok: false, reason: 'invalid_json', userMessage: '还原失败：文件不是合法的 JSON 格式。' };
+  }
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) {
+    return { ok: false, reason: 'invalid_root', userMessage: '还原失败：备份根结构无效。' };
+  }
+  if (obj.format !== SESSION_ARCHIVE_FORMAT) {
+    return {
+      ok: false,
+      reason: 'invalid_format',
+      userMessage: '还原失败：文件格式不匹配（需要「备份本局档案」导出的 .json 文件）。',
+    };
+  }
+  const schemaVersion = Number(obj.schemaVersion);
+  if (!Number.isInteger(schemaVersion) || schemaVersion < 1) {
+    return {
+      ok: false,
+      reason: 'invalid_schema_version',
+      userMessage: '还原失败：缺少有效的 schemaVersion 字段。',
+    };
+  }
+  const rawBook = obj.memoryBook;
+  if (
+    !rawBook ||
+    typeof rawBook !== 'object' ||
+    Array.isArray(rawBook) ||
+    !Array.isArray(rawBook.entries) ||
+    !Array.isArray(rawBook.entities)
+  ) {
+    return {
+      ok: false,
+      reason: 'invalid_memory_book',
+      userMessage: '还原失败：备份中缺少完整的 memoryBook（entries / entities）结构。',
+    };
+  }
+  const rawLive =
+    obj.liveState && typeof obj.liveState === 'object' && !Array.isArray(obj.liveState)
+      ? obj.liveState
+      : null;
+
+  return {
+    ok: true,
+    userMessage: '校验通过',
+    parsed: {
+      schemaVersion,
+      exportedAt: String(obj.exportedAt || ''),
+      sourceBookName: String(obj.bookName || rawBook.bookName || '本局档案'),
+      summaryCount: rawBook.entries.length,
+      entityCount: rawBook.entities.length,
+      arCount: Array.isArray(rawLive?.archiveRecords) ? rawLive.archiveRecords.length : 0,
+      memoryBook: stripSensitiveKeysDeep(rawBook),
+      liveState: rawLive ? stripSensitiveKeysDeep(rawLive) : null,
+    },
+  };
+}
+
+/**
+ * 原子还原「本局档案」到当前会话独立 IndexedDB（严格走 memspace:<spaceId> 串行队列，R5 #4）
+ * @param {() => any} getContextFn
+ * @param {string} rawJson
+ * @returns {Promise<{
+ *   ok: boolean;
+ *   reason?: string;
+ *   userMessage: string;
+ *   stats?: { spaceId: string; summaryCount: number; entityCount: number; arCount: number };
+ * }>}
+ */
+export async function importCurrentSessionArchiveBundle(getContextFn, rawJson) {
+  const ctx = typeof getContextFn === 'function' ? getContextFn() : getHostContext();
+  const identity = getMemorySpaceIdentityContext(ctx);
+  if (!identity.canBind) {
+    return {
+      ok: false,
+      reason: 'no_active_space',
+      userMessage: '还原失败：当前未打开可绑定的单人会话。',
+    };
+  }
+  const checked = validateSessionArchiveBundleJson(rawJson);
+  if (!checked.ok || !checked.parsed) {
+    return { ok: false, reason: checked.reason, userMessage: checked.userMessage };
+  }
+
+  const { spaceId, shortCode } = computeDeterministicSpaceId(identity);
+  return runSerialDocTask(`memspace:${spaceId}`, async () => {
+    const incomingBook = JSON.parse(JSON.stringify(checked.parsed.memoryBook));
+    delete incomingBook._memoryBookWriteToken;
+    incomingBook.spaceId = spaceId;
+    incomingBook.spaceShortCode = shortCode;
+    incomingBook.accountScopeKey = identity.accountScopeKey;
+    incomingBook.charScopeKey = identity.charScopeKey;
+    incomingBook.charDisplayShort = identity.charDisplayShort || incomingBook.charDisplayShort || 'Chat';
+    incomingBook.fullChatId = identity.fullChatId;
+    incomingBook.branchId = identity.branchId;
+    incomingBook.bookName =
+      incomingBook.bookName || buildMemoryBookDisplayName(identity.charDisplayShort, shortCode, 0);
+    incomingBook.bindingStatus = 'bound';
+    incomingBook.bindingConflictReason = '';
+
+    const normalizedBook = normalizeMemoryBookRecord(incomingBook, identity);
+    recomputeSpaceRangesAndWatermark(normalizedBook);
+    normalizedBook.updatedAt = new Date().toISOString();
+
+    try {
+      const savedBook = await saveMemoryBookRecord(spaceId, normalizedBook, { bumpVersion: true });
+      const hydratedBook = normalizeMemoryBookRecord(savedBook, identity);
+      memorySpaceCache.set(spaceId, hydratedBook);
+      if (hydratedBook.bookName) {
+        runtimeKnownMemoryBooks.add(hydratedBook.bookName);
+      }
+
+      let restoredArCount = 0;
+      if (checked.parsed.liveState) {
+        const incomingLive = JSON.parse(JSON.stringify(checked.parsed.liveState));
+        incomingLive.spaceId = spaceId;
+        const normalizedLive = normalizeLiveStateRecord(incomingLive, spaceId);
+        await saveLiveStateForSpace(normalizedLive, ctx, { allowOverwriteReset: true });
+        restoredArCount = Array.isArray(normalizedLive.archiveRecords)
+          ? normalizedLive.archiveRecords.length
+          : 0;
+      }
+
+      notifyMemoryStateListeners(spaceId);
+      const summaryCount = hydratedBook.entries.length;
+      const entityCount = hydratedBook.entities.length;
+      return {
+        ok: true,
+        stats: { spaceId, summaryCount, entityCount, arCount: restoredArCount },
+        userMessage: `已无损还原当前会话档案（${summaryCount} 条纪要 · ${entityCount} 张实体卡 · ${restoredArCount} 条 AR 存档）。`,
+      };
+    } catch {
+      return {
+        ok: false,
+        reason: 'archive_restore_write_failed',
+        userMessage: '还原写入独立 IndexedDB 失败，请重试。',
       };
     }
   });

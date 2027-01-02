@@ -1,7 +1,7 @@
 <div id="st_smart_retriever_settings" class="st-sr-root">
   <div class="inline-drawer">
     <div class="inline-drawer-toggle inline-drawer-header">
-          <b>ST-SmartRetriever 智能设定检索 (v2.0.12)</b>
+          <b>ST-SmartRetriever 智能设定检索 (v2.1.0)</b>
       <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
     </div>
 
@@ -11,7 +11,7 @@
         <div class="st-sr-entry-head">
           <div class="st-sr-entry-brand">
             <span class="st-sr-entry-title">ST-SmartRetriever</span>
-          <span id="st_sr_drawer_version_badge" class="st-sr-badge st-sr-badge-accent">v2.0.12</span>
+          <span id="st_sr_drawer_version_badge" class="st-sr-badge st-sr-badge-accent">v2.1.0</span>
           </div>
           <label class="checkbox_label st-sr-entry-switch" for="st_sr_enabled" title="启用/暂停 ST-SmartRetriever 生成前检索">
             <input id="st_sr_enabled" type="checkbox" />
@@ -78,7 +78,7 @@
           </svg>
         </button>
         <span class="st-sr-ws-brand-title">ST-SmartRetriever</span>
-        <span id="st_sr_ws_version_badge" class="st-sr-badge st-sr-badge-accent">v2.0.12</span>
+        <span id="st_sr_ws_version_badge" class="st-sr-badge st-sr-badge-accent">v2.1.0</span>
       </div>
 
       <div class="st-sr-ws-topbar-right">
@@ -98,7 +98,7 @@
       </div>
     </header>
 
-    <!-- 主体：左收缩导航 + 右 6 大独立模块 -->
+    <!-- 主体：左收缩导航 + 右独立模块 -->
     <div class="st-sr-ws-body">
       <div id="st_sr_ws_backdrop" class="st-sr-ws-backdrop" hidden></div>
 
@@ -235,13 +235,54 @@
           </button>
 
           <button
-            id="st_sr_ws_nav_api_debug"
+            id="st_sr_ws_nav_api_config"
             type="button"
             class="st-sr-ws-nav-item"
             role="tab"
             aria-selected="false"
-            data-nav-target="api_debug"
-            title="模型与调试"
+            data-nav-target="api_config"
+            title="API 配置"
+          >
+            <span class="st-sr-ws-nav-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M12 2v4"></path>
+                <path d="M12 18v4"></path>
+                <path d="M4.93 4.93l2.83 2.83"></path>
+                <path d="M16.24 16.24l2.83 2.83"></path>
+                <path d="M2 12h4"></path>
+                <path d="M18 12h4"></path>
+                <circle cx="12" cy="12" r="3"></circle>
+              </svg>
+            </span>
+            <span class="st-sr-ws-nav-label">API 配置</span>
+          </button>
+
+          <button
+            id="st_sr_ws_nav_prompts"
+            type="button"
+            class="st-sr-ws-nav-item"
+            role="tab"
+            aria-selected="false"
+            data-nav-target="prompts"
+            title="提示词管理"
+          >
+            <span class="st-sr-ws-nav-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M12 20h9"></path>
+                <path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"></path>
+              </svg>
+            </span>
+            <span class="st-sr-ws-nav-label">提示词管理</span>
+          </button>
+
+          <button
+            id="st_sr_ws_nav_logs"
+            type="button"
+            class="st-sr-ws-nav-item"
+            role="tab"
+            aria-selected="false"
+            data-nav-target="logs"
+            title="日志"
           >
             <span class="st-sr-ws-nav-icon" aria-hidden="true">
               <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
@@ -249,7 +290,8 @@
                 <line x1="12" y1="19" x2="20" y2="19"></line>
               </svg>
             </span>
-            <span class="st-sr-ws-nav-label">模型与调试</span>
+            <span class="st-sr-ws-nav-label">日志</span>
+            <span id="st_sr_ws_badge_logs" class="st-sr-ws-nav-badge st-sr-ws-nav-badge-error" hidden>0</span>
           </button>
         </nav>
 
@@ -343,7 +385,7 @@
                 前往「前尘·记忆」提炼
               </button>
               <button id="st_sr_ov_goto_api_btn" type="button" class="menu_button st-sr-chip">
-                前往「模型与调试」
+                前往「API 配置」
               </button>
               <button id="st_sr_ov_goto_lorebook_btn" type="button" class="menu_button st-sr-chip">
                 管理「卷宗·世界书」
@@ -586,6 +628,35 @@
                 <div class="st-sr-mem-kv">
                   <span class="st-sr-kv-label">连续水位 / 总可见楼层</span>
                   <span id="st_sr_mem_watermark" class="st-sr-kv-val">0 / 0</span>
+                </div>
+              </div>
+
+              <!-- v2.1.0 R5：本会话档案一键备份 / 还原（含 AM/AR/实体卡/计数器，0 API Key，串行队列原子写入） -->
+              <div class="st-sr-mem-archive-bar">
+                <div class="st-sr-action-row">
+                  <button id="st_sr_mem_archive_backup_btn" type="button" class="menu_button st-sr-chip">
+                    备份本局档案 (.json)
+                  </button>
+                  <button id="st_sr_mem_archive_restore_btn" type="button" class="menu_button st-sr-chip">
+                    还原档案 (.json)
+                  </button>
+                </div>
+                <div id="st_sr_mem_archive_feedback" class="st-sr-hint" aria-live="polite"></div>
+                <div id="st_sr_mem_archive_restore_box" class="st-sr-pwb-import-box" hidden>
+                  <div class="st-sr-hint">选择此前导出的「本局档案 (.json)」文件，或在移动端 WebView 直接粘贴 JSON 文本（仅还原当前会话独立 IndexedDB，不含密钥）：</div>
+                  <input id="st_sr_mem_archive_restore_file" type="file" accept=".json,application/json" class="st-sr-pwb-file-input" />
+                  <textarea
+                    id="st_sr_mem_archive_restore_textarea"
+                    class="text_pole st-sr-textarea st-sr-prompt-wb-textarea"
+                    rows="4"
+                    placeholder='粘贴 {"format":"st-smart-retriever-session-archive","schemaVersion":1,...}'
+                  ></textarea>
+                  <div id="st_sr_mem_archive_restore_preview" class="st-sr-warning" hidden></div>
+                  <div class="st-sr-prompt-wb-actions">
+                    <button id="st_sr_mem_archive_restore_check_btn" type="button" class="menu_button st-sr-chip">校验并预览</button>
+                    <button id="st_sr_mem_archive_restore_confirm_btn" type="button" class="menu_button st-sr-chip st-sr-chip-accent" hidden>确认覆盖还原</button>
+                    <button id="st_sr_mem_archive_restore_cancel_btn" type="button" class="menu_button st-sr-chip">取消</button>
+                  </div>
                 </div>
               </div>
 
@@ -1046,20 +1117,18 @@
               </div>
             </div>
 
-            <div class="st-sr-field">
-              <div class="st-sr-label-bar">
-                <label for="st_sr_system_prompt">辅助模型系统提示词（JSON 约束）</label>
-                <button id="st_sr_reset_prompt_btn" type="button" class="menu_button st-sr-chip">恢复默认</button>
-              </div>
-              <textarea id="st_sr_system_prompt" class="text_pole st-sr-textarea" rows="5"></textarea>
+            <div class="st-sr-action-row st-sr-ret-prompt-jump">
+              <button id="st_sr_ret_goto_prompts_btn" type="button" class="menu_button st-sr-chip">
+                前往提示词管理调整检索提示词 →
+              </button>
             </div>
           </section>
         </section>
 
-        <!-- ==================== 模块 6：模型与调试 ==================== -->
-        <section class="st-sr-ws-panel" data-panel="api_debug" role="tabpanel" aria-label="模型与调试" hidden>
+        <!-- ==================== 模块 6：API 配置 ==================== -->
+        <section class="st-sr-ws-panel" data-panel="api_config" role="tabpanel" aria-label="API 配置" hidden>
           <div class="st-sr-ws-panel-head">
-            <h3 class="st-sr-ws-panel-title">模型与调试</h3>
+            <h3 class="st-sr-ws-panel-title">API 配置</h3>
           </div>
 
           <!-- 辅助模型连接 -->
@@ -1288,90 +1357,6 @@
             </details>
           </section>
 
-          <!-- 脱敏调试预览区 -->
-          <details class="st-sr-section st-sr-debug-details" open>
-            <summary class="st-sr-debug-summary">
-              <span>脱敏调试预览（仅存内存 · 切聊自动清理）</span>
-              <span id="st_sr_dbg_badge" class="st-sr-badge">待命</span>
-            </summary>
-
-            <div class="st-sr-debug-body">
-              <div class="st-sr-kv-grid">
-                <div class="st-sr-kv-item">
-                  <span class="st-sr-kv-label">本轮序号</span>
-                  <span id="st_sr_dbg_seq" class="st-sr-kv-val">#0</span>
-                </div>
-                <div class="st-sr-kv-item">
-                  <span class="st-sr-kv-label">耗时 (elapsedMs)</span>
-                  <span id="st_sr_dbg_latency" class="st-sr-kv-val">0 ms</span>
-                </div>
-                <div class="st-sr-kv-item">
-                  <span class="st-sr-kv-label">注入估算</span>
-                  <span id="st_sr_dbg_tokens" class="st-sr-kv-val">0 tok</span>
-                </div>
-                <div class="st-sr-kv-item">
-                  <span class="st-sr-kv-label">提示键状态</span>
-                  <span id="st_sr_dbg_key_state" class="st-sr-kv-val">已释放 (空)</span>
-                </div>
-                <div class="st-sr-kv-item">
-                  <span class="st-sr-kv-label">输入 / 注入模式</span>
-                  <span id="st_sr_dbg_modes" class="st-sr-kv-val">index / cache_first</span>
-                </div>
-                <div class="st-sr-kv-item">
-                  <span class="st-sr-kv-label">生效文档数</span>
-                  <span id="st_sr_dbg_active_docs" class="st-sr-kv-val">0</span>
-                </div>
-                <div class="st-sr-kv-item">
-                  <span class="st-sr-kv-label">渠道 / 模型</span>
-                  <span id="st_sr_dbg_provider_model" class="st-sr-kv-val">-</span>
-                </div>
-                <div class="st-sr-kv-item">
-                  <span class="st-sr-kv-label">状态原因</span>
-                  <span id="st_sr_dbg_reason" class="st-sr-kv-val">ready</span>
-                </div>
-                <div class="st-sr-kv-item">
-                  <span class="st-sr-kv-label">停止原因 (finishReason)</span>
-                  <span id="st_sr_dbg_finish_reason" class="st-sr-kv-val">-</span>
-                </div>
-                <div class="st-sr-kv-item">
-                  <span class="st-sr-kv-label">条件跳过 / 总请求</span>
-                  <span id="st_sr_dbg_req_count" class="st-sr-kv-val">0 / 0</span>
-                </div>
-                <div class="st-sr-kv-item">
-                  <span class="st-sr-kv-label">去重 / 超预算跳过</span>
-                  <span id="st_sr_dbg_skip_stats" class="st-sr-kv-val">0 / 0</span>
-                </div>
-                <div class="st-sr-kv-item">
-                  <span class="st-sr-kv-label">调度链路 (attemptInfo)</span>
-                  <span id="st_sr_dbg_attempt_info" class="st-sr-kv-val">-</span>
-                </div>
-              </div>
-
-              <div id="st_sr_dbg_triggers_block" class="st-sr-debug-block">
-                <div class="st-sr-debug-subtitle">原生触发词状态（native_trigger 实验模式）</div>
-                <div id="st_sr_dbg_triggers" class="st-sr-pre">（当前未提交触发词）</div>
-              </div>
-
-              <div class="st-sr-debug-block">
-                <div class="st-sr-debug-subtitle">命中词条标题列表</div>
-                <ul id="st_sr_dbg_titles" class="st-sr-title-list"></ul>
-              </div>
-
-              <div class="st-sr-debug-block">
-                <div class="st-sr-debug-subtitle">浓缩摘要预览</div>
-                <pre id="st_sr_dbg_summary" class="st-sr-pre">(浓缩摘要未开启，可在设置中手动启用)</pre>
-              </div>
-
-              <div class="st-sr-debug-block">
-                <div class="st-sr-label-bar">
-                  <span class="st-sr-debug-subtitle">近期脱敏时序日志（不含密钥、私钥与聊天正文）</span>
-                  <button id="st_sr_dbg_clear_btn" type="button" class="menu_button st-sr-chip">清空预览</button>
-                </div>
-                <ul id="st_sr_dbg_logs" class="st-sr-log-list"></ul>
-              </div>
-            </div>
-          </details>
-
           <!-- 脱敏配置导入导出（保留 Android DocumentsUI 兼容文件选择，绝不包含任何 API 密钥或私钥） -->
           <section class="st-sr-section">
             <div class="st-sr-section-title">脱敏配置导入导出</div>
@@ -1383,83 +1368,23 @@
             </div>
             <div id="st_sr_cfg_transfer_status" class="st-sr-hint" aria-live="polite"></div>
           </section>
+        </section>
 
-          <!-- 开发者离线 Mock 故障演练区（默认折叠） -->
-          <details class="st-sr-section st-sr-mock-box st-sr-debug-details">
-            <summary class="st-sr-debug-summary">
-              <span>开发者离线 Mock 闭环与故障演练（可选自检）</span>
-              <span class="st-sr-badge st-sr-badge-accent">Self-Test</span>
-            </summary>
-            <div class="st-sr-debug-body">
-              <label class="checkbox_label st-sr-check-row" for="st_sr_mock_enabled">
-                <input id="st_sr_mock_enabled" type="checkbox" />
-                <span>启用离线固定 Mock 响应（开启后使用内置 4 条测试设定库模拟返回，不请求真实 API）</span>
-              </label>
+        <!-- ==================== 模块 7：提示词管理（全插件单一事实源，v2.1.0 R3） ==================== -->
+        <section class="st-sr-ws-panel" data-panel="prompts" role="tabpanel" aria-label="提示词管理" hidden>
+          <div class="st-sr-ws-panel-head">
+            <h3 class="st-sr-ws-panel-title">提示词管理</h3>
+            <span id="st_sr_prompt_wb_status_badge" class="st-sr-badge">默认</span>
+          </div>
 
-              <div id="st_sr_mock_controls" class="st-sr-stack" hidden>
-                <div class="st-sr-field">
-                  <label for="st_sr_mock_scenario">Mock 演练场景</label>
-                  <select id="st_sr_mock_scenario" class="text_pole">
-                    <option value="ok">正常命中：浓缩摘要 + 2 条设定原文</option>
-                    <option value="delay_slow">慢响应 (3.5s)：测试请求中途切聊 / 停止 / 禁用防串台</option>
-                    <option value="timeout">超时演练：挂起直至触发总等待上限按时放行主生成</option>
-                    <option value="http_429">故障降级：模拟 HTTP 429 限速静默跳过</option>
-                    <option value="invalid_json">故障降级：模拟返回无效 JSON 静默跳过</option>
-                    <option value="hallucinated_id">幻觉防护：含未知短 ID E999（舍弃摘要、保留有效原文）</option>
-                    <option value="empty">空命中：返回空列表（不注入任何标签）</option>
-                  </select>
-                </div>
-
-                <div class="st-sr-grid-2">
-                  <div class="st-sr-field">
-                    <label for="st_sr_mock_read_delay">模拟读库耗时 (ms)</label>
-                    <input id="st_sr_mock_read_delay" type="number" class="text_pole" min="0" max="10000" step="50" />
-                  </div>
-                  <div class="st-sr-field">
-                    <label for="st_sr_mock_delay">模拟请求耗时 (ms)</label>
-                    <input id="st_sr_mock_delay" type="number" class="text_pole" min="0" max="30000" step="50" />
-                  </div>
-                </div>
-              </div>
-            </div>
-          </details>
-
-          <!-- v2.0.11 P3：最近发包透视镜（纯内存 · 切会话自动清空 · 0 密钥泄露） -->
-          <section id="st_sr_inspector_section" class="st-sr-section st-sr-inspector-section" aria-label="最近发包透视镜">
-            <div class="st-sr-label-bar">
-              <div class="st-sr-section-title">最近发包透视镜（仅存内存 · 切会话清空）</div>
-              <div class="st-sr-inline-actions">
-                <button id="st_sr_inspector_copy_btn" type="button" class="menu_button st-sr-chip">复制当前内容</button>
-                <button id="st_sr_inspector_clear_btn" type="button" class="menu_button st-sr-chip">清空快照</button>
-              </div>
-            </div>
-
-            <div id="st_sr_inspector_tabs" class="st-sr-seg-bar st-sr-inspector-tabs" role="tablist" aria-label="透视镜分类">
-              <button id="st_sr_inspector_tab_main" type="button" class="menu_button st-sr-chip st-sr-inspector-tab is-active" role="tab" aria-selected="true" data-inspector-tab="main">主 AI 注入</button>
-              <button id="st_sr_inspector_tab_live" type="button" class="menu_button st-sr-chip st-sr-inspector-tab" role="tab" aria-selected="false" data-inspector-tab="live">高频实时 / AR</button>
-              <button id="st_sr_inspector_tab_extract" type="button" class="menu_button st-sr-chip st-sr-inspector-tab" role="tab" aria-selected="false" data-inspector-tab="extract">前尘提炼 / AM</button>
-            </div>
-
-            <div id="st_sr_inspector_meta" class="st-sr-inspector-meta">暂无本会话发包记录</div>
-            <div id="st_sr_inspector_feedback" class="st-sr-hint" aria-live="polite"></div>
-            <div id="st_sr_inspector_body" class="st-sr-inspector-body">
-              <div class="st-sr-hint">触发一次主 AI 发送、高频实时刷新或前尘提炼后，可在此完整透视实际注入与发包内容。</div>
-            </div>
-          </section>
-
-          <!-- v2.0.12 M2：辅助 AI 模块化分段提示词打磨台（多角色装配 · 排序开关 · JSON 导入导出） -->
           <section id="st_sr_prompt_wb_section" class="st-sr-section st-sr-prompt-wb-section" aria-label="辅助 AI 提示词打磨台">
-            <div class="st-sr-label-bar">
-              <div class="st-sr-section-title">辅助 AI 提示词打磨台（模块化分段）</div>
-              <span id="st_sr_prompt_wb_status_badge" class="st-sr-badge">默认</span>
-            </div>
             <div id="st_sr_prompt_wb_suite_desc" class="st-sr-hint">
-              按 SYSTEM / USER / ASSISTANT 自由分段编排辅助提示词；未点「保存自定义」或点「恢复默认」后自动跟随版本默认升级。
+              统一管理全插件 3 套辅助提示词，支持 SYSTEM / USER / ASSISTANT 多角色分段编排；未保存自定义或恢复默认后自动跟随版本升级。
             </div>
 
-            <div id="st_sr_prompt_wb_tabs" class="st-sr-seg-bar st-sr-inspector-tabs" role="tablist" aria-label="提示词套组切换">
-              <button id="st_sr_prompt_wb_tab_live" type="button" class="menu_button st-sr-chip st-sr-pwb-tab is-active" role="tab" aria-selected="true" data-pwb-suite="liveState">高频实时 &amp; AR</button>
-              <button id="st_sr_prompt_wb_tab_summary" type="button" class="menu_button st-sr-chip st-sr-pwb-tab" role="tab" aria-selected="false" data-pwb-suite="summary">前尘提炼 &amp; AM</button>
+            <div id="st_sr_prompt_wb_tabs" class="st-sr-seg-bar st-sr-seg-grid-3 st-sr-inspector-tabs" role="tablist" aria-label="提示词套组切换">
+              <button id="st_sr_prompt_wb_tab_live" type="button" class="menu_button st-sr-chip st-sr-pwb-tab is-active" role="tab" aria-selected="true" data-pwb-suite="liveState">实时 / AR</button>
+              <button id="st_sr_prompt_wb_tab_summary" type="button" class="menu_button st-sr-chip st-sr-pwb-tab" role="tab" aria-selected="false" data-pwb-suite="summary">提炼 / AM</button>
               <button id="st_sr_prompt_wb_tab_retrieval" type="button" class="menu_button st-sr-chip st-sr-pwb-tab" role="tab" aria-selected="false" data-pwb-suite="retrieval">动态检索</button>
             </div>
 
@@ -1483,9 +1408,201 @@
             </div>
 
             <div id="st_sr_prompt_wb_feedback" class="st-sr-hint" aria-live="polite"></div>
-            <div id="st_sr_prompt_wb_vars_bar" class="st-sr-prompt-wb-vars"></div>
+
+            <!-- v2.1.0 R1：语义占位符默认折叠，不挤占移动端首屏编辑空间 -->
+            <details id="st_sr_prompt_wb_vars_details" class="st-sr-pwb-vars-details">
+              <summary class="st-sr-pwb-vars-summary">
+                <span>可用语义占位符（点击复制）</span>
+                <span id="st_sr_prompt_wb_vars_count" class="st-sr-badge">0</span>
+              </summary>
+              <div id="st_sr_prompt_wb_vars_bar" class="st-sr-prompt-wb-vars"></div>
+            </details>
+
             <div id="st_sr_prompt_wb_blocks_list" class="st-sr-pwb-blocks-list"></div>
           </section>
+        </section>
+
+        <!-- ==================== 模块 8：日志（透视镜 + 脱敏预览 + 报错日志，v2.1.0 R2） ==================== -->
+        <section class="st-sr-ws-panel" data-panel="logs" role="tabpanel" aria-label="日志" hidden>
+          <div class="st-sr-ws-panel-head">
+            <h3 class="st-sr-ws-panel-title">日志</h3>
+            <span id="st_sr_dbg_badge" class="st-sr-badge">待命</span>
+          </div>
+
+          <div id="st_sr_logs_tabs" class="st-sr-seg-bar st-sr-seg-grid-3 st-sr-logs-tabs" role="tablist" aria-label="日志分类">
+            <button id="st_sr_logs_tab_inspector" type="button" class="menu_button st-sr-chip st-sr-logs-tab is-active" role="tab" aria-selected="true" data-logs-tab="inspector">发包透视镜</button>
+            <button id="st_sr_logs_tab_preview" type="button" class="menu_button st-sr-chip st-sr-logs-tab" role="tab" aria-selected="false" data-logs-tab="preview">脱敏预览</button>
+            <button id="st_sr_logs_tab_errors" type="button" class="menu_button st-sr-chip st-sr-logs-tab" role="tab" aria-selected="false" data-logs-tab="errors">
+              <span class="st-sr-logs-tab-label">报错日志</span>
+              <span id="st_sr_logs_error_count_pill" class="st-sr-inline-count-pill" hidden>0</span>
+            </button>
+          </div>
+
+          <!-- 子标签 1：发包透视镜 -->
+          <div id="st_sr_logs_panel_inspector" class="st-sr-logs-subpanel" role="tabpanel" data-logs-panel="inspector">
+            <section id="st_sr_inspector_section" class="st-sr-section st-sr-inspector-section" aria-label="最近发包透视镜">
+              <div class="st-sr-label-bar">
+                <div class="st-sr-section-title">最近发包透视镜（仅存内存 · 切聊清空）</div>
+                <div class="st-sr-inline-actions">
+                  <button id="st_sr_inspector_copy_btn" type="button" class="menu_button st-sr-chip">复制当前内容</button>
+                  <button id="st_sr_inspector_clear_btn" type="button" class="menu_button st-sr-chip">清空快照</button>
+                </div>
+              </div>
+
+              <div id="st_sr_inspector_tabs" class="st-sr-seg-bar st-sr-seg-grid-3 st-sr-inspector-tabs" role="tablist" aria-label="透视镜分类">
+                <button id="st_sr_inspector_tab_main" type="button" class="menu_button st-sr-chip st-sr-inspector-tab is-active" role="tab" aria-selected="true" data-inspector-tab="main">主 AI 注入</button>
+                <button id="st_sr_inspector_tab_live" type="button" class="menu_button st-sr-chip st-sr-inspector-tab" role="tab" aria-selected="false" data-inspector-tab="live">实时 / AR</button>
+                <button id="st_sr_inspector_tab_extract" type="button" class="menu_button st-sr-chip st-sr-inspector-tab" role="tab" aria-selected="false" data-inspector-tab="extract">提炼 / AM</button>
+              </div>
+
+              <div id="st_sr_inspector_meta" class="st-sr-inspector-meta">暂无本会话发包记录</div>
+              <div id="st_sr_inspector_feedback" class="st-sr-hint" aria-live="polite"></div>
+              <div id="st_sr_inspector_body" class="st-sr-inspector-body">
+                <div class="st-sr-hint">触发一次主 AI 发送、高频实时刷新或前尘提炼后，可在此完整透视实际注入与发包内容。</div>
+              </div>
+            </section>
+          </div>
+
+          <!-- 子标签 2：脱敏预览 -->
+          <div id="st_sr_logs_panel_preview" class="st-sr-logs-subpanel" role="tabpanel" data-logs-panel="preview" hidden>
+            <section class="st-sr-section">
+              <div class="st-sr-label-bar">
+                <span class="st-sr-section-title">脱敏调试预览（仅存内存 · 切聊自动清理）</span>
+                <button id="st_sr_dbg_clear_btn" type="button" class="menu_button st-sr-chip">清空预览</button>
+              </div>
+
+              <div class="st-sr-debug-body">
+                <div class="st-sr-kv-grid">
+                  <div class="st-sr-kv-item">
+                    <span class="st-sr-kv-label">本轮序号</span>
+                    <span id="st_sr_dbg_seq" class="st-sr-kv-val">#0</span>
+                  </div>
+                  <div class="st-sr-kv-item">
+                    <span class="st-sr-kv-label">耗时 (elapsedMs)</span>
+                    <span id="st_sr_dbg_latency" class="st-sr-kv-val">0 ms</span>
+                  </div>
+                  <div class="st-sr-kv-item">
+                    <span class="st-sr-kv-label">注入估算</span>
+                    <span id="st_sr_dbg_tokens" class="st-sr-kv-val">0 tok</span>
+                  </div>
+                  <div class="st-sr-kv-item">
+                    <span class="st-sr-kv-label">提示键状态</span>
+                    <span id="st_sr_dbg_key_state" class="st-sr-kv-val">已释放 (空)</span>
+                  </div>
+                  <div class="st-sr-kv-item">
+                    <span class="st-sr-kv-label">输入 / 注入模式</span>
+                    <span id="st_sr_dbg_modes" class="st-sr-kv-val">index / cache_first</span>
+                  </div>
+                  <div class="st-sr-kv-item">
+                    <span class="st-sr-kv-label">生效文档数</span>
+                    <span id="st_sr_dbg_active_docs" class="st-sr-kv-val">0</span>
+                  </div>
+                  <div class="st-sr-kv-item">
+                    <span class="st-sr-kv-label">渠道 / 模型</span>
+                    <span id="st_sr_dbg_provider_model" class="st-sr-kv-val">-</span>
+                  </div>
+                  <div class="st-sr-kv-item">
+                    <span class="st-sr-kv-label">状态原因</span>
+                    <span id="st_sr_dbg_reason" class="st-sr-kv-val">ready</span>
+                  </div>
+                  <div class="st-sr-kv-item">
+                    <span class="st-sr-kv-label">停止原因 (finishReason)</span>
+                    <span id="st_sr_dbg_finish_reason" class="st-sr-kv-val">-</span>
+                  </div>
+                  <div class="st-sr-kv-item">
+                    <span class="st-sr-kv-label">条件跳过 / 总请求</span>
+                    <span id="st_sr_dbg_req_count" class="st-sr-kv-val">0 / 0</span>
+                  </div>
+                  <div class="st-sr-kv-item">
+                    <span class="st-sr-kv-label">去重 / 超预算跳过</span>
+                    <span id="st_sr_dbg_skip_stats" class="st-sr-kv-val">0 / 0</span>
+                  </div>
+                  <div class="st-sr-kv-item">
+                    <span class="st-sr-kv-label">调度链路 (attemptInfo)</span>
+                    <span id="st_sr_dbg_attempt_info" class="st-sr-kv-val">-</span>
+                  </div>
+                </div>
+
+                <div id="st_sr_dbg_triggers_block" class="st-sr-debug-block">
+                  <div class="st-sr-debug-subtitle">原生触发词状态（native_trigger 实验模式）</div>
+                  <div id="st_sr_dbg_triggers" class="st-sr-pre">（当前未提交触发词）</div>
+                </div>
+
+                <div class="st-sr-debug-block">
+                  <div class="st-sr-debug-subtitle">命中词条标题列表</div>
+                  <ul id="st_sr_dbg_titles" class="st-sr-title-list"></ul>
+                </div>
+
+                <div class="st-sr-debug-block">
+                  <div class="st-sr-debug-subtitle">浓缩摘要预览</div>
+                  <pre id="st_sr_dbg_summary" class="st-sr-pre">(浓缩摘要未开启，可在设置中手动启用)</pre>
+                </div>
+              </div>
+            </section>
+          </div>
+
+          <!-- 子标签 3：报错日志 + 折叠的开发者离线自检 -->
+          <div id="st_sr_logs_panel_errors" class="st-sr-logs-subpanel" role="tabpanel" data-logs-panel="errors" hidden>
+            <section class="st-sr-section">
+              <div class="st-sr-label-bar">
+                <span class="st-sr-section-title">脱敏报错与时序日志（0 密钥 / 0 聊天正文）</span>
+              </div>
+
+              <div class="st-sr-logs-toolbar">
+                <div id="st_sr_logs_filter_bar" class="st-sr-inline-actions" role="group" aria-label="日志级别筛选">
+                  <button id="st_sr_logs_filter_all" type="button" class="menu_button st-sr-chip is-active" data-logs-filter="all">全部</button>
+                  <button id="st_sr_logs_filter_errors" type="button" class="menu_button st-sr-chip" data-logs-filter="errors">仅看报错</button>
+                </div>
+                <div class="st-sr-inline-actions">
+                  <button id="st_sr_logs_copy_btn" type="button" class="menu_button st-sr-chip">复制日志</button>
+                  <button id="st_sr_logs_clear_btn" type="button" class="menu_button st-sr-chip">清空</button>
+                </div>
+              </div>
+
+              <div id="st_sr_logs_feedback" class="st-sr-hint" aria-live="polite"></div>
+              <ul id="st_sr_dbg_logs" class="st-sr-log-list"></ul>
+            </section>
+
+            <!-- 开发者离线 Mock 故障演练区（默认折叠收纳在报错日志底部） -->
+            <details class="st-sr-section st-sr-mock-box st-sr-debug-details">
+              <summary class="st-sr-debug-summary">
+                <span>开发者离线 Mock 闭环与故障演练（可选自检）</span>
+                <span class="st-sr-badge st-sr-badge-accent">Self-Test</span>
+              </summary>
+              <div class="st-sr-debug-body">
+                <label class="checkbox_label st-sr-check-row" for="st_sr_mock_enabled">
+                  <input id="st_sr_mock_enabled" type="checkbox" />
+                  <span>启用离线固定 Mock 响应（开启后使用内置 4 条测试设定库模拟返回，不请求真实 API）</span>
+                </label>
+
+                <div id="st_sr_mock_controls" class="st-sr-stack" hidden>
+                  <div class="st-sr-field">
+                    <label for="st_sr_mock_scenario">Mock 演练场景</label>
+                    <select id="st_sr_mock_scenario" class="text_pole">
+                      <option value="ok">正常命中：浓缩摘要 + 2 条设定原文</option>
+                      <option value="delay_slow">慢响应 (3.5s)：测试请求中途切聊 / 停止 / 禁用防串台</option>
+                      <option value="timeout">超时演练：挂起直至触发总等待上限按时放行主生成</option>
+                      <option value="http_429">故障降级：模拟 HTTP 429 限速静默跳过</option>
+                      <option value="invalid_json">故障降级：模拟返回无效 JSON 静默跳过</option>
+                      <option value="hallucinated_id">幻觉防护：含未知短 ID E999（舍弃摘要、保留有效原文）</option>
+                      <option value="empty">空命中：返回空列表（不注入任何标签）</option>
+                    </select>
+                  </div>
+
+                  <div class="st-sr-grid-2">
+                    <div class="st-sr-field">
+                      <label for="st_sr_mock_read_delay">模拟读库耗时 (ms)</label>
+                      <input id="st_sr_mock_read_delay" type="number" class="text_pole" min="0" max="10000" step="50" />
+                    </div>
+                    <div class="st-sr-field">
+                      <label for="st_sr_mock_delay">模拟请求耗时 (ms)</label>
+                      <input id="st_sr_mock_delay" type="number" class="text_pole" min="0" max="30000" step="50" />
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </details>
+          </div>
         </section>
       </main>
     </div>

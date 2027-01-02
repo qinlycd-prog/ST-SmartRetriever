@@ -1497,10 +1497,24 @@ function commitSanitizedDebugStateSync(update) {
   const memoryTokens = Math.max(0, Number(update.memoryTokens) || 0);
   const auxDegradation = update.auxDegradation ?? null;
 
+  const level = classifyTimelineLogLevel(
+    update.status,
+    update.reason,
+    errorInfo?.category || '',
+    update.httpStatus ?? null,
+    summaryStatus,
+  );
+  const safeDetail = sanitizeDiagnosticText(
+    String(errorInfo?.shortLabel || errorInfo?.category || ''),
+    { maxChars: 200 },
+  );
+
   const logEntry = Object.freeze({
     seq: update.seq,
+    level,
     status: update.status,
     reason: update.reason,
+    detail: safeDetail,
     httpStatus: update.httpStatus ?? null,
     finishReason,
     rawPreview: '',
@@ -1582,11 +1596,45 @@ function commitSanitizedDebugStateSync(update) {
 }
 
 /**
- * 追加一条完全脱敏的辅助任务（高频实时状态 / 低频自动整理）时序日志到 #st_sr_dbg_logs，
- * 不覆盖最近一轮主检索的 matchedTitles / summaryPreview / Token 拆账快照 (v2.0.1 §1.2.2 & H01/H02)
+ * 统一归类脱敏时序日志级别（ERROR / WARN / INFO，供 R2 日志中心筛选与红点计数）
+ * @param {string} status
+ * @param {string} reason
+ * @param {string} [errorCategory]
+ * @param {number | null} [httpStatus]
+ * @param {string} [summaryStatus]
+ * @returns {'ERROR' | 'WARN' | 'INFO'}
+ */
+function classifyTimelineLogLevel(status, reason, errorCategory = '', httpStatus = null, summaryStatus = '') {
+  const st = String(status || '').toLowerCase();
+  const rs = String(reason || '').toLowerCase();
+  if (
+    st === 'error' ||
+    st === 'timeout' ||
+    st === 'write_failed' ||
+    summaryStatus === 'write_failed' ||
+    (typeof httpStatus === 'number' && httpStatus >= 400) ||
+    Boolean(errorCategory)
+  ) {
+    return 'ERROR';
+  }
+  if (
+    st === 'aux_over_budget' ||
+    st === 'warn' ||
+    /degrad|timeout|invalid|failed|truncat|fallback|empty_live_state|over_budget|mismatch|unverified/.test(rs)
+  ) {
+    return 'WARN';
+  }
+  return 'INFO';
+}
+
+/**
+ * 追加一条完全脱敏的辅助任务（高频实时状态 / 低频自动整理 / 熔断告警）时序日志，
+ * 不覆盖最近一轮主检索的 matchedTitles / summaryPreview / Token 拆账快照 (v2.0.1 §1.2.2 & v2.1.0 R2)
  * @param {{
- *   status: 'ok' | 'skipped' | 'error' | 'timeout';
+ *   status: 'ok' | 'skipped' | 'error' | 'timeout' | 'warn';
+ *   level?: 'ERROR' | 'WARN' | 'INFO';
  *   reason: string;
+ *   detail?: string;
  *   httpStatus?: number | null;
  *   finishReason?: string | null;
  *   provider?: string;
@@ -1602,14 +1650,21 @@ export function appendSanitizedTimelineLogSync(entry) {
   const ss = String(now.getSeconds()).padStart(2, '0');
   const elapsedMs = Math.max(0, Math.round(Number(entry.latencyMs) || 0));
   const safeReason = sanitizeDiagnosticText(String(entry.reason || 'aux_task'), { maxChars: 160 });
+  const safeDetail = sanitizeDiagnosticText(String(entry.detail || ''), { maxChars: 240 });
   const safeProvider = sanitizeDiagnosticText(String(entry.provider || ''), { maxChars: 40 });
   const safeModel = sanitizeDiagnosticText(String(entry.model || ''), { maxChars: 80 });
   const safeAttempt = sanitizeDiagnosticText(String(entry.attemptInfo || ''), { maxChars: 160 });
+  const level =
+    entry.level === 'ERROR' || entry.level === 'WARN' || entry.level === 'INFO'
+      ? entry.level
+      : classifyTimelineLogLevel(entry.status || 'ok', safeReason, '', entry.httpStatus ?? null);
 
   const logEntry = Object.freeze({
     seq: currentGenSeq || memoryDebugState.seq || 1,
+    level,
     status: entry.status || 'ok',
     reason: safeReason,
+    detail: safeDetail,
     httpStatus: entry.httpStatus ?? null,
     finishReason: entry.finishReason ?? null,
     rawPreview: '',
@@ -1636,8 +1691,8 @@ export function appendSanitizedTimelineLogSync(entry) {
     yieldedDualBoundCount: 0,
     hostBindingVerified: true,
     summaryStatus: 'idle',
-    errorCategory: entry.status === 'error' || entry.status === 'timeout' ? safeReason : '',
-    errorShortLabel: '',
+    errorCategory: level === 'ERROR' ? safeReason : '',
+    errorShortLabel: safeDetail,
     latencyMs: elapsedMs,
     elapsedMs,
     timestamp: `${hh}:${mm}:${ss}`,
@@ -1711,7 +1766,9 @@ registerLiveStateObserver((ev) => {
   if (ev.phase === 'error') {
     appendSanitizedTimelineLogSync({
       status: 'error',
+      level: 'ERROR',
       reason: `livestate_failed (${ev.reason}, ${src})`,
+      detail: ev.userMessage || '',
       httpStatus: diag.httpStatus ?? null,
       finishReason: diag.finishReason ?? null,
       provider: diag.provider || '',
@@ -1878,6 +1935,17 @@ export function clearMemoryDebugPreview(options = {}) {
     summaryPreview: '',
     errorInfo: null,
     recentLogs: options.resetLogs ? Object.freeze([]) : memoryDebugState.recentLogs,
+  };
+  notifyDebugListeners();
+}
+
+/**
+ * 仅清空「日志 → 报错日志」中的脱敏时序日志列表（保留脱敏预览统计快照，v2.1.0 R2）
+ */
+export function clearSanitizedTimelineLogs() {
+  memoryDebugState = {
+    ...memoryDebugState,
+    recentLogs: Object.freeze([]),
   };
   notifyDebugListeners();
 }

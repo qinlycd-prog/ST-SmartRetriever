@@ -2556,19 +2556,36 @@ export function mountSituationPanel(root, hooks = {}) {
       const scroll = body.scrollTop;
       body.replaceChildren();
       dialog.dataset.archiveView = view;
-      if (view === 'hub') renderHub(space, rec, ctx);
-      else if (view === 'status') renderStatusDetail(rec);
-      else if (view === 'protagonist') renderProtagonistDetail(space, rec, ctx);
-      else if (view === 'items') renderItemsList(rec);
-      else if (view === 'item_detail') renderItemDetail(rec);
-      else if (view === 'quests') renderQuestsDetail(space, rec);
-      else if (view === 'quest_detail') renderQuestDetail(space, rec);
-      else if (view === 'characters') renderCharactersList(space, rec, ctx);
-      else if (view === 'character_detail') renderCharacterDetail(space, ctx);
-      else if (view === 'factions') renderFactionsList(space, ctx);
-      else if (view === 'faction_detail') renderFactionDetail(space, ctx);
-      else if (view === 'summaries') renderSummariesDetail(space, rec);
-      else if (view === 'summary_detail') renderSummaryDetail(space, rec);
+      try {
+        if (view === 'hub') renderHub(space, rec, ctx);
+        else if (view === 'status') renderStatusDetail(rec);
+        else if (view === 'protagonist') renderProtagonistDetail(space, rec, ctx);
+        else if (view === 'items') renderItemsList(rec);
+        else if (view === 'item_detail') renderItemDetail(rec);
+        else if (view === 'quests') renderQuestsDetail(space, rec);
+        else if (view === 'quest_detail') renderQuestDetail(space, rec);
+        else if (view === 'characters') renderCharactersList(space, rec, ctx);
+        else if (view === 'character_detail') renderCharacterDetail(space, ctx);
+        else if (view === 'factions') renderFactionsList(space, ctx);
+        else if (view === 'faction_detail') renderFactionDetail(space, ctx);
+        else if (view === 'summaries') renderSummariesDetail(space, rec);
+        else if (view === 'summary_detail') renderSummaryDetail(space, rec);
+      } catch (renderErr) {
+        body.replaceChildren(
+          element(
+            'div',
+            'sr-sit-empty',
+            '当前视图存在异常记录，已自动隔离以保护主对话与其余档案；可在「工作台 → 日志 → 报错日志」查看详情或通过「还原档案」恢复。',
+          ),
+        );
+        if (typeof hooks.onRenderError === 'function') {
+          try {
+            hooks.onRenderError(renderErr, view);
+          } catch {
+            // ignore
+          }
+        }
+      }
       body.scrollTop = scroll;
 
       // 底部联动操作栏

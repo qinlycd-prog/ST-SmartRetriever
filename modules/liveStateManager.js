@@ -203,6 +203,82 @@ export function createEmptyLiveStateData() {
   };
 }
 
+export const LIVE_STATE_SCHEMA_VERSION = 1;
+
+/**
+ * 解析 AR / MQ / SQ 编号中的正整数序号，用于缺失计数器旧档的幂等单调回推（R5 防废档）
+ * @param {string} rawCode
+ * @param {'AR' | 'MQ' | 'SQ'} prefix
+ * @returns {number}
+ */
+function parseIndexedCodeNumber(rawCode, prefix) {
+  const str = String(rawCode || '').trim();
+  if (!str) return 0;
+  if (prefix === 'AR') {
+    const m = str.match(/AR[_.-]?(\d+)/i);
+    return m ? Number.parseInt(m[1], 10) || 0 : 0;
+  }
+  if (prefix === 'SQ') {
+    const m = str.match(/SQ[_.-]?(\d+)/i);
+    return m ? Number.parseInt(m[1], 10) || 0 : 0;
+  }
+  // MQ 兼容罗马数字与阿拉伯数字
+  const romanMap = {
+    'Ⅰ': 1, 'Ⅱ': 2, 'Ⅲ': 3, 'Ⅳ': 4, 'Ⅴ': 5, 'Ⅵ': 6, 'Ⅶ': 7, 'Ⅷ': 8, 'Ⅸ': 9, 'Ⅹ': 10,
+    'Ⅺ': 11, 'Ⅻ': 12, I: 1, II: 2, III: 3, IV: 4, V: 5, VI: 6, VII: 7, VIII: 8, IX: 9, X: 10,
+    XI: 11, XII: 12,
+  };
+  const m = str.match(/MQ[_.-]?([0-9]+|[IVXⅠⅡⅢⅣⅤⅥⅦⅧⅨⅩⅪⅫ]+)/i);
+  if (!m) return 0;
+  const tok = m[1].toUpperCase();
+  if (/^\d+$/.test(tok)) return Number.parseInt(tok, 10) || 0;
+  return romanMap[m[1]] || romanMap[tok] || 0;
+}
+
+/**
+ * 判断实时状态数据结构是否包含有效非空内容（用于防止异常空返回覆盖已有存档，R5）
+ * @param {any} st
+ * @returns {boolean}
+ */
+export function hasLiveStateMeaningfulContent(st) {
+  if (!st || typeof st !== 'object') return false;
+  const tp = st.timeAndPlace && typeof st.timeAndPlace === 'object' ? st.timeAndPlace : {};
+  if (
+    String(tp.currentDateTime || '').trim() ||
+    String(tp.timeElapsed || '').trim() ||
+    String(tp.region || '').trim() ||
+    String(tp.scene || '').trim()
+  ) {
+    return true;
+  }
+  const pro = st.protagonist && typeof st.protagonist === 'object' ? st.protagonist : {};
+  if (
+    String(pro.nameAndRole || '').trim() ||
+    String(pro.age || '').trim() ||
+    String(pro.condition || '').trim() ||
+    String(pro.recentStatus || '').trim()
+  ) {
+    return true;
+  }
+  if (typeof st.situationFocus === 'string' && st.situationFocus.trim()) return true;
+  if (Array.isArray(st.keyItems) && st.keyItems.some((it) => it && typeof it === 'object' && String(it.name || '').trim())) {
+    return true;
+  }
+  if (
+    Array.isArray(st.activeQuests) &&
+    st.activeQuests.some((q) => q && typeof q === 'object' && String(q.title || q.name || '').trim())
+  ) {
+    return true;
+  }
+  if (
+    Array.isArray(st.shelvedQuests) &&
+    st.shelvedQuests.some((q) => q && typeof q === 'object' && String(q.title || q.name || '').trim())
+  ) {
+    return true;
+  }
+  return false;
+}
+
 /**
  * 创建空实时状态空间记录
  * @param {string} spaceId
@@ -210,7 +286,7 @@ export function createEmptyLiveStateData() {
  */
 function createEmptyLiveStateRecord(spaceId) {
   return {
-    schemaVersion: 1,
+    schemaVersion: LIVE_STATE_SCHEMA_VERSION,
     spaceId,
     checkedFloor: 0,
     lastReplyFingerprint: '',
@@ -219,8 +295,120 @@ function createEmptyLiveStateRecord(spaceId) {
     currentState: createEmptyLiveStateData(),
     snapshots: [],
     factEvents: [],
+    archiveRecords: [],
+    turnsSinceLastAr: 0,
     nextEventSeq: 1,
+    nextArIndex: 1,
+    nextMqIndex: 1,
+    nextSqIndex: 1,
     updatedAt: new Date().toISOString(),
+  };
+}
+
+/**
+ * 幂等归一化并向前迁移实时状态记录（R5 防废档护栏）：
+ * - 只增不毁：补齐旧档缺失字段与 schemaVersion，过滤坏数组项绝不抛 TypeError
+ * - 未知字段透传：保留未来版本或外部扩展属性
+ * - 计数器单调不归零：从既有 AR / MQ / SQ 编号自动回推最小安全序号
+ * @param {any} raw
+ * @param {string} fallbackSpaceId
+ * @returns {Record<string, any>}
+ */
+export function normalizeLiveStateRecord(raw, fallbackSpaceId = '') {
+  const cleanFallback = String(fallbackSpaceId || '').trim();
+  const base = createEmptyLiveStateRecord(cleanFallback);
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return base;
+  }
+  const spaceId = String(raw.spaceId || cleanFallback).trim();
+  const emptyState = createEmptyLiveStateData();
+  const rawSt = raw.currentState && typeof raw.currentState === 'object' && !Array.isArray(raw.currentState)
+    ? raw.currentState
+    : {};
+  const rawTp = rawSt.timeAndPlace && typeof rawSt.timeAndPlace === 'object' && !Array.isArray(rawSt.timeAndPlace)
+    ? rawSt.timeAndPlace
+    : {};
+  const rawPro = rawSt.protagonist && typeof rawSt.protagonist === 'object' && !Array.isArray(rawSt.protagonist)
+    ? rawSt.protagonist
+    : {};
+
+  const keyItems = Array.isArray(rawSt.keyItems)
+    ? rawSt.keyItems.filter((it) => it && typeof it === 'object' && !Array.isArray(it))
+    : [];
+  const activeQuests = Array.isArray(rawSt.activeQuests)
+    ? rawSt.activeQuests.filter((q) => q && typeof q === 'object' && !Array.isArray(q))
+    : [];
+  const shelvedQuests = Array.isArray(rawSt.shelvedQuests)
+    ? rawSt.shelvedQuests.filter((q) => q && typeof q === 'object' && !Array.isArray(q))
+    : [];
+  const snapshots = Array.isArray(raw.snapshots)
+    ? raw.snapshots.filter((s) => s && typeof s === 'object' && !Array.isArray(s))
+    : [];
+  const factEvents = Array.isArray(raw.factEvents)
+    ? raw.factEvents.filter((e) => e && typeof e === 'object' && !Array.isArray(e))
+    : [];
+  const archiveRecords = Array.isArray(raw.archiveRecords)
+    ? raw.archiveRecords.filter((ar) => ar && typeof ar === 'object' && !Array.isArray(ar))
+    : [];
+  const disabledFactIds = Array.isArray(raw.disabledFactIds)
+    ? raw.disabledFactIds.filter((id) => typeof id === 'string' && id.trim())
+    : [];
+  const userEditedOverrides =
+    raw.userEditedOverrides && typeof raw.userEditedOverrides === 'object' && !Array.isArray(raw.userEditedOverrides)
+      ? raw.userEditedOverrides
+      : {};
+
+  let maxAr = 0;
+  for (const ar of archiveRecords) {
+    maxAr = Math.max(maxAr, parseIndexedCodeNumber(ar.arCode || ar.code || '', 'AR'));
+  }
+  let maxMq = 0;
+  let maxSq = 0;
+  for (const q of [...activeQuests, ...shelvedQuests]) {
+    const codeStr = String(q.questCode || q.code || q.title || '');
+    maxMq = Math.max(maxMq, parseIndexedCodeNumber(codeStr, 'MQ'));
+    maxSq = Math.max(maxSq, parseIndexedCodeNumber(codeStr, 'SQ'));
+  }
+
+  const parsedSchemaVer = Number.isInteger(Number(raw.schemaVersion)) && Number(raw.schemaVersion) >= 1
+    ? Number(raw.schemaVersion)
+    : LIVE_STATE_SCHEMA_VERSION;
+
+  return {
+    ...raw,
+    schemaVersion: parsedSchemaVer,
+    spaceId,
+    checkedFloor: Math.max(0, Math.floor(Number(raw.checkedFloor) || 0)),
+    lastReplyFingerprint: String(raw.lastReplyFingerprint || ''),
+    disabledFactIds,
+    userEditedOverrides,
+    currentState: {
+      ...rawSt,
+      timeAndPlace: {
+        ...emptyState.timeAndPlace,
+        ...rawTp,
+      },
+      protagonist: {
+        ...emptyState.protagonist,
+        ...rawPro,
+      },
+      keyItems,
+      activeQuests,
+      shelvedQuests,
+      situationFocus: typeof rawSt.situationFocus === 'string' ? rawSt.situationFocus : '',
+      checkedFloor: Math.max(0, Math.floor(Number(rawSt.checkedFloor ?? raw.checkedFloor) || 0)),
+      replyFingerprint: String(rawSt.replyFingerprint || raw.lastReplyFingerprint || ''),
+      updatedAt: String(rawSt.updatedAt || raw.updatedAt || ''),
+    },
+    snapshots,
+    factEvents,
+    archiveRecords,
+    turnsSinceLastAr: Math.max(0, Math.floor(Number(raw.turnsSinceLastAr) || 0)),
+    nextEventSeq: Math.max(1, Math.floor(Number(raw.nextEventSeq) || 1), factEvents.length + 1),
+    nextArIndex: Math.max(1, Math.floor(Number(raw.nextArIndex) || 1), maxAr + 1),
+    nextMqIndex: Math.max(1, Math.floor(Number(raw.nextMqIndex) || 1), maxMq + 1),
+    nextSqIndex: Math.max(1, Math.floor(Number(raw.nextSqIndex) || 1), maxSq + 1),
+    updatedAt: String(raw.updatedAt || base.updatedAt),
   };
 }
 
@@ -240,24 +428,21 @@ export async function loadLiveStateForSpace(spaceId, ctx = getHostContext(), opt
   }
 
   const accountHandle = getHostAccountHandle(ctx);
-  const loaded = await loadMemoryRecord(`${LIVE_STATE_RECORD_PREFIX}${cleanId}`, { accountHandle });
-  if (loaded && typeof loaded === 'object' && loaded.spaceId === cleanId) {
-    if (!Array.isArray(loaded.snapshots)) loaded.snapshots = [];
-    if (!Array.isArray(loaded.factEvents)) loaded.factEvents = [];
-    if (!Array.isArray(loaded.disabledFactIds)) loaded.disabledFactIds = [];
-    if (!loaded.userEditedOverrides || typeof loaded.userEditedOverrides !== 'object') {
-      loaded.userEditedOverrides = {};
-    }
-    if (!loaded.currentState || typeof loaded.currentState !== 'object') {
-      loaded.currentState = createEmptyLiveStateData();
-    }
-    liveStateRuntimeCache.set(cleanId, loaded);
-    return loaded;
+  let loaded = null;
+  try {
+    loaded = await loadMemoryRecord(`${LIVE_STATE_RECORD_PREFIX}${cleanId}`, { accountHandle });
+  } catch {
+    loaded = null;
+  }
+  if (loaded && typeof loaded === 'object' && (!loaded.spaceId || loaded.spaceId === cleanId)) {
+    const hydrated = normalizeLiveStateRecord(loaded, cleanId);
+    liveStateRuntimeCache.set(cleanId, hydrated);
+    return hydrated;
   }
 
   if (opts.anchorPayload?.srStateAnchor === 1 && opts.anchorPayload.spaceId === cleanId) {
     const restored = restoreLiveStateRecordFromAnchorPayload(cleanId, opts.anchorPayload);
-    await persistLiveStateRecord(restored, ctx);
+    await persistLiveStateRecord(restored, ctx, { allowOverwriteReset: true });
     return restored;
   }
 
@@ -266,28 +451,56 @@ export async function loadLiveStateForSpace(spaceId, ctx = getHostContext(), opt
   return fresh;
 }
 
-export async function saveLiveStateForSpace(rec, ctx = getHostContext()) {
-  return persistLiveStateRecord(rec, ctx);
+export async function saveLiveStateForSpace(rec, ctx = getHostContext(), opts = {}) {
+  return persistLiveStateRecord(rec, ctx, opts);
 }
 
 /**
- * 持久化实时状态记录至本机 storage.js（绝不写宿主世界书）
+ * 持久化实时状态记录至本机 storage.js（绝不写宿主世界书；含 R5 空值/计数器回退写保护）
  * @param {Record<string, any>} rec
  * @param {any} [ctx]
+ * @param {{ allowOverwriteReset?: boolean }} [opts]
  */
-export async function persistLiveStateRecord(rec, ctx = getHostContext()) {
-  if (!rec || !rec.spaceId) return;
+export async function persistLiveStateRecord(rec, ctx = getHostContext(), opts = {}) {
+  if (!rec || typeof rec !== 'object' || !rec.spaceId) return;
+  const cleanId = String(rec.spaceId).trim();
+  if (!cleanId) return;
+
+  const prevCached = liveStateRuntimeCache.get(cleanId);
+  const normalized = normalizeLiveStateRecord(rec, cleanId);
+
+  if (!opts.allowOverwriteReset && prevCached && prevCached !== rec) {
+    // 写保护：严禁空壳状态覆写已有有效实时状态
+    const prevHadData =
+      Number(prevCached.checkedFloor || 0) > 0 ||
+      hasLiveStateMeaningfulContent(prevCached.currentState) ||
+      (Array.isArray(prevCached.archiveRecords) && prevCached.archiveRecords.length > 0);
+    const nextHasData =
+      Number(normalized.checkedFloor || 0) > 0 ||
+      hasLiveStateMeaningfulContent(normalized.currentState) ||
+      (Array.isArray(normalized.archiveRecords) && normalized.archiveRecords.length > 0);
+    if (prevHadData && !nextHasData) {
+      return;
+    }
+    // 单调计数器保护：绝不因局部异常使编号倒退
+    normalized.nextArIndex = Math.max(normalized.nextArIndex, Number(prevCached.nextArIndex) || 1);
+    normalized.nextMqIndex = Math.max(normalized.nextMqIndex, Number(prevCached.nextMqIndex) || 1);
+    normalized.nextSqIndex = Math.max(normalized.nextSqIndex, Number(prevCached.nextSqIndex) || 1);
+    normalized.nextEventSeq = Math.max(normalized.nextEventSeq, Number(prevCached.nextEventSeq) || 1);
+  }
+
+  Object.assign(rec, normalized);
   rec.updatedAt = new Date().toISOString();
-  liveStateRuntimeCache.set(rec.spaceId, rec);
+  liveStateRuntimeCache.set(cleanId, rec);
   const accountHandle = getHostAccountHandle(ctx);
   try {
-    await saveMemoryRecord(`${LIVE_STATE_RECORD_PREFIX}${rec.spaceId}`, rec, {
+    await saveMemoryRecord(`${LIVE_STATE_RECORD_PREFIX}${cleanId}`, rec, {
       accountHandle,
       bumpVersion: false,
     });
   } catch (error) {
     // 修改使用共享记录。失败时让下次读取回到最后一份持久快照。
-    if (liveStateRuntimeCache.get(rec.spaceId) === rec) liveStateRuntimeCache.delete(rec.spaceId);
+    if (liveStateRuntimeCache.get(cleanId) === rec) liveStateRuntimeCache.delete(cleanId);
     throw error;
   }
   notifyLiveStateChanged();
@@ -939,6 +1152,28 @@ export async function updateLiveStateForTurn(getContextFn, spaceId, opts = {}) {
   }
 
   const data = auxRes.data;
+  const hasArchiveSummary = Boolean(data?.archiveRecord && String(data.archiveRecord.summary || '').trim());
+  if (!hasLiveStateMeaningfulContent(data) && !hasArchiveSummary) {
+    // R5 防废档写保护：若模型返回空壳 JSON（全部字段为空），严禁覆写已有状态与计数器
+    const elapsedMs = performance.now() - startedAt;
+    emitLiveStateLifecycle({
+      phase: 'error',
+      triggerSource,
+      reason: 'empty_live_state_payload',
+      checkedFloor: Number(rec.checkedFloor || 0),
+      elapsedMs,
+      diagnostics: auxRes.diagnostics,
+      userMessage: '辅助模型返回空状态对象，已自动保留原有实时状态与计数器。',
+    });
+    return {
+      ok: false,
+      reason: 'empty_live_state_payload',
+      checkedFloor: Number(rec.checkedFloor || 0),
+      elapsedMs,
+      diagnostics: auxRes.diagnostics,
+      userMessage: '辅助模型返回空状态对象，已自动保留原有实时状态与计数器。',
+    };
+  }
   const prevItemsById = new Map(
     (rec.currentState.keyItems || []).map((it) => [it.itemId, it]),
   );
@@ -1101,14 +1336,34 @@ export async function updateLiveStateForTurn(getContextFn, spaceId, opts = {}) {
     }
   }
 
-  rec.nextMqIndex = questCounters.nextMqIndex;
-  rec.nextSqIndex = questCounters.nextSqIndex;
+  rec.nextMqIndex = Math.max(Number(rec.nextMqIndex || 1), questCounters.nextMqIndex);
+  rec.nextSqIndex = Math.max(Number(rec.nextSqIndex || 1), questCounters.nextSqIndex);
 
-  const prevCurrentDateTime = String(rec.currentState?.timeAndPlace?.currentDateTime || '').trim();
-  const prevPreviousDateTime = String(rec.currentState?.timeAndPlace?.previousDateTime || '').trim();
+  const prevTp = rec.currentState?.timeAndPlace && typeof rec.currentState.timeAndPlace === 'object'
+    ? rec.currentState.timeAndPlace
+    : {};
+  const rawTp = data.timeAndPlace && typeof data.timeAndPlace === 'object' ? data.timeAndPlace : {};
+  const prevCurrentDateTime = String(prevTp.currentDateTime || '').trim();
+  const prevPreviousDateTime = String(prevTp.previousDateTime || '').trim();
   const nextTimeAndPlace = {
-    ...(data.timeAndPlace && typeof data.timeAndPlace === 'object' ? data.timeAndPlace : {}),
+    ...prevTp,
+    ...(String(rawTp.currentDateTime || '').trim() ? { currentDateTime: rawTp.currentDateTime } : {}),
+    ...(String(rawTp.timeElapsed || '').trim() ? { timeElapsed: rawTp.timeElapsed } : {}),
+    ...(String(rawTp.region || '').trim() ? { region: rawTp.region } : {}),
+    ...(String(rawTp.scene || '').trim() ? { scene: rawTp.scene } : {}),
     previousDateTime: prevCurrentDateTime || prevPreviousDateTime,
+  };
+
+  const prevPro = rec.currentState?.protagonist && typeof rec.currentState.protagonist === 'object'
+    ? rec.currentState.protagonist
+    : {};
+  const rawPro = data.protagonist && typeof data.protagonist === 'object' ? data.protagonist : {};
+  const nextProtagonist = {
+    ...prevPro,
+    ...(String(rawPro.nameAndRole || '').trim() ? { nameAndRole: rawPro.nameAndRole } : {}),
+    ...(String(rawPro.age || '').trim() ? { age: rawPro.age } : {}),
+    ...(String(rawPro.condition || '').trim() ? { condition: rawPro.condition } : {}),
+    ...(String(rawPro.recentStatus || '').trim() ? { recentStatus: rawPro.recentStatus } : {}),
   };
 
   // 顺风车每轮细粒度存档 AR（0 额外请求，严格遵守可配频率，绝不直灌主 AI，v2.0.10 S3）
@@ -1143,12 +1398,13 @@ export async function updateLiveStateForTurn(getContextFn, spaceId, opts = {}) {
   }
 
   rec.currentState = {
+    ...(rec.currentState && typeof rec.currentState === 'object' ? rec.currentState : {}),
     timeAndPlace: nextTimeAndPlace,
-    protagonist: data.protagonist,
+    protagonist: nextProtagonist,
     keyItems: nextItems,
     activeQuests: nextActiveQuests,
     shelvedQuests: Array.from(nextShelvedMap.values()),
-    situationFocus: data.situationFocus,
+    situationFocus: String(data.situationFocus || '').trim() || String(rec.currentState?.situationFocus || ''),
     checkedFloor: latestFloor.floor,
     replyFingerprint: latestFp,
     updatedAt: new Date().toISOString(),
@@ -1456,6 +1712,7 @@ export async function removeFinishedQuestsFromLiveState(spaceId, finishedQuestId
 export function serializeLiveStateAnchorPayload(rec) {
   const payload = {
     srStateAnchor: 1,
+    schemaVersion: Number(rec.schemaVersion) || LIVE_STATE_SCHEMA_VERSION,
     spaceId: rec.spaceId,
     checkedFloor: Number(rec.checkedFloor || 0),
     lastReplyFingerprint: String(rec.lastReplyFingerprint || ''),
@@ -1463,7 +1720,12 @@ export function serializeLiveStateAnchorPayload(rec) {
     userEditedOverrides: rec.userEditedOverrides || {},
     currentState: rec.currentState || createEmptyLiveStateData(),
     factEvents: (Array.isArray(rec.factEvents) ? rec.factEvents : []).slice(-40),
+    archiveRecords: (Array.isArray(rec.archiveRecords) ? rec.archiveRecords : []).slice(-60),
+    turnsSinceLastAr: Number(rec.turnsSinceLastAr || 0),
     nextEventSeq: Number(rec.nextEventSeq || 1),
+    nextArIndex: Number(rec.nextArIndex || 1),
+    nextMqIndex: Number(rec.nextMqIndex || 1),
+    nextSqIndex: Number(rec.nextSqIndex || 1),
     savedAt: new Date().toISOString(),
   };
   return JSON.stringify(payload);
@@ -1476,25 +1738,11 @@ export function serializeLiveStateAnchorPayload(rec) {
  * @returns {Record<string, any>}
  */
 export function restoreLiveStateRecordFromAnchorPayload(spaceId, anchorPayload) {
-  const rec = createEmptyLiveStateRecord(spaceId);
-  if (anchorPayload?.srStateAnchor !== 1 || anchorPayload.spaceId !== spaceId) return rec;
-  rec.checkedFloor = Number(anchorPayload.checkedFloor || 0);
-  rec.lastReplyFingerprint = String(anchorPayload.lastReplyFingerprint || '');
-  rec.disabledFactIds = Array.isArray(anchorPayload.disabledFactIds)
-    ? [...anchorPayload.disabledFactIds]
-    : [];
-  rec.userEditedOverrides =
-    anchorPayload.userEditedOverrides && typeof anchorPayload.userEditedOverrides === 'object'
-      ? JSON.parse(JSON.stringify(anchorPayload.userEditedOverrides))
-      : {};
-  rec.currentState =
-    anchorPayload.currentState && typeof anchorPayload.currentState === 'object'
-      ? JSON.parse(JSON.stringify(anchorPayload.currentState))
-      : createEmptyLiveStateData();
-  rec.factEvents = Array.isArray(anchorPayload.factEvents)
-    ? JSON.parse(JSON.stringify(anchorPayload.factEvents))
-    : [];
-  rec.nextEventSeq = Number(anchorPayload.nextEventSeq || rec.factEvents.length + 1);
+  if (anchorPayload?.srStateAnchor !== 1 || anchorPayload.spaceId !== spaceId) {
+    return createEmptyLiveStateRecord(spaceId);
+  }
+  const cloned = JSON.parse(JSON.stringify(anchorPayload));
+  const rec = normalizeLiveStateRecord(cloned, spaceId);
   if (rec.checkedFloor > 0) {
     pushRingSnapshot(rec, rec.checkedFloor, rec.lastReplyFingerprint);
   }
