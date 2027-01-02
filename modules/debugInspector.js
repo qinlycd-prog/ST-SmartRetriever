@@ -17,15 +17,19 @@ import { estimateTokensConservative } from './promptBuilder.js';
 export function redactInspectorSecrets(input) {
   let str = String(input ?? '');
   if (!str) return '';
-  str = str.replace(/-----BEGIN [A-Z0-9 ]+PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]+PRIVATE KEY-----/g, '[REDACTED_PRIVATE_KEY]');
-  str = str.replace(/\b(Bearer\s+)[A-Za-z0-9._~+/=-]{12,}/gi, '$1[REDACTED]');
+  str = str.replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/gi, '[REDACTED_PRIVATE_KEY]');
+  str = str.replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*/gi, '[REDACTED_PRIVATE_KEY]');
+  str = str.replace(/\b((?:Set-)?Cookie\s*:\s*)[^\r\n]+/gi, '$1[REDACTED]');
+  str = str.replace(/\b(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi, '$1[REDACTED]');
   str = str.replace(/\b(Authorization\s*:\s*)[^\r\n]+/gi, '$1[REDACTED]');
   str = str.replace(/\b(x-api-key\s*:\s*)[^\r\n]+/gi, '$1[REDACTED]');
-  str = str.replace(/\b(sk-[A-Za-z0-9_-]{16,})\b/g, '[REDACTED_API_KEY]');
-  str = str.replace(/\b(AIza[0-9A-Za-z_-]{20,})\b/g, '[REDACTED_API_KEY]');
-  str = str.replace(/\b(gh[pousr]_[A-Za-z0-9]{20,})\b/g, '[REDACTED_TOKEN]');
-  str = str.replace(/("private_key"\s*:\s*")[^"]+(")/gi, '$1[REDACTED]$2');
-  str = str.replace(/("apiKey"\s*:\s*")[^"]+(")/gi, '$1[REDACTED]$2');
+  str = str.replace(/\beyJ[A-Za-z0-9_-]{6,}\.eyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\b/g, '[REDACTED_JWT]');
+  str = str.replace(/\b(sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{10,})\b/g, '[REDACTED_API_KEY]');
+  str = str.replace(/\b(AIza[0-9A-Za-z_-]{16,})\b/g, '[REDACTED_API_KEY]');
+  str = str.replace(/\b(ya29\.[0-9A-Za-z._-]{10,})\b/g, '[REDACTED_TOKEN]');
+  str = str.replace(/\b(gh[pousr]_[A-Za-z0-9_]{12,})\b/g, '[REDACTED_TOKEN]');
+  str = str.replace(/("(?:private_key|api_key|apiKey|access_token|refresh_token|authorization|cookie)"\s*:\s*")[^"]+(")/gi, '$1[REDACTED]$2');
+  str = str.replace(/([?&](?:key|api_key|token|access_token)=)[^&\s"'<>]+/gi, '$1[REDACTED]');
   return str;
 }
 

@@ -231,13 +231,59 @@ export function extractThoughtAndJson(rawText) {
   /** @type {string[]} */
   const thoughtParts = [];
   const tagRe = /<(thought|thinking|think)\b[^>]*>([\s\S]*?)<\/\1>/gi;
-  const bodyText = input
+  let bodyText = input
     .replace(tagRe, (_match, _tag, inner) => {
       const cleaned = String(inner || '').trim();
       if (cleaned) thoughtParts.push(cleaned);
       return '';
     })
     .trim();
+
+  // 容错：若模型遗漏闭合 </thought> 直接输出 ```json 或 {...}，在 O(n) 内安全剥离未闭合思考段
+  const unclosedMatch = bodyText.match(/<(thought|thinking|think)\b[^>]*>/i);
+  if (unclosedMatch && typeof unclosedMatch.index === 'number') {
+    const beforeTag = bodyText.slice(0, unclosedMatch.index).trim();
+    const afterOpen = bodyText.slice(unclosedMatch.index + unclosedMatch[0].length);
+    const fenceIdx = afterOpen.search(/```(?:json[a-z0-9_-]*)?/i);
+    if (fenceIdx >= 0) {
+      const strayThought = afterOpen.slice(0, fenceIdx).trim();
+      if (strayThought) thoughtParts.push(strayThought);
+      bodyText = [beforeTag, afterOpen.slice(fenceIdx).trim()].filter(Boolean).join('\n').trim();
+    } else {
+      // 查找能闭合到末尾 } 的起始 {，优先选择可解析的最早 JSON 对象
+      const lastBrace = afterOpen.lastIndexOf('}');
+      let jsonStart = -1;
+      if (lastBrace > 0) {
+        let searchFrom = 0;
+        let attempts = 0;
+        while (searchFrom < lastBrace && attempts < 20) {
+          const braceIdx = afterOpen.indexOf('{', searchFrom);
+          if (braceIdx === -1 || braceIdx >= lastBrace) break;
+          attempts += 1;
+          try {
+            const candidate = JSON.parse(afterOpen.slice(braceIdx, lastBrace + 1));
+            if (candidate && typeof candidate === 'object' && !Array.isArray(candidate)) {
+              jsonStart = braceIdx;
+              break;
+            }
+          } catch {
+            // 继续尝试下一个 {
+          }
+          searchFrom = braceIdx + 1;
+        }
+      }
+      if (jsonStart >= 0) {
+        const strayThought = afterOpen.slice(0, jsonStart).trim();
+        if (strayThought) thoughtParts.push(strayThought);
+        bodyText = [beforeTag, afterOpen.slice(jsonStart).trim()].filter(Boolean).join('\n').trim();
+      } else {
+        const strayThought = afterOpen.trim();
+        if (strayThought) thoughtParts.push(strayThought);
+        bodyText = beforeTag;
+      }
+    }
+  }
+
   return {
     thought: thoughtParts.join('\n\n').trim(),
     bodyText,
@@ -548,15 +594,20 @@ export function extractMemorySummaryPayload(rawText) {
   // 非 JSON 响应：尝试纯文本纪要兜底
   let plain = cleanedWithoutThink;
 
-  // 若整体被单个代码块包裹，剥离外层围栏
+  // 若整体被单个代码块包裹（或因 max_tokens 截断缺少闭合围栏），剥离外层围栏
   const wholeFence = plain.match(/^```(?:[a-z0-9_-]*)\s*\r?\n?([\s\S]*?)\r?\n?```$/i);
   if (wholeFence && wholeFence[1].trim()) {
     plain = wholeFence[1].trim();
+  } else {
+    const unclosedFence = plain.match(/^```(?:json[a-z0-9_-]*)?\s*\r?\n([\s\S]+)$/i);
+    if (unclosedFence && unclosedFence[1].trim()) {
+      plain = unclosedFence[1].trim();
+    }
   }
 
   // 严禁将损坏或截断的 JSON 语法原文直接塞进纪要正文框
   if (
-    /^\s*\{[\s\S]*?"(?:summary|content|text|body|title|heading|no_new_facts|tags|characters|quests)"\s*:/i.test(plain) ||
+    /^\s*\{[\s\S]*?"(?:summary|overview|time_span|timeSpan|content|text|body|title|heading|no_new_facts|tags|characters|quests|factions)"\s*:/i.test(plain) ||
     /^\s*[\[{][\s\S]*[\]}]\s*$/.test(plain)
   ) {
     return { ok: false, reason: 'invalid_json', rawPreview: '' };

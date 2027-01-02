@@ -1109,12 +1109,14 @@ async function executeStage1MockRequest(mockCfg, candidateIds, signal) {
 
 // ==================== 单渠道协议执行器 ====================
 
+const NON_EMPTY_USER_FALLBACK = '请严格按系统指令处理并输出合法 JSON。';
+
 /**
- * 将可选多角色 messages 归一化为标准 OpenAI 角色数组（若未传则回退为 systemPrompt + userPayload，v2.0.12 M1）
+ * 将可选多角色 messages 归一化为标准 OpenAI 角色数组（若未传则回退为 systemPrompt + userPayload，并保证非空兜底，v2.0.12 审计 P0 加固）
  * @param {{ systemPrompt?: string; userPayload?: string; messages?: ReadonlyArray<{ role: string; content: string }> }} payload
  * @returns {Array<{ role: 'system' | 'user' | 'assistant'; content: string }>}
  */
-function resolvePayloadMessages(payload) {
+export function resolvePayloadMessages(payload) {
   if (Array.isArray(payload?.messages) && payload.messages.length > 0) {
     /** @type {Array<{ role: 'system' | 'user' | 'assistant'; content: string }>} */
     const out = [];
@@ -1125,36 +1127,64 @@ function resolvePayloadMessages(payload) {
         out.push({ role, content: m.content });
       }
     }
-    if (out.length > 0) return out;
+    if (out.length > 0) {
+      const firstNonSystemIdx = out.findIndex((m) => m.role !== 'system');
+      if (firstNonSystemIdx === -1) {
+        out.push({
+          role: 'user',
+          content: String(payload?.userPayload || '').trim() || NON_EMPTY_USER_FALLBACK,
+        });
+      } else if (out[firstNonSystemIdx].role === 'assistant') {
+        out.splice(firstNonSystemIdx, 0, {
+          role: 'user',
+          content: String(payload?.userPayload || '').trim() || NON_EMPTY_USER_FALLBACK,
+        });
+      }
+      return out;
+    }
   }
   /** @type {Array<{ role: 'system' | 'user' | 'assistant'; content: string }>} */
   const fallback = [];
   if (typeof payload?.systemPrompt === 'string' && payload.systemPrompt.trim()) {
     fallback.push({ role: 'system', content: payload.systemPrompt });
   }
-  fallback.push({ role: 'user', content: String(payload?.userPayload ?? '') });
+  fallback.push({
+    role: 'user',
+    content: String(payload?.userPayload ?? '').trim() || NON_EMPTY_USER_FALLBACK,
+  });
   return fallback;
 }
 
 /**
  * 将多角色消息转换为 Gemini / Vertex AI 的 systemInstruction + contents
+ * 严格合并连续同角色、保证首条为 user、杜绝空文本导致 HTTP 400 INVALID_ARGUMENT（v2.0.12 审计 P0 加固）
  * @param {ReadonlyArray<{ role: 'system' | 'user' | 'assistant'; content: string }>} msgs
  */
-function buildGeminiPayloadParts(msgs) {
+export function buildGeminiPayloadParts(msgs) {
   const sysParts = [];
+  /** @type {Array<{ role: 'user' | 'model'; parts: Array<{ text: string }> }>} */
   const contents = [];
-  for (const m of msgs) {
+  for (const m of msgs || []) {
+    if (!m || typeof m.content !== 'string' || !m.content.trim()) continue;
     if (m.role === 'system') {
       sysParts.push(m.content);
+      continue;
+    }
+    const targetRole = m.role === 'assistant' ? 'model' : 'user';
+    const prev = contents[contents.length - 1];
+    if (prev && prev.role === targetRole) {
+      prev.parts[0].text = `${prev.parts[0].text}\n\n${m.content}`;
     } else {
       contents.push({
-        role: m.role === 'assistant' ? 'model' : 'user',
+        role: targetRole,
         parts: [{ text: m.content }],
       });
     }
   }
   if (contents.length === 0) {
-    contents.push({ role: 'user', parts: [{ text: '' }] });
+    contents.push({ role: 'user', parts: [{ text: NON_EMPTY_USER_FALLBACK }] });
+  } else if (contents[0].role !== 'user') {
+    contents.unshift({ role: 'user', parts: [{ text: NON_EMPTY_USER_FALLBACK }] });
   }
   return {
     systemText: sysParts.join('\n\n'),
@@ -1164,23 +1194,34 @@ function buildGeminiPayloadParts(msgs) {
 
 /**
  * 将多角色消息转换为 Claude 的 system + messages
+ * 严格合并连续同角色、保证首条为 user、杜绝空文本导致 HTTP 400 Bad Request（v2.0.12 审计 P0 加固）
  * @param {ReadonlyArray<{ role: 'system' | 'user' | 'assistant'; content: string }>} msgs
  */
-function buildClaudePayloadParts(msgs) {
+export function buildClaudePayloadParts(msgs) {
   const sysParts = [];
+  /** @type {Array<{ role: 'user' | 'assistant'; content: string }>} */
   const claudeMsgs = [];
-  for (const m of msgs) {
+  for (const m of msgs || []) {
+    if (!m || typeof m.content !== 'string' || !m.content.trim()) continue;
     if (m.role === 'system') {
       sysParts.push(m.content);
+      continue;
+    }
+    const targetRole = m.role === 'assistant' ? 'assistant' : 'user';
+    const prev = claudeMsgs[claudeMsgs.length - 1];
+    if (prev && prev.role === targetRole) {
+      prev.content = `${prev.content}\n\n${m.content}`;
     } else {
       claudeMsgs.push({
-        role: m.role === 'assistant' ? 'assistant' : 'user',
+        role: targetRole,
         content: m.content,
       });
     }
   }
   if (claudeMsgs.length === 0) {
-    claudeMsgs.push({ role: 'user', content: '' });
+    claudeMsgs.push({ role: 'user', content: NON_EMPTY_USER_FALLBACK });
+  } else if (claudeMsgs[0].role !== 'user') {
+    claudeMsgs.unshift({ role: 'user', content: NON_EMPTY_USER_FALLBACK });
   }
   return {
     systemText: sysParts.join('\n\n'),

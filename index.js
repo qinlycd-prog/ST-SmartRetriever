@@ -5427,20 +5427,33 @@ function formatMemoryBookTime(iso) {
 }
 
 /**
- * 触发浏览器下载 JSON 备份文件（保留 Android DocumentsUI 兼容）
+ * 触发浏览器下载 JSON 备份文件（兼容 Android WebView / DocumentsUI，下载受限时降级剪贴板）
  * @param {string} json
  * @param {string} filename
+ * @returns {Promise<'download' | 'clipboard' | 'failed'>}
  */
-function downloadMemoryBooksJsonFile(json, filename) {
-  const blob = new Blob([json], { type: 'application/json;charset=utf-8' });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = filename;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
+async function downloadMemoryBooksJsonFile(json, filename) {
+  try {
+    const blob = new Blob([json], { type: 'application/json;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => {
+      try {
+        URL.revokeObjectURL(url);
+      } catch {
+        // ignore
+      }
+    }, 1000);
+    return 'download';
+  } catch {
+    const copied = await copyTextWithFallback(json);
+    return copied ? 'clipboard' : 'failed';
+  }
 }
 
 /**
@@ -5791,18 +5804,32 @@ function bindMemoryBookLibraryControls() {
         if (statusEl) statusEl.textContent = res.userMessage || '导出失败。';
         return;
       }
-      downloadMemoryBooksJsonFile(res.json, res.filename || 'memory-book.json');
+      const mode = await downloadMemoryBooksJsonFile(res.json, res.filename || 'memory-book.json');
       const statusEl = queryPanelEl('st_sr_ml_status');
-      if (statusEl) statusEl.textContent = `已导出记忆书 ${res.filename}（标准世界书 JSON，含 st_sr_meta，不含任何 API Key / 私钥）。`;
+      if (statusEl) {
+        statusEl.textContent =
+          mode === 'clipboard'
+            ? `当前环境下载受限，已将记忆书 ${res.filename} JSON 复制到剪贴板（不含任何 API Key / 私钥）。`
+            : mode === 'failed'
+              ? '当前环境下载与剪贴板均受限，请在桌面端或允许存储权限后重试。'
+              : `已导出记忆书 ${res.filename}（标准世界书 JSON，含 st_sr_meta，不含任何 API Key / 私钥）。`;
+      }
     });
   }
   const exportAllBtn = queryPanelEl('st_sr_ml_export_all_btn');
   if (exportAllBtn) {
     exportAllBtn.addEventListener('click', async () => {
       const res = await exportAllMemoryBooksJson();
-      downloadMemoryBooksJsonFile(res.json, res.filename);
+      const mode = await downloadMemoryBooksJsonFile(res.json, res.filename);
       const statusEl = queryPanelEl('st_sr_ml_status');
-      if (statusEl) statusEl.textContent = `已导出全部 ${res.count} 本记忆书备份（不含任何 API Key / 私钥）。`;
+      if (statusEl) {
+        statusEl.textContent =
+          mode === 'clipboard'
+            ? `当前环境下载受限，已将全部 ${res.count} 本记忆书备份 JSON 复制到剪贴板（不含任何 API Key / 私钥）。`
+            : mode === 'failed'
+              ? '当前环境下载与剪贴板均受限，请在桌面端或允许存储权限后重试。'
+              : `已导出全部 ${res.count} 本记忆书备份（不含任何 API Key / 私钥）。`;
+      }
     });
   }
   const deleteBookBtn = queryPanelEl('st_sr_ml_delete_book_btn');

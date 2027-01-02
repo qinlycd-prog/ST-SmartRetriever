@@ -1547,7 +1547,7 @@ export function formatLiveStateForPrompt(rec, opts = {}) {
   }
 
   const visibleQuests = (Array.isArray(st.activeQuests) ? st.activeQuests : []).filter(
-    (q) => q && q.title && !q.userDisabled,
+    (q) => q && q.title && !q.userDisabled && normalizeQuestStatus(q.status || 'active') === 'active',
   );
   if (visibleQuests.length > 0) {
     const qStr = visibleQuests

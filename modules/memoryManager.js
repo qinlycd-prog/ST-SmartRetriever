@@ -2861,7 +2861,11 @@ export async function commitMemorySummaryProposal(getContextFn, proposalInput, o
     }
 
     const finishedQuestIds = committedEntities
-      .filter((e) => e.kind === 'quest' && (e.questStatus === 'completed' || e.questStatus === 'failed'))
+      .filter(
+        (e) =>
+          e.kind === 'quest' &&
+          (e.questStatus === 'completed' || e.questStatus === 'failed' || e.questStatus === 'shelved'),
+      )
       .map((e) => e.entityId);
     if (finishedQuestIds.length > 0) {
       try {
@@ -3066,6 +3070,7 @@ export async function loadActiveMemoryForRetrieval(ctx, config, options = {}) {
         ent.status === 'confirmed' &&
         !ent.disableReason &&
         !(ent.kind === 'faction' && !enableFactionCards) &&
+        !(ent.kind === 'quest' && ent.questStatus && ent.questStatus !== 'active') &&
         typeof ent.content === 'string' &&
         ent.content.trim().length > 0,
     )

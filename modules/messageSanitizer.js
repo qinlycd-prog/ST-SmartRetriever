@@ -33,6 +33,7 @@ const BUILTIN_UNCLOSED_TRAILING_PATTERNS = [
   /<think(?:\s[^>]*)?>[\s\S]*$/gi,
   /<thinking(?:\s[^>]*)?>[\s\S]*$/gi,
   /<konatan_planning~?(?:\s[^>]*)?>[\s\S]*$/gi,
+  /<details(?:\s[^>]*)?>[\s\S]*$/gi,
 ];
 
 const TRAILING_META_HEADER_RE =
@@ -42,7 +43,16 @@ const TRAILING_META_CONT_RE =
   /^\s*(?:$|[-–—=*_#]{3,}|(?:当前主线任务|当前支线事件|最新使用支线事件编号|当前任务|支线事件列表|任务描述|任务性质|任务时限|当前进度|时间跨度|简要概括|重要对话)\s*[:：]?|(?:MQ|SQ|PG|AR|AM)[._-][0-9IVXLCDMⅠⅡⅢⅣⅤⅥⅦⅧⅨⅩⅪⅫ]+|(?:[•·*-]\s*)?(?:MQ|SQ|PG)[._-])/i;
 
 /**
- * 解析正则字符串（支持 `/pattern/flags` 与纯模式字符串），非法正则返回 null 绝不抛出
+ * 静态拦截高危嵌套量词正则（如 `(a+)+` / `(.+)*`），防止灾难性回溯 ReDoS
+ * @param {string} pattern
+ * @returns {boolean}
+ */
+function hasCatastrophicNestedQuantifier(pattern) {
+  return /\([^()]*[+*][^()]*\)\s*[+*]|\([^()]*\{\d+,\d*\}[^()]*\)\s*(?:[+*]|\{\d+,)/.test(pattern);
+}
+
+/**
+ * 解析正则字符串（支持 `/pattern/flags` 与纯模式字符串），非法或高危回溯正则返回 null 绝不抛出
  * @param {string} raw
  * @param {string} [defaultFlags]
  * @returns {RegExp | null}
@@ -54,10 +64,12 @@ export function compileSafeRegex(raw, defaultFlags = 'gi') {
     if (s.startsWith('/') && s.lastIndexOf('/') > 0) {
       const lastSlash = s.lastIndexOf('/');
       const body = s.slice(1, lastSlash);
+      if (hasCatastrophicNestedQuantifier(body)) return null;
       const flagsRaw = s.slice(lastSlash + 1);
       const flags = flagsRaw.replace(/[^gimsuy]/g, '') || 'g';
       return new RegExp(body, flags);
     }
+    if (hasCatastrophicNestedQuantifier(s)) return null;
     return new RegExp(s, defaultFlags);
   } catch {
     return null;

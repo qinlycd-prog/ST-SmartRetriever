@@ -2826,7 +2826,13 @@ export function mountSituationPanel(root, hooks = {}) {
   on('CHAT_CHANGED', () => {
     generating = false;
     latestPendingProposal = null;
+    selectedItemId = '';
     selectedCharacterEntryId = '';
+    selectedQuestKey = '';
+    selectedFactionEntryId = '';
+    selectedSummaryEntryId = '';
+    activeCellEditClose?.();
+    activeCellEditClose = null;
     close();
     syncSession();
   });
